@@ -1,0 +1,58 @@
+<UserControl x:Class="Rigmaster.Views.DashboardView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:vm="clr-namespace:Rigmaster.ViewModels"
+             mc:Ignorable="d" d:DataContext="{d:DesignInstance Type=vm:DashboardViewModel}">
+    <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="0,0,8,0">
+        <StackPanel Margin="28,24,20,24">
+
+            <Grid Margin="0,0,0,18">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel>
+                    <TextBlock Text="Dashboard" Style="{StaticResource H1}"/>
+                    <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
+                        <Ellipse Width="10" Height="10" VerticalAlignment="Center"
+                                 Fill="{Binding OverallStatus, Converter={StaticResource StatusToBrush}}"/>
+                        <TextBlock Text="{Binding Summary}" Style="{StaticResource Body}" Margin="8,0,0,0"/>
+                        <TextBlock Text="{Binding LastChecked}" Style="{StaticResource Dim}" Margin="12,0,0,0"/>
+                    </StackPanel>
+                </StackPanel>
+                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Top">
+                    <Button Content="Fix all" Command="{Binding FixAllCommand}" Margin="0,0,8,0"/>
+                    <Button Content="Run checks" Style="{StaticResource AccentButton}"
+                            Command="{Binding RunChecksCommand}"/>
+                </StackPanel>
+            </Grid>
+
+            <ProgressBar IsIndeterminate="True" Height="3" Margin="0,0,0,14" BorderThickness="0"
+                         Background="Transparent" Foreground="{StaticResource AccentBrush}"
+                         Visibility="{Binding IsChecking, Converter={StaticResource BoolToVis}}"/>
+
+            <TextBlock Text="Applications" Style="{StaticResource H2}" Margin="0,4,0,6"/>
+            <ItemsControl ItemsSource="{Binding Applications}" ItemTemplate="{StaticResource CheckRow}"
+                          ItemsPanel="{StaticResource CheckColumns}"/>
+
+            <TextBlock Text="Audio" Style="{StaticResource H2}" Margin="0,18,0,6"/>
+            <ItemsControl ItemsSource="{Binding Audio}" ItemTemplate="{StaticResource CheckRow}"
+                          ItemsPanel="{StaticResource CheckColumns}"/>
+
+            <TextBlock Text="Rig hardware" Style="{StaticResource H2}" Margin="0,18,0,6"
+                       Visibility="{Binding Hardware.Count, Converter={StaticResource CountToVis}}"/>
+            <ItemsControl ItemsSource="{Binding Hardware}" ItemTemplate="{StaticResource CheckRow}"
+                          ItemsPanel="{StaticResource CheckColumns}"/>
+
+            <TextBlock Text="System" Style="{StaticResource H2}" Margin="0,18,0,6"/>
+            <ItemsControl ItemsSource="{Binding System}" ItemTemplate="{StaticResource CheckRow}"
+                          ItemsPanel="{StaticResource CheckColumns}"/>
+
+            <TextBlock Text="Network" Style="{StaticResource H2}" Margin="0,18,0,6"/>
+            <ItemsControl ItemsSource="{Binding Network}" ItemTemplate="{StaticResource CheckRow}"
+                          ItemsPanel="{StaticResource CheckColumns}"/>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

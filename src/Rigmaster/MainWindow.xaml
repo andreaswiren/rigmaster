@@ -1,0 +1,108 @@
+<Window x:Class="Rigmaster.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+        xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+        xmlns:vm="clr-namespace:Rigmaster.ViewModels"
+        xmlns:views="clr-namespace:Rigmaster.Views"
+        mc:Ignorable="d" d:DataContext="{d:DesignInstance Type=vm:MainViewModel}"
+        Title="Rigmaster" Height="820" Width="1280" MinHeight="600" MinWidth="980"
+        Background="{StaticResource BgBrush}"
+        Icon="pack://application:,,,/Resources/app.ico"
+        WindowStartupLocation="CenterScreen">
+    <Window.Resources>
+        <DataTemplate DataType="{x:Type vm:DashboardViewModel}">
+            <views:DashboardView/>
+        </DataTemplate>
+        <DataTemplate DataType="{x:Type vm:ProfilesViewModel}">
+            <views:ProfilesView/>
+        </DataTemplate>
+        <DataTemplate DataType="{x:Type vm:BrakeProfilesViewModel}">
+            <views:BrakeProfilesView/>
+        </DataTemplate>
+        <DataTemplate DataType="{x:Type vm:RigDeviceViewModel}">
+            <views:RigDeviceView/>
+        </DataTemplate>
+        <DataTemplate DataType="{x:Type vm:MappingViewModel}">
+            <views:MappingView/>
+        </DataTemplate>
+        <DataTemplate DataType="{x:Type vm:AudioViewModel}">
+            <views:AudioView/>
+        </DataTemplate>
+        <DataTemplate DataType="{x:Type vm:CarsViewModel}">
+            <views:CarsView/>
+        </DataTemplate>
+        <DataTemplate DataType="{x:Type vm:TracksViewModel}">
+            <views:TracksView/>
+        </DataTemplate>
+        <DataTemplate DataType="{x:Type vm:SettingsViewModel}">
+            <views:SettingsView/>
+        </DataTemplate>
+    </Window.Resources>
+
+    <Grid>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="216"/>
+            <ColumnDefinition Width="*"/>
+        </Grid.ColumnDefinitions>
+
+        <!-- Sidebar -->
+        <Border Grid.Column="0" Background="{StaticResource SurfaceBrush}"
+                BorderBrush="{StaticResource StrokeBrush}" BorderThickness="0,0,1,0">
+            <DockPanel>
+                <StackPanel DockPanel.Dock="Top" Margin="20,24,20,28" Orientation="Horizontal">
+                    <Border Background="{StaticResource AccentBrush}" CornerRadius="8" Width="34" Height="34">
+                        <TextBlock Text="R" FontSize="20" FontWeight="Bold" Foreground="#FF14100C"
+                                   HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Border>
+                    <StackPanel Margin="10,0,0,0" VerticalAlignment="Center">
+                        <TextBlock Text="RIGMASTER" FontSize="15" FontWeight="Bold" Foreground="{StaticResource TextBrush}"/>
+                        <TextBlock Text="race-ready, every time" FontSize="10" Foreground="{StaticResource TextDimBrush}"/>
+                    </StackPanel>
+                </StackPanel>
+
+                <!-- Status pill + version -->
+                <StackPanel DockPanel.Dock="Bottom" Margin="16,0,16,14">
+                    <Border Background="{StaticResource SurfaceHighBrush}" CornerRadius="8" Padding="12,10">
+                        <StackPanel Orientation="Horizontal">
+                            <Ellipse Width="9" Height="9" VerticalAlignment="Center"
+                                     Fill="{Binding OverallStatus, Converter={StaticResource StatusToBrush}}"/>
+                            <TextBlock Text="{Binding StatusText}" Style="{StaticResource Dim}" FontSize="11.5"
+                                       Margin="8,0,0,0" TextTrimming="CharacterEllipsis" MaxWidth="140"/>
+                        </StackPanel>
+                    </Border>
+                    <TextBlock Text="{Binding VersionText}" Style="{StaticResource Dim}" FontSize="10.5"
+                               HorizontalAlignment="Center" Margin="0,8,0,0"/>
+                </StackPanel>
+
+                <StackPanel>
+                    <RadioButton Style="{StaticResource NavButton}" Content="Dashboard" IsChecked="True"
+                                 Tag="Dashboard" Checked="NavChecked" GroupName="Nav"/>
+                    <RadioButton Style="{StaticResource NavButton}" Content="FFB Profiles"
+                                 Tag="Profiles" Checked="NavChecked" GroupName="Nav"/>
+                    <RadioButton Style="{StaticResource NavButton}" Content="Brake Profiles"
+                                 Tag="Brakes" Checked="NavChecked" GroupName="Nav"/>
+                    <RadioButton Style="{StaticResource NavButton}" Content="Mapping"
+                                 Tag="Mapping" Checked="NavChecked" GroupName="Nav"/>
+                    <RadioButton Style="{StaticResource NavButton}" Content="Shifter"
+                                 Tag="Shifter" Checked="NavChecked" GroupName="Nav"/>
+                    <RadioButton Style="{StaticResource NavButton}" Content="Belt Tensioner"
+                                 Tag="Belt" Checked="NavChecked" GroupName="Nav"/>
+                    <RadioButton Style="{StaticResource NavButton}" Content="Motion"
+                                 Tag="Motion" Checked="NavChecked" GroupName="Nav"/>
+                    <RadioButton Style="{StaticResource NavButton}" Content="Audio Doctor"
+                                 Tag="Audio" Checked="NavChecked" GroupName="Nav"/>
+                    <RadioButton Style="{StaticResource NavButton}" Content="Cars"
+                                 Tag="Cars" Checked="NavChecked" GroupName="Nav"/>
+                    <RadioButton Style="{StaticResource NavButton}" Content="Tracks"
+                                 Tag="Tracks" Checked="NavChecked" GroupName="Nav"/>
+                    <RadioButton Style="{StaticResource NavButton}" Content="Settings"
+                                 Tag="Settings" Checked="NavChecked" GroupName="Nav"/>
+                </StackPanel>
+            </DockPanel>
+        </Border>
+
+        <!-- Content -->
+        <ContentControl Grid.Column="1" Content="{Binding CurrentPage}"/>
+    </Grid>
+</Window>

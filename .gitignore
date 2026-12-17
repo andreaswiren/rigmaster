@@ -1,0 +1,23 @@
+# Build outputs
+[Bb]in/
+[Oo]bj/
+dist/
+
+# Visual Studio / IDE
+.vs/
+*.user
+*.suo
+*.aps
+*.userosscache
+*.sln.docstates
+*.DotSettings.user
+
+# Local agent settings
+.claude/settings.local.json
+
+# Copyrighted Fanatec SDK (headers, libs, docs, samples)
+resources/fanatec-sdk/
+src/Rigmaster.Fanatec.Native/lib/*.lib
+
+# Legacy Racing Prep reference app
+resources/racing-prep/
