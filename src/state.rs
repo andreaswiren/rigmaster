@@ -2,7 +2,7 @@ use crate::backend::{
     audio_meter::AudioMeterSnapshot,
     audio_sonar::SonarStatus,
     config_timeline::ConfigTimelineSnapshot,
-    hardware_inputs::{HardwareTelemetrySnapshot, MozaHandbrakeConfig, WheelMouseConfig},
+    hardware_inputs::{FanatecWriteCmd, HardwareTelemetrySnapshot, MozaHandbrakeConfig, WheelMouseConfig},
     headset_battery::HeadsetBatterySnapshot,
     marvin_ffb::MarvinComplianceSnapshot,
     nvidia_surround::DisplayComplianceReport,
@@ -209,7 +209,7 @@ pub struct AppBackend {
     pub audio_device_request: Arc<RwLock<Option<Option<String>>>>,
     pub recalibrate_hw_flag: Arc<RwLock<bool>>,
     pub reset_tested_btns_flag: Arc<RwLock<bool>>,
-    pub fanatec_write_queue: Arc<RwLock<Vec<(i32, i32)>>>,
+    pub fanatec_write_queue: Arc<RwLock<Vec<FanatecWriteCmd>>>,
     pub mouse_learn_target: Arc<RwLock<Option<u8>>>, // 1 = Left Click, 2 = Right Click
 }
 
@@ -226,7 +226,7 @@ impl AppBackend {
         let audio_device_request = Arc::new(RwLock::new(None));
         let recalibrate_hw_flag = Arc::new(RwLock::new(false));
         let reset_tested_btns_flag = Arc::new(RwLock::new(false));
-        let fanatec_write_queue = Arc::new(RwLock::new(Vec::<(i32, i32)>::new()));
+        let fanatec_write_queue = Arc::new(RwLock::new(Vec::<FanatecWriteCmd>::new()));
         let mouse_learn_target = Arc::new(RwLock::new(None));
 
         let backend = Self {
@@ -272,17 +272,26 @@ impl AppBackend {
                         snap.write().audio_meter = audio;
                     }
 
-                    // Process any queued Fanatec SDK Auto-Setup parameter writes immediately
-                    let pending_writes: Vec<(i32, i32)> = {
+                    // Process any queued Fanatec SDK Auto-Setup / 64-byte block tuning writes immediately
+                    let pending_writes: Vec<FanatecWriteCmd> = {
                         let mut q = f_writes.write();
                         std::mem::take(&mut *q)
                     };
                     if !pending_writes.is_empty() {
                         if let Some(b) = &fanatec_bridge {
-                            for (pid, val) in pending_writes {
-                                let _ = b.set_param(pid, val);
+                            let mut last_msg: Option<String> = None;
+                            for cmd in pending_writes {
+                                match b.apply_write(&cmd) {
+                                    Ok(m) => last_msg = Some(m),
+                                    Err(e) => last_msg = Some(e),
+                                }
                             }
                             cached_fanatec = b.snapshot();
+                            if let Some(msg) = last_msg {
+                                snap.write().last_toast = Some(msg);
+                            }
+                        } else {
+                            snap.write().last_toast = Some("Fanatec SDK DLL not loaded".into());
                         }
                     } else if tick % 60 == 0 {
                         if let Some(b) = &fanatec_bridge {
@@ -409,9 +418,31 @@ impl AppBackend {
         self.set_toast("Cleared wheel button press test latches");
     }
 
-    pub fn request_fanatec_param(&self, param_id: i32, value: i32, label: &str) {
-        self.fanatec_write_queue.write().push((param_id, value));
-        self.set_toast(format!("Sent Fanatec tuning update: {label} → {value}"));
+    pub fn request_fanatec_param(&self, param_id: i32, offset: usize, value: i32, label: &str) {
+        self.fanatec_write_queue
+            .write()
+            .push(FanatecWriteCmd::SetParam {
+                param_id,
+                offset,
+                value,
+                label: label.to_string(),
+            });
+    }
+
+    pub fn request_fanatec_raw(&self, offset: usize, value: u8, label: &str) {
+        self.fanatec_write_queue
+            .write()
+            .push(FanatecWriteCmd::SetRawByte {
+                offset,
+                value,
+                label: label.to_string(),
+            });
+    }
+
+    pub fn request_fanatec_defaults(&self) {
+        self.fanatec_write_queue
+            .write()
+            .push(FanatecWriteCmd::ResetDefaults);
     }
 
     pub fn request_audio_device(&self, dev: Option<String>) {

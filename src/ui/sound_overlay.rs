@@ -469,35 +469,49 @@ impl Render for SoundOverlayView {
                                     .child(hud_action_btn("hud-ff-dn", "FF−").on_click(cx.listener(
                                         |this, _, _, cx| {
                                             let v = this.backend.snapshot.read().hardware.fanatec.ff.saturating_sub(5);
-                                            this.backend.request_fanatec_param(0x02, v as i32, "FF");
+                                            this.backend.request_fanatec_param(0x02, 2, v as i32, "FF");
                                             cx.notify();
                                         },
                                     )))
                                     .child(hud_action_btn("hud-ff-up", "FF+").on_click(cx.listener(
                                         |this, _, _, cx| {
                                             let v = (this.backend.snapshot.read().hardware.fanatec.ff + 5).min(100);
-                                            this.backend.request_fanatec_param(0x02, v as i32, "FF");
+                                            this.backend.request_fanatec_param(0x02, 2, v as i32, "FF");
                                             cx.notify();
                                         },
                                     )))
                                     .child(hud_action_btn("hud-ndp-dn", "NDP−").on_click(cx.listener(
                                         |this, _, _, cx| {
                                             let v = this.backend.snapshot.read().hardware.fanatec.ndp.saturating_sub(5);
-                                            this.backend.request_fanatec_param(0x0B, v as i32, "NDP");
+                                            this.backend.request_fanatec_param(0x0B, 11, v as i32, "NDP");
                                             cx.notify();
                                         },
                                     )))
                                     .child(hud_action_btn("hud-ndp-up", "NDP+").on_click(cx.listener(
                                         |this, _, _, cx| {
                                             let v = (this.backend.snapshot.read().hardware.fanatec.ndp + 5).min(100);
-                                            this.backend.request_fanatec_param(0x0B, v as i32, "NDP");
+                                            this.backend.request_fanatec_param(0x0B, 11, v as i32, "NDP");
+                                            cx.notify();
+                                        },
+                                    )))
+                                    .child(hud_action_btn("hud-brf-dn", "BRF−").on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            let v = this.backend.snapshot.read().hardware.fanatec.brf.saturating_sub(5);
+                                            this.backend.request_fanatec_raw(13, v, "BRF");
+                                            cx.notify();
+                                        },
+                                    )))
+                                    .child(hud_action_btn("hud-brf-up", "BRF+").on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            let v = (this.backend.snapshot.read().hardware.fanatec.brf + 5).min(100);
+                                            this.backend.request_fanatec_raw(13, v, "BRF");
                                             cx.notify();
                                         },
                                     )))
                                     .child(hud_action_btn("hud-ffs-tog", ffs_s).on_click(cx.listener(
                                         |this, _, _, cx| {
                                             let next = if this.backend.snapshot.read().hardware.fanatec.ffs == 0 { 1 } else { 0 };
-                                            this.backend.request_fanatec_param(0x05, next, "FFS");
+                                            this.backend.request_fanatec_param(0x05, 5, next, "FFS");
                                             cx.notify();
                                         },
                                     ))),

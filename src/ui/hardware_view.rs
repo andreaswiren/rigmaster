@@ -367,123 +367,165 @@ pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
     let ffs_str = if f.ffs == 0 { "LINEAR" } else { "PEAK" };
     let ful_str = if f.full_force_supported { format!("{}%", f.ful) } else { "N/A".into() };
 
-    // Helper closure for interactive Fanatec Auto-Setup tiles (param_id from FS_TM_PARAM)
+    // Helper to build an interactive Fanatec Tuning Menu tile with inline − / + steppers
+    let param_tile = |id_tag: &'static str,
+                      code: &'static str,
+                      name: &'static str,
+                      value_str: String,
+                      val_color: Rgba,
+                      param_id: Option<i32>,
+                      offset: usize,
+                      dec_val: i32,
+                      inc_val: i32,
+                      cx: &mut Context<RigmasterShell>|
+     -> Div {
+        let dec_btn = div()
+            .id(SharedString::from(format!("ft-{id_tag}-dn")))
+            .w(px(19.0))
+            .h(px(17.0))
+            .rounded(px(3.5))
+            .bg(T::elevated())
+            .border_1()
+            .border_color(T::border())
+            .hover(|s| s.bg(T::hover()).border_color(T::accent()))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(10.5))
+            .font_weight(FontWeight::BOLD)
+            .text_color(T::text())
+            .cursor_pointer()
+            .child("−")
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(pid) = param_id {
+                    this.backend.request_fanatec_param(pid, offset, dec_val, code);
+                } else {
+                    this.backend.request_fanatec_raw(offset, dec_val as u8, code);
+                }
+                cx.notify();
+            }));
+
+        let inc_btn = div()
+            .id(SharedString::from(format!("ft-{id_tag}-up")))
+            .w(px(19.0))
+            .h(px(17.0))
+            .rounded(px(3.5))
+            .bg(T::elevated())
+            .border_1()
+            .border_color(T::border())
+            .hover(|s| s.bg(T::hover()).border_color(T::accent()))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(10.5))
+            .font_weight(FontWeight::BOLD)
+            .text_color(T::text())
+            .cursor_pointer()
+            .child("+")
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(pid) = param_id {
+                    this.backend.request_fanatec_param(pid, offset, inc_val, code);
+                } else {
+                    this.backend.request_fanatec_raw(offset, inc_val as u8, code);
+                }
+                cx.notify();
+            }));
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .px(px(7.0))
+            .py(px(5.0))
+            .rounded(px(5.0))
+            .bg(T::well())
+            .border_1()
+            .border_color(T::border())
+            .flex()
+            .flex_col()
+            .gap(px(3.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(T::muted())
+                            .child(code),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(val_color)
+                            .child(value_str),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(8.5))
+                            .text_color(T::text_sec())
+                            .child(name),
+                    )
+                    .child(div().flex().gap(px(3.0)).flex_shrink_0().child(dec_btn).child(inc_btn)),
+            )
+    };
+
+    // Compute step values for all 20 Fanatec base parameters (SEN raw byte = deg/10, 253 = AUTO)
+    let sen_raw = if f.sen == 0 { 253i32 } else { (f.sen / 10) as i32 };
+    let sen_dec = if sen_raw >= 253 { 108 } else { (sen_raw - 9).max(9) };
+    let sen_inc = if sen_raw >= 252 { 253 } else { (sen_raw + 9).min(253) };
+    let bli_dec = if f.bli >= 101 { 100 } else { f.bli.saturating_sub(5) as i32 };
+    let bli_inc = if f.bli >= 100 { 101 } else { (f.bli + 5).min(101) as i32 };
+    let dri_dec = (f.dri as i32 - 1).max(-5);
+    let dri_inc = (f.dri as i32 + 1).min(3);
+
     let tuning_row1 = div()
         .flex()
         .gap(px(6.0))
-        .child(tuning_tile("SEN", "Steering Angle", &sen_str, T::accent(), None))
-        .child(tuning_tile(
-            "FF",
-            "Overall FFB",
-            &format!("{}%", f.ff),
-            T::accent(),
-            Some((0x02, f.ff as i32, 0, 100, 5, "FF")),
-        ))
-        .child(tuning_tile(
-            "FFS",
-            "FFB Scaling",
-            ffs_str,
-            T::cyan(),
-            Some((0x05, f.ffs as i32, 0, 1, 1, "FFS")),
-        ))
-        .child(tuning_tile(
-            "NDP",
-            "Natural Damper",
-            &format!("{}%", f.ndp),
-            T::text(),
-            Some((0x0B, f.ndp as i32, 0, 100, 5, "NDP")),
-        ))
-        .child(tuning_tile(
-            "NFR",
-            "Natural Friction",
-            &format!("{}%", f.nfr),
-            T::text(),
-            Some((0x0C, f.nfr as i32, 0, 100, 5, "NFR")),
-        ));
+        .child(param_tile("sen", "SEN", "Angle", sen_str, T::accent(), Some(0x01), 1, sen_dec, sen_inc, cx))
+        .child(param_tile("ff", "FF", "Overall FFB", format!("{}%", f.ff), T::accent(), Some(0x02), 2, f.ff.saturating_sub(5) as i32, (f.ff + 5).min(100) as i32, cx))
+        .child(param_tile("ffs", "FFS", "FFB Scale", ffs_str.into(), T::cyan(), Some(0x05), 5, 0, 1, cx))
+        .child(param_tile("ndp", "NDP", "Nat Damper", format!("{}%", f.ndp), T::text(), Some(0x0B), 11, f.ndp.saturating_sub(5) as i32, (f.ndp + 5).min(100) as i32, cx))
+        .child(param_tile("nfr", "NFR", "Nat Friction", format!("{}%", f.nfr), T::text(), Some(0x0C), 12, f.nfr.saturating_sub(5) as i32, (f.nfr + 5).min(100) as i32, cx));
 
     let tuning_row2 = div()
         .flex()
         .gap(px(6.0))
-        .child(tuning_tile(
-            "NIN",
-            "Natural Inertia",
-            &format!("{}%", f.nin),
-            T::text(),
-            Some((0x13, f.nin as i32, 0, 100, 5, "NIN")),
-        ))
-        .child(tuning_tile(
-            "INT",
-            "FFB Interp",
-            &int_str,
-            T::cyan(),
-            Some((0x12, f.int_val as i32, 0, 20, 1, "INT")),
-        ))
-        .child(tuning_tile(
-            "FEI",
-            "Force Intensity",
-            &format!("{}", f.fei),
-            T::accent(),
-            Some((0x0F, f.fei as i32, 0, 100, 10, "FEI")),
-        ))
-        .child(tuning_tile(
-            "FOR",
-            "Force Effect",
-            &format!("{}%", f.for_val),
-            T::text(),
-            Some((0x08, f.for_val as i32, 0, 120, 10, "FOR")),
-        ))
-        .child(tuning_tile(
-            "SPR",
-            "Spring Effect",
-            &format!("{}%", f.spr),
-            T::text(),
-            Some((0x09, f.spr as i32, 0, 120, 10, "SPR")),
-        ));
+        .child(param_tile("nin", "NIN", "Nat Inertia", format!("{}%", f.nin), T::text(), Some(0x13), 19, f.nin.saturating_sub(5) as i32, (f.nin + 5).min(100) as i32, cx))
+        .child(param_tile("int", "INT", "FFB Interp", int_str, T::cyan(), Some(0x12), 18, f.int_val.saturating_sub(1) as i32, (f.int_val + 1).min(20) as i32, cx))
+        .child(param_tile("fei", "FEI", "Force Int", format!("{}", f.fei), T::accent(), Some(0x0F), 15, f.fei.saturating_sub(10) as i32, (f.fei + 10).min(100) as i32, cx))
+        .child(param_tile("for", "FOR", "Force Eff", format!("{}%", f.for_val), T::text(), Some(0x08), 8, f.for_val.saturating_sub(10) as i32, (f.for_val + 10).min(120) as i32, cx))
+        .child(param_tile("spr", "SPR", "Spring Eff", format!("{}%", f.spr), T::text(), Some(0x09), 9, f.spr.saturating_sub(10) as i32, (f.spr + 10).min(120) as i32, cx));
 
     let tuning_row3 = div()
         .flex()
         .gap(px(6.0))
-        .child(tuning_tile(
-            "DPR",
-            "Damper Effect",
-            &format!("{}%", f.dpr),
-            T::text(),
-            Some((0x0A, f.dpr as i32, 0, 120, 10, "DPR")),
-        ))
-        .child(tuning_tile(
-            "SHO",
-            "Shock / Vib",
-            &format!("{}%", f.sho),
-            T::text(),
-            Some((0x03, f.sho as i32, 0, 100, 10, "SHO")),
-        ))
-        .child(tuning_tile("BLI", "Brake Level Ind", &bli_str, T::text_sec(), None))
-        .child(tuning_tile("BRF", "Brake Force", &format!("{}%", f.brf), T::err(), None))
-        .child(tuning_tile("DRI", "Drift Mode", &dri_str, T::text_sec(), None));
+        .child(param_tile("dpr", "DPR", "Damper Eff", format!("{}%", f.dpr), T::text(), Some(0x0A), 10, f.dpr.saturating_sub(10) as i32, (f.dpr + 10).min(120) as i32, cx))
+        .child(param_tile("sho", "SHO", "Shock / Vib", format!("{}%", f.sho), T::text(), Some(0x03), 3, f.sho.saturating_sub(10) as i32, (f.sho + 10).min(100) as i32, cx))
+        .child(param_tile("bli", "BLI", "Brake Ind", bli_str, T::text_sec(), None, 4, bli_dec, bli_inc, cx))
+        .child(param_tile("brf", "BRF", "Brake Force", format!("{}%", f.brf), T::err(), None, 13, f.brf.saturating_sub(5) as i32, (f.brf + 5).min(100) as i32, cx))
+        .child(param_tile("dri", "DRI", "Drift Mode", dri_str, T::text_sec(), Some(0x07), 7, dri_dec, dri_inc, cx));
 
     let tuning_row4 = div()
         .flex()
         .gap(px(6.0))
-        .child(tuning_tile("MPS", "Multi-Pos Sw", mps_str, T::cyan(), None))
-        .child(tuning_tile("APM", "Adv Paddles", apm_str, T::cyan(), None))
-        .child(tuning_tile("FUL", "FullForce", &ful_str, T::muted(), None))
-        .child(tuning_tile(
-            "BIL",
-            "Button Illum",
-            if f.bil == 0 { "ON" } else { "OFF" },
-            T::text_sec(),
-            None,
-        ))
-        .child(tuning_tile(
-            "ROT",
-            "Display Rot",
-            if f.rot == 0 { "ON" } else { "OFF" },
-            T::text_sec(),
-            None,
-        ));
+        .child(param_tile("mps", "MPS", "Multi-Pos", mps_str.into(), T::cyan(), Some(0x10), 16, f.mps.saturating_sub(1) as i32, (f.mps + 1).min(3) as i32, cx))
+        .child(param_tile("apm", "APM", "Adv Paddles", apm_str.into(), T::cyan(), None, 17, f.apm.saturating_sub(1) as i32, (f.apm + 1).min(3) as i32, cx))
+        .child(param_tile("ful", "FUL", "FullForce", ful_str, T::muted(), Some(0x14), 20, f.ful.saturating_sub(5) as i32, (f.ful + 5).min(100) as i32, cx))
+        .child(param_tile("bil", "BIL", "Btn Illum", if f.bil == 0 { "ON".into() } else { "OFF".into() }, T::text_sec(), Some(0x15), 21, 1, 0, cx))
+        .child(param_tile("rot", "ROT", "Disp Rot", if f.rot == 0 { "ON".into() } else { "OFF".into() }, T::text_sec(), Some(0x16), 22, 1, 0, cx));
 
     let fanatec_tuning_card = modular_card(
-        "Fanatec Wheel Base — Complete Tuning Menu (All 20 Base Settings Live)",
+        "Fanatec Wheel Base — Complete Tuning Menu (All 20 Base Settings Editable)",
         shell.edit_layout,
         div()
             .flex()
@@ -493,7 +535,15 @@ pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                 f.connected,
                 &format!("{} · {:.0} Nm", slot_label, f.max_torque_nm),
                 "OFFLINE",
-            )),
+            ))
+            .child(
+                pill_btn("ft-defaults", "↺ Defaults", false).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.backend.request_fanatec_defaults();
+                        cx.notify();
+                    },
+                )),
+            ),
         div()
             .flex()
             .flex_col()
@@ -501,74 +551,7 @@ pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
             .child(tuning_row1)
             .child(tuning_row2)
             .child(tuning_row3)
-            .child(tuning_row4)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .pt(px(2.0))
-                    .text_size(px(10.0))
-                    .text_color(T::muted())
-                    .child(format!(
-                        "Auto-Setup Quick Tune: {}",
-                        if f.auto_setup_available {
-                            "Click − / + on FFB tiles below to send live via Fanatec SDK"
-                        } else {
-                            "Read-only (Auto-Setup unavailable)"
-                        }
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(4.0))
-                            .child(
-                                pill_btn("ft-ff-dn", "FF −5%", false).on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        let v = this.backend.snapshot.read().hardware.fanatec.ff.saturating_sub(5);
-                                        this.backend.request_fanatec_param(0x02, v as i32, "FF");
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                            .child(
-                                pill_btn("ft-ff-up", "FF +5%", false).on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        let v = (this.backend.snapshot.read().hardware.fanatec.ff + 5).min(100);
-                                        this.backend.request_fanatec_param(0x02, v as i32, "FF");
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                            .child(
-                                pill_btn("ft-ndp-dn", "NDP −5", false).on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        let v = this.backend.snapshot.read().hardware.fanatec.ndp.saturating_sub(5);
-                                        this.backend.request_fanatec_param(0x0B, v as i32, "NDP");
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                            .child(
-                                pill_btn("ft-ndp-up", "NDP +5", false).on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        let v = (this.backend.snapshot.read().hardware.fanatec.ndp + 5).min(100);
-                                        this.backend.request_fanatec_param(0x0B, v as i32, "NDP");
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                            .child(
-                                pill_btn("ft-ffs-tog", "Toggle LIN/PEAK", false).on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        let next = if this.backend.snapshot.read().hardware.fanatec.ffs == 0 { 1 } else { 0 };
-                                        this.backend.request_fanatec_param(0x05, next, "FFS");
-                                        cx.notify();
-                                    },
-                                )),
-                            ),
-                    ),
-            ),
+            .child(tuning_row4),
     );
 
     // Fanatec Wheel Mouse Emulation Card (Live Native Driver Detection + Rigmaster Fallback + Non-Blocking Learn)
@@ -1519,51 +1502,4 @@ fn meta_chip(text: &str, color: Rgba) -> Div {
         .text_size(px(9.5))
         .text_color(color)
         .child(text.to_string())
-}
-
-fn tuning_tile(
-    code: &str,
-    name: &str,
-    value: &str,
-    val_color: Rgba,
-    _editable: Option<(i32, i32, i32, i32, i32, &str)>,
-) -> Div {
-    div()
-        .flex_1()
-        .min_w_0()
-        .px(px(7.0))
-        .py(px(5.0))
-        .rounded(px(5.0))
-        .bg(T::well())
-        .border_1()
-        .border_color(T::border())
-        .flex()
-        .flex_col()
-        .gap(px(1.5))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_size(px(9.5))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(T::muted())
-                        .child(code.to_string()),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(val_color)
-                        .child(value.to_string()),
-                ),
-        )
-        .child(
-            div()
-                .text_size(px(9.0))
-                .text_color(T::text_sec())
-                .child(name.to_string()),
-        )
 }

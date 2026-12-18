@@ -265,6 +265,22 @@ struct FsbDeviceInfo {
     max_torque_nm: f32,
 }
 
+#[derive(Clone, Debug)]
+pub enum FanatecWriteCmd {
+    SetParam {
+        param_id: i32,
+        offset: usize,
+        value: i32,
+        label: String,
+    },
+    SetRawByte {
+        offset: usize,
+        value: u8,
+        label: String,
+    },
+    ResetDefaults,
+}
+
 pub struct FanatecBridge {
     _lib: libloading::Library,
     connect: unsafe extern "C" fn() -> i32,
@@ -274,7 +290,9 @@ pub struct FanatecBridge {
     is_auto_setup: unsafe extern "C" fn() -> i32,
     is_auto_setup_active: Option<unsafe extern "C" fn() -> i32>,
     tuning_get: unsafe extern "C" fn(*mut u8) -> i32,
+    tuning_set: Option<unsafe extern "C" fn(*const u8) -> i32>,
     tuning_set_param: unsafe extern "C" fn(i32, i32) -> i32,
+    tuning_set_defaults: Option<unsafe extern "C" fn() -> i32>,
 }
 
 impl FanatecBridge {
@@ -305,7 +323,15 @@ impl FanatecBridge {
                         .ok()
                         .map(|f| *f);
                     let tuning_get = *lib.get::<unsafe extern "C" fn(*mut u8) -> i32>(b"Fsb_TuningGet\0").ok()?;
+                    let tuning_set = lib
+                        .get::<unsafe extern "C" fn(*const u8) -> i32>(b"Fsb_TuningSet\0")
+                        .ok()
+                        .map(|f| *f);
                     let tuning_set_param = *lib.get::<unsafe extern "C" fn(i32, i32) -> i32>(b"Fsb_TuningSetParam\0").ok()?;
+                    let tuning_set_defaults = lib
+                        .get::<unsafe extern "C" fn() -> i32>(b"Fsb_TuningSetDefaults\0")
+                        .ok()
+                        .map(|f| *f);
                     return Some(Self {
                         _lib: lib,
                         connect,
@@ -315,7 +341,9 @@ impl FanatecBridge {
                         is_auto_setup,
                         is_auto_setup_active,
                         tuning_get,
+                        tuning_set,
                         tuning_set_param,
+                        tuning_set_defaults,
                     });
                 }
             }
@@ -401,6 +429,79 @@ impl FanatecBridge {
         unsafe {
             let rc = (self.tuning_set_param)(param_id, value);
             if rc == 0 { Ok(()) } else { Err(format!("Fanatec SDK returned error {rc}")) }
+        }
+    }
+
+    /// Applies any Fanatec tuning write (single FS_TM_PARAM or full 64-byte block write for BRF/BLI/APM)
+    /// and verifies whether the wheel base accepted it.
+    pub fn apply_write(&self, cmd: &FanatecWriteCmd) -> Result<String, String> {
+        unsafe {
+            match cmd {
+                FanatecWriteCmd::SetParam {
+                    param_id,
+                    offset,
+                    value,
+                    label,
+                } => {
+                    let rc = (self.tuning_set_param)(*param_id, *value);
+                    if rc == 0 {
+                        return Ok(format!("Fanatec {label} → {value} ✓"));
+                    }
+                    // Fallback: read-modify-write full 64-byte block
+                    if let Some(set_fn) = self.tuning_set {
+                        let mut raw = [0u8; 64];
+                        if (self.tuning_get)(raw.as_mut_ptr()) == 0 && *offset < 64 {
+                            raw[*offset] = *value as u8;
+                            let rc2 = set_fn(raw.as_ptr());
+                            if rc2 == 0 {
+                                return Ok(format!("Fanatec {label} → {value} ✓"));
+                            }
+                        }
+                    }
+                    Err(format!("Fanatec base rejected {label}={value} (rc={rc})"))
+                }
+                FanatecWriteCmd::SetRawByte { offset, value, label } => {
+                    let Some(set_fn) = self.tuning_set else {
+                        return Err("Fsb_TuningSet not exported by RigmasterFanatec.dll".into());
+                    };
+                    let mut raw = [0u8; 64];
+                    let grc = (self.tuning_get)(raw.as_mut_ptr());
+                    if grc != 0 {
+                        return Err(format!("Failed to read tuning block (rc={grc})"));
+                    }
+                    if *offset >= 64 {
+                        return Err("Invalid tuning byte offset".into());
+                    }
+                    let prev = raw[*offset];
+                    raw[*offset] = *value;
+                    let src = set_fn(raw.as_ptr());
+                    if src != 0 {
+                        return Err(format!(
+                            "Fanatec SDK rejected {label}→{value} (rc={src}; Fanatec firmware restricts {label} in Auto-Setup)"
+                        ));
+                    }
+                    // Re-read to confirm firmware accepted byte (Fanatec SDK marks BRF/BLI/APM as firmware-restricted on some bases)
+                    let mut verify = [0u8; 64];
+                    if (self.tuning_get)(verify.as_mut_ptr()) == 0 && verify[*offset] == prev && prev != *value {
+                        return Err(format!(
+                            "Sent {label}→{value}, but DD2 firmware locked {label} at {prev} (change via wheel Tuning Menu or Fanatec App)"
+                        ));
+                    }
+                    Ok(format!("Fanatec {label} → {value} ✓"))
+                }
+                FanatecWriteCmd::ResetDefaults => {
+                    if let Some(def_fn) = self.tuning_set_defaults {
+                        let rc = def_fn();
+                        if rc == 0 {
+                            Ok("Reset Fanatec Auto-Setup tuning to factory defaults ✓".into())
+                        } else {
+                            Err(format!("Fanatec Reset Defaults returned rc={rc}"))
+                        }
+                    } else {
+                        Err("Fsb_TuningSetDefaults not available".into())
+                    }
+                }
+            }
         }
     }
 }
