@@ -11,6 +11,7 @@ pub fn render_audio(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) ->
     let sonar = &snap.sonar;
     let meter = &snap.audio_meter;
     let simhub = &snap.simhub;
+    let batt = &snap.headset_battery;
 
     // Device list buttons for monitoring / speaker tests
     let mut dev_list = div().flex().flex_wrap().gap(px(6.0));
@@ -327,6 +328,84 @@ pub fn render_audio(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) ->
                         ),
                 ))),
         )
+        .child(modular_card(
+            "Modular Pitwall Overlay Components & Wireless Headset Battery",
+            shell.edit_layout,
+            status_pill(batt.detected, &batt.status_label, "NO WIRELESS HEADSET"),
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(T::text_sec())
+                                .child("Active HUD Modules:"),
+                        )
+                        .child(
+                            pill_btn("aud-ov-audio", if overlay.show_audio { "✓ 7.1 Audio" } else { "7.1 Audio" }, overlay.show_audio)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let mut s = this.backend.settings.write();
+                                    s.overlay.show_audio = !s.overlay.show_audio;
+                                    s.save();
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            pill_btn("aud-ov-batt", if overlay.show_battery { "✓ Headset Battery" } else { "Headset Battery" }, overlay.show_battery)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let mut s = this.backend.settings.write();
+                                    s.overlay.show_battery = !s.overlay.show_battery;
+                                    s.save();
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            pill_btn("aud-ov-fanatec", if overlay.show_fanatec { "✓ Fanatec Profile" } else { "Fanatec Profile" }, overlay.show_fanatec)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let mut s = this.backend.settings.write();
+                                    s.overlay.show_fanatec = !s.overlay.show_fanatec;
+                                    s.save();
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            pill_btn("aud-ov-nv", if overlay.show_nvidia { "✓ NVIDIA Profiles" } else { "NVIDIA Profiles" }, overlay.show_nvidia)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let mut s = this.backend.settings.write();
+                                    s.overlay.show_nvidia = !s.overlay.show_nvidia;
+                                    s.save();
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            pill_btn("aud-ov-health", if overlay.show_health { "✓ Rig Health" } else { "Rig Health" }, overlay.show_health)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let mut s = this.backend.settings.write();
+                                    s.overlay.show_health = !s.overlay.show_health;
+                                    s.save();
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    pill_btn(
+                        "aud-pop-modular-hud",
+                        if shell.has_overlay() { "Hide Pitwall HUD" } else { "◰ Open Modular HUD" },
+                        true,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_sound_overlay(cx);
+                    })),
+                ),
+        ))
 }
 
 fn sonar_step_row(label: &str, ok: bool) -> Div {

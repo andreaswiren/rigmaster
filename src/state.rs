@@ -3,6 +3,7 @@ use crate::backend::{
     audio_sonar::SonarStatus,
     config_timeline::ConfigTimelineSnapshot,
     hardware_inputs::{HardwareTelemetrySnapshot, MozaHandbrakeConfig, WheelMouseConfig},
+    headset_battery::HeadsetBatterySnapshot,
     marvin_ffb::MarvinComplianceSnapshot,
     nvidia_surround::DisplayComplianceReport,
     paths,
@@ -69,6 +70,16 @@ pub struct OverlaySettings {
     pub compact_mode: bool,
     pub always_on_top: bool,
     pub opacity: f32, // 0.35..1.0
+    #[serde(default = "default_true")]
+    pub show_audio: bool,
+    #[serde(default = "default_true")]
+    pub show_battery: bool,
+    #[serde(default = "default_true")]
+    pub show_fanatec: bool,
+    #[serde(default = "default_true")]
+    pub show_nvidia: bool,
+    #[serde(default)]
+    pub show_health: bool,
 }
 
 impl Default for OverlaySettings {
@@ -78,8 +89,28 @@ impl Default for OverlaySettings {
             db_mode: true,
             compact_mode: false,
             always_on_top: true,
-            opacity: 0.86,
+            opacity: 0.88,
+            show_audio: true,
+            show_battery: true,
+            show_fanatec: true,
+            show_nvidia: true,
+            show_health: false,
         }
+    }
+}
+
+impl OverlaySettings {
+    pub fn preferred_height(&self) -> f32 {
+        if self.compact_mode {
+            return 126.0;
+        }
+        let mut h: f32 = 86.0; // header + module bar + footer
+        if self.show_audio { h += 164.0; }
+        if self.show_battery { h += 74.0; }
+        if self.show_fanatec { h += 126.0; }
+        if self.show_nvidia { h += 116.0; }
+        if self.show_health { h += 46.0; }
+        h.clamp(160.0, 680.0)
     }
 }
 
@@ -145,6 +176,7 @@ impl PersistedSettings {
 pub struct SharedSnapshot {
     pub system: SystemHealthSnapshot,
     pub audio_meter: AudioMeterSnapshot,
+    pub headset_battery: HeadsetBatterySnapshot,
     pub sonar: SonarStatus,
     pub displays: DisplayComplianceReport,
     pub hardware: HardwareTelemetrySnapshot,
@@ -324,7 +356,12 @@ impl AppBackend {
                     }
 
                     let marvin = crate::backend::marvin_ffb::load_marvin_snapshot();
-                    snap.write().marvin = marvin;
+                    let headset_batt = crate::backend::headset_battery::poll_headset_battery();
+                    {
+                        let mut w = snap.write();
+                        w.marvin = marvin;
+                        w.headset_battery = headset_batt;
+                    }
 
                     let mut system = sys_mon.poll(false);
                     {

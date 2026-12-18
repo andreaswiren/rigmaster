@@ -1,17 +1,21 @@
+use crate::backend::nvidia_surround;
 use crate::state::AppBackend;
 use crate::theme::PitwallTheme as T;
 use crate::ui::render_led_meters;
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::time::Duration;
 
-/// Independent Always-on-Top Transparent 7.1 Sound Overlay window (native GPUI port of `sound_overlay.py`).
+/// Independent Always-on-Top Transparent Modular Pitwall HUD Overlay.
+/// Component-based: toggle 7.1 Audio Monitor, Headset Battery, Fanatec Profile & Quick-Tune,
+/// NVIDIA Display/Surround Profile Switcher, and Rig Health independently.
 pub struct SoundOverlayView {
     backend: AppBackend,
 }
 
 impl SoundOverlayView {
     pub fn new(backend: AppBackend, cx: &mut Context<Self>) -> Self {
-        // 30fps live meter refresh loop
+        // 30fps live HUD refresh loop
         cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_millis(33)).await;
             let ok = this.update(cx, |_, cx| cx.notify()).is_ok();
@@ -24,16 +28,10 @@ impl SoundOverlayView {
     }
 
     pub fn open_window(backend: AppBackend, cx: &mut App) -> Task<Result<AnyWindowHandle>> {
-        let compact = backend.settings.read().overlay.compact_mode;
-        let bounds = Bounds::centered(
-            None,
-            if compact {
-                size(px(260.0), px(120.0))
-            } else {
-                size(px(360.0), px(228.0))
-            },
-            cx,
-        );
+        let ov = backend.settings.read().overlay.clone();
+        let w = if ov.compact_mode { 300.0 } else { 400.0 };
+        let h = ov.preferred_height();
+        let bounds = Bounds::centered(None, size(px(w), px(h)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: None,
@@ -57,17 +55,23 @@ impl SoundOverlayView {
 
 impl Render for SoundOverlayView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let meter = self.backend.snapshot.read().audio_meter.clone();
+        let snap = self.backend.snapshot.read().clone();
+        let meter = snap.audio_meter;
+        let batt = snap.headset_battery;
+        let hw = snap.hardware;
+        let disp = snap.displays;
+        let sys = snap.system;
         let overlay = self.backend.settings.read().overlay.clone();
+
         let alpha_byte = ((overlay.opacity.clamp(0.35, 1.0) * 255.0) as u32) & 0xFF;
         let bg = rgba((0x11100Fu32 << 8) | alpha_byte);
+        let card_bg = rgba((0x191817u32 << 8) | alpha_byte.saturating_add(14).min(250));
 
         let devices = meter.devices.clone();
         let cur_idx = devices
             .iter()
             .position(|d| d.name == meter.device_name)
             .unwrap_or(0);
-
         let short_name = meter
             .device_name
             .split(" (")
@@ -75,46 +79,61 @@ impl Render for SoundOverlayView {
             .unwrap_or(&meter.device_name)
             .to_string();
 
+        // ===================== COMPACT BORDERLESS STRIP MODE =====================
         if overlay.compact_mode {
-            // Borderless compact mode: drag anywhere, double-click anywhere to expand back
+            let hs_str = match (batt.headset_online, batt.headset_pct, batt.dock_battery_pct) {
+                (true, Some(p), Some(d)) => format!("🎧 {p}% · Dock {d}%"),
+                (false, _, Some(d)) => format!("🎧 Standby · Dock {d}%"),
+                _ => "🎧 --".into(),
+            };
             return div()
                 .id("sound-overlay-compact")
                 .size_full()
                 .bg(bg)
                 .border_1()
-                .border_color(rgba(0xFFF8EB22))
+                .border_color(rgba(0xFFF8EB28))
                 .rounded(px(9.0))
                 .p(px(8.0))
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
+                .gap(px(5.0))
                 .window_control_area(WindowControlArea::Drag)
                 .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
                     if ev.click_count() >= 2 {
-                        {
+                        let next_h = {
                             let mut s = this.backend.settings.write();
                             s.overlay.compact_mode = false;
                             s.save();
-                        }
-                        window.resize(size(px(360.0), px(228.0)));
+                            s.overlay.preferred_height()
+                        };
+                        window.resize(size(px(400.0), px(next_h)));
                         cx.notify();
                     }
                 }))
                 .child(
                     div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
                         .text_size(px(10.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(T::text())
-                        .flex()
-                        .justify_center()
-                        .child(format!("{short_name} · dbl-click to expand")),
+                        .child(hs_str)
+                        .child(
+                            div()
+                                .text_color(T::accent())
+                                .child(format!(
+                                    "FF {}% · Gear {} · dbl-click",
+                                    hw.fanatec.ff, hw.moza_shifter_gear
+                                )),
+                        ),
                 )
                 .child(render_led_meters(
                     &meter.channel_labels,
                     &meter.peaks,
                     &meter.peak_holds,
-                    16,
-                    68.0,
+                    14,
+                    66.0,
                     true,
                     overlay.db_mode,
                     true,
@@ -122,13 +141,540 @@ impl Render for SoundOverlayView {
                 .into_any_element();
         }
 
-        // Full transparent overlay mode
+        // ===================== MODULAR COMPONENT TOGGLE STRIP =====================
+        let mod_bar = div()
+            .px(px(8.0))
+            .py(px(5.0))
+            .bg(rgba(0x161513CC))
+            .border_b_1()
+            .border_color(rgba(0xFFF8EB14))
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .child(hud_mod_pill("hud-mod-audio", "♪ Audio", overlay.show_audio).on_click(
+                cx.listener(|this, _, window, cx| {
+                    let h = {
+                        let mut s = this.backend.settings.write();
+                        s.overlay.show_audio = !s.overlay.show_audio;
+                        s.save();
+                        s.overlay.preferred_height()
+                    };
+                    window.resize(size(px(400.0), px(h)));
+                    cx.notify();
+                }),
+            ))
+            .child(hud_mod_pill("hud-mod-batt", "⚡ Battery", overlay.show_battery).on_click(
+                cx.listener(|this, _, window, cx| {
+                    let h = {
+                        let mut s = this.backend.settings.write();
+                        s.overlay.show_battery = !s.overlay.show_battery;
+                        s.save();
+                        s.overlay.preferred_height()
+                    };
+                    window.resize(size(px(400.0), px(h)));
+                    cx.notify();
+                }),
+            ))
+            .child(hud_mod_pill("hud-mod-fanatec", "◎ Fanatec", overlay.show_fanatec).on_click(
+                cx.listener(|this, _, window, cx| {
+                    let h = {
+                        let mut s = this.backend.settings.write();
+                        s.overlay.show_fanatec = !s.overlay.show_fanatec;
+                        s.save();
+                        s.overlay.preferred_height()
+                    };
+                    window.resize(size(px(400.0), px(h)));
+                    cx.notify();
+                }),
+            ))
+            .child(hud_mod_pill("hud-mod-nv", "▣ NVIDIA", overlay.show_nvidia).on_click(
+                cx.listener(|this, _, window, cx| {
+                    let h = {
+                        let mut s = this.backend.settings.write();
+                        s.overlay.show_nvidia = !s.overlay.show_nvidia;
+                        s.save();
+                        s.overlay.preferred_height()
+                    };
+                    window.resize(size(px(400.0), px(h)));
+                    cx.notify();
+                }),
+            ))
+            .child(hud_mod_pill("hud-mod-health", "♥ Health", overlay.show_health).on_click(
+                cx.listener(|this, _, window, cx| {
+                    let h = {
+                        let mut s = this.backend.settings.write();
+                        s.overlay.show_health = !s.overlay.show_health;
+                        s.save();
+                        s.overlay.preferred_height()
+                    };
+                    window.resize(size(px(400.0), px(h)));
+                    cx.notify();
+                }),
+            ));
+
+        // ===================== MODULAR COMPONENT STACK =====================
+        let mut stack = div()
+            .id("hud-modules-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p(px(8.0))
+            .flex()
+            .flex_col()
+            .gap(px(7.0));
+
+        // --- MODULE 1: 7.1 WASAPI AUDIO MONITOR ---
+        if overlay.show_audio {
+            stack = stack.child(
+                div()
+                    .p(px(8.0))
+                    .rounded(px(7.0))
+                    .bg(card_bg)
+                    .border_1()
+                    .border_color(rgba(0xFFF8EB1A))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("hud-cycle-dev")
+                                    .px(px(6.0))
+                                    .py(px(1.5))
+                                    .rounded(px(4.0))
+                                    .bg(rgba(0xFFFFFF12))
+                                    .hover(|s| s.bg(rgba(0xFFFFFF22)))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(T::text())
+                                    .cursor_pointer()
+                                    .child(format!("♪ {short_name} ▾"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !devices.is_empty() {
+                                            let next = &devices[(cur_idx + 1) % devices.len()];
+                                            this.backend.request_audio_device(Some(next.name.clone()));
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(9.5))
+                                            .text_color(T::muted())
+                                            .child(format!("{}ch WASAPI", meter.peaks.len())),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("hud-db-btn")
+                                            .px(px(5.0))
+                                            .py(px(1.5))
+                                            .rounded(px(4.0))
+                                            .bg(rgba(0xFFFFFF16))
+                                            .hover(|s| s.bg(rgba(0xFFFFFF28)))
+                                            .text_size(px(9.5))
+                                            .text_color(T::text())
+                                            .cursor_pointer()
+                                            .child(if overlay.db_mode { "dB" } else { "%" })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let mut s = this.backend.settings.write();
+                                                s.overlay.db_mode = !s.overlay.db_mode;
+                                                s.save();
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(render_led_meters(
+                        &meter.channel_labels,
+                        &meter.peaks,
+                        &meter.peak_holds,
+                        14,
+                        92.0,
+                        false,
+                        overlay.db_mode,
+                        true,
+                    )),
+            );
+        }
+
+        // --- MODULE 2: HEADSET & DOCK BATTERY (ARCTIS NOVA PRO WIRELESS HID) ---
+        if overlay.show_battery {
+            let hs_pct = batt.headset_pct.unwrap_or(0);
+            let dock_pct = batt.dock_battery_pct.unwrap_or(0);
+            let hs_color = if !batt.headset_online {
+                T::muted()
+            } else if hs_pct <= 25 {
+                T::err()
+            } else if hs_pct <= 50 {
+                T::warn()
+            } else {
+                T::ok()
+            };
+            let dock_color = if dock_pct <= 25 {
+                T::warn()
+            } else {
+                T::cyan()
+            };
+
+            stack = stack.child(
+                div()
+                    .p(px(8.0))
+                    .rounded(px(7.0))
+                    .bg(card_bg)
+                    .border_1()
+                    .border_color(rgba(0xFFF8EB1A))
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_size(px(10.5))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(T::text())
+                                    .child(format!("🎧 {}", batt.model)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(if batt.headset_online { T::ok() } else { T::text_sec() })
+                                    .child(if !batt.detected {
+                                        "Not Detected"
+                                    } else if batt.headset_charging {
+                                        "⚡ Charging"
+                                    } else if batt.headset_online {
+                                        "● 2.4G Wireless"
+                                    } else {
+                                        "Standby"
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.0))
+                            .child(hud_batt_bar(
+                                "Headset",
+                                if batt.headset_online {
+                                    format!("{hs_pct}%")
+                                } else {
+                                    "Standby".into()
+                                },
+                                if batt.headset_online { hs_pct as f32 / 100.0 } else { 0.0 },
+                                hs_color,
+                            ))
+                            .child(hud_batt_bar(
+                                "Dock Spare",
+                                if batt.dock_battery_pct.is_some() {
+                                    format!("{dock_pct}%")
+                                } else {
+                                    "N/A".into()
+                                },
+                                dock_pct as f32 / 100.0,
+                                dock_color,
+                            )),
+                    ),
+            );
+        }
+
+        // --- MODULE 3: FANATEC PROFILE SETTINGS & QUICK TUNE ---
+        if overlay.show_fanatec {
+            let f = &hw.fanatec;
+            let slot = match f.setup_index {
+                1..=5 => format!("S_{}", f.setup_index),
+                6 => "A_S".into(),
+                _ => "Active".into(),
+            };
+            let sen_s = if f.sen == 0 { "AUTO".into() } else { format!("{}°", f.sen) };
+            let ffs_s = if f.ffs == 0 { "LIN" } else { "PEAK" };
+
+            stack = stack.child(
+                div()
+                    .p(px(8.0))
+                    .rounded(px(7.0))
+                    .bg(card_bg)
+                    .border_1()
+                    .border_color(rgba(0xFFF8EB1A))
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_size(px(10.5))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(T::text())
+                                    .child(format!(
+                                        "◎ Fanatec {} · {} ({:.0} Nm)",
+                                        if f.connected { "DD2" } else { "Offline" },
+                                        slot,
+                                        f.max_torque_nm
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .font_family("Consolas")
+                                    .text_size(px(10.0))
+                                    .text_color(T::cyan())
+                                    .child(format!(
+                                        "{:+.0}° · G:{}",
+                                        hw.steer_deg, hw.moza_shifter_gear
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .font_family("Consolas")
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(4.0))
+                            .text_size(px(9.5))
+                            .child(hud_kv_chip("SEN", &sen_s, T::accent()))
+                            .child(hud_kv_chip("FF", &format!("{}%", f.ff), T::accent()))
+                            .child(hud_kv_chip("FFS", ffs_s, T::cyan()))
+                            .child(hud_kv_chip("NDP", &format!("{}", f.ndp), T::text()))
+                            .child(hud_kv_chip("NFR", &format!("{}", f.nfr), T::text()))
+                            .child(hud_kv_chip("INT", &format!("{}", f.int_val), T::cyan()))
+                            .child(hud_kv_chip("FEI", &format!("{}", f.fei), T::text()))
+                            .child(hud_kv_chip("BRF", &format!("{}%", f.brf), T::err())),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(4.0))
+                                    .child(hud_action_btn("hud-ff-dn", "FF−").on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            let v = this.backend.snapshot.read().hardware.fanatec.ff.saturating_sub(5);
+                                            this.backend.request_fanatec_param(0x02, v as i32, "FF");
+                                            cx.notify();
+                                        },
+                                    )))
+                                    .child(hud_action_btn("hud-ff-up", "FF+").on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            let v = (this.backend.snapshot.read().hardware.fanatec.ff + 5).min(100);
+                                            this.backend.request_fanatec_param(0x02, v as i32, "FF");
+                                            cx.notify();
+                                        },
+                                    )))
+                                    .child(hud_action_btn("hud-ndp-dn", "NDP−").on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            let v = this.backend.snapshot.read().hardware.fanatec.ndp.saturating_sub(5);
+                                            this.backend.request_fanatec_param(0x0B, v as i32, "NDP");
+                                            cx.notify();
+                                        },
+                                    )))
+                                    .child(hud_action_btn("hud-ndp-up", "NDP+").on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            let v = (this.backend.snapshot.read().hardware.fanatec.ndp + 5).min(100);
+                                            this.backend.request_fanatec_param(0x0B, v as i32, "NDP");
+                                            cx.notify();
+                                        },
+                                    )))
+                                    .child(hud_action_btn("hud-ffs-tog", ffs_s).on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            let next = if this.backend.snapshot.read().hardware.fanatec.ffs == 0 { 1 } else { 0 };
+                                            this.backend.request_fanatec_param(0x05, next, "FFS");
+                                            cx.notify();
+                                        },
+                                    ))),
+                            )
+                            .child(
+                                div()
+                                    .font_family("Consolas")
+                                    .text_size(px(9.5))
+                                    .text_color(T::text_sec())
+                                    .child(format!(
+                                        "T{:.0} B{:.0} C{:.0} H{:.0}",
+                                        hw.throttle_pct,
+                                        hw.brake_pct,
+                                        hw.clutch_pct,
+                                        hw.moza_hb_out * 100.0
+                                    )),
+                            ),
+                    ),
+            );
+        }
+
+        // --- MODULE 4: NVIDIA DISPLAY & SURROUND QUICK SWITCHER ---
+        if overlay.show_nvidia {
+            let live_summary = disp
+                .live_displays
+                .first()
+                .map(|d| format!("{}×{} @ {}Hz", d.width, d.height, d.refresh_hz))
+                .unwrap_or_else(|| "No display".into());
+
+            let mut prof_btns = div().flex().flex_wrap().gap(px(4.0));
+            for (idx, p) in disp.saved_profiles.iter().take(4).enumerate() {
+                let p_apply = p.clone();
+                let p_name = p.name.clone();
+                let is_active = disp.active_profile_name.as_deref() == Some(p.name.as_str());
+                let res_hint = p
+                    .expected_displays
+                    .first()
+                    .map(|d| format!("{}×{}@{}", d.width, d.height, d.refresh_hz))
+                    .unwrap_or_default();
+                prof_btns = prof_btns.child(
+                    div()
+                        .id(SharedString::from(format!("hud-nv-prof-{idx}")))
+                        .px(px(7.0))
+                        .py(px(3.0))
+                        .rounded(px(4.0))
+                        .bg(if is_active { T::accent_bg() } else { rgba(0xFFFFFF12) })
+                        .border_1()
+                        .border_color(if is_active { T::accent() } else { rgba(0xFFFFFF1C) })
+                        .hover(|s| s.bg(rgba(0xFF6B0044)))
+                        .text_size(px(9.5))
+                        .text_color(if is_active { T::accent() } else { T::text() })
+                        .cursor_pointer()
+                        .child(format!("▶ {} ({})", p.name, res_hint))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            {
+                                let mut s = this.backend.settings.write();
+                                s.active_display_profile = Some(p_name.clone());
+                                s.save();
+                            }
+                            match nvidia_surround::apply_display_profile(&p_apply) {
+                                Ok(m) => this.backend.set_toast(m),
+                                Err(e) => this.backend.set_toast(e),
+                            }
+                            this.backend.force_refresh_slow();
+                            cx.notify();
+                        })),
+                );
+            }
+
+            stack = stack.child(
+                div()
+                    .p(px(8.0))
+                    .rounded(px(7.0))
+                    .bg(card_bg)
+                    .border_1()
+                    .border_color(rgba(0xFFF8EB1A))
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_size(px(10.5))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(T::text())
+                                    .child(format!(
+                                        "▣ {} · {live_summary}",
+                                        disp.gpu_name.replace("NVIDIA GeForce ", "")
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(if disp.compliant { T::ok_bg() } else { T::warn_bg() })
+                                    .text_size(px(9.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(if disp.compliant { T::ok() } else { T::warn() })
+                                    .child(if disp.compliant { "● OK" } else { "▲ DRIFT" }),
+                            ),
+                    )
+                    .child(prof_btns),
+            );
+        }
+
+        // --- MODULE 5: RIG HEALTH & LATENCY STRIP ---
+        if overlay.show_health {
+            let ir_ping = sys
+                .pings
+                .iter()
+                .find(|p| p.label.contains("iRacing"))
+                .and_then(|p| p.latency_ms)
+                .map(|m| format!("{m}ms"))
+                .unwrap_or_else(|| "--".into());
+            stack = stack.child(
+                div()
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .rounded(px(7.0))
+                    .bg(card_bg)
+                    .border_1()
+                    .border_color(rgba(0xFFF8EB1A))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .font_family("Consolas")
+                    .text_size(px(10.0))
+                    .text_color(T::text_sec())
+                    .child(format!(
+                        "♥ CPU {:.0}% · RAM {:.1}G · iR {ir_ping}",
+                        sys.cpu_pct, sys.ram_used_gb
+                    ))
+                    .child(
+                        div()
+                            .text_color(T::ok())
+                            .child(format!(
+                                "Apps {}/{}",
+                                sys.apps.iter().filter(|a| a.enabled && a.running).count(),
+                                sys.apps.iter().filter(|a| a.enabled).count()
+                            )),
+                    ),
+            );
+        }
+
+        let enabled_count = [
+            overlay.show_audio,
+            overlay.show_battery,
+            overlay.show_fanatec,
+            overlay.show_nvidia,
+            overlay.show_health,
+        ]
+        .iter()
+        .filter(|&&b| b)
+        .count();
+
+        if enabled_count == 0 {
+            stack = stack.child(
+                div()
+                    .p(px(14.0))
+                    .text_size(px(11.0))
+                    .text_color(T::muted())
+                    .child("Enable one or more HUD modules above (Audio, Battery, Fanatec, NVIDIA, Health)."),
+            );
+        }
+
+        // ===================== FULL MODULAR TRANSPARENT OVERLAY WINDOW =====================
         div()
             .id("sound-overlay-full")
             .size_full()
             .bg(bg)
             .border_1()
-            .border_color(rgba(0xFFF8EB28))
+            .border_color(rgba(0xFFF8EB2C))
             .rounded(px(10.0))
             .flex()
             .flex_col()
@@ -138,9 +684,9 @@ impl Render for SoundOverlayView {
                 div()
                     .h(px(30.0))
                     .px(px(8.0))
-                    .bg(rgba(0x1C1B19CC))
+                    .bg(rgba(0x1C1B19DD))
                     .border_b_1()
-                    .border_color(rgba(0xFFF8EB18))
+                    .border_color(rgba(0xFFF8EB1A))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -154,26 +700,19 @@ impl Render for SoundOverlayView {
                             .gap(px(6.0))
                             .min_w_0()
                             .window_control_area(WindowControlArea::Drag)
-                            .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(T::ok()))
+                            .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(T::accent()))
                             .child(
                                 div()
-                                    .id("hud-cycle-dev")
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .bg(rgba(0xFFFFFF12))
-                                    .hover(|s| s.bg(rgba(0xFFFFFF22)))
                                     .text_size(px(11.0))
+                                    .font_weight(FontWeight::BOLD)
                                     .text_color(T::text())
-                                    .cursor_pointer()
-                                    .child(format!("{short_name} ▾"))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if !devices.is_empty() {
-                                            let next = &devices[(cur_idx + 1) % devices.len()];
-                                            this.backend.request_audio_device(Some(next.name.clone()));
-                                            cx.notify();
-                                        }
-                                    })),
+                                    .child("RIGMASTER PITWALL HUD"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(T::muted())
+                                    .child(format!("({enabled_count} active)")),
                             ),
                     )
                     .child(
@@ -183,31 +722,12 @@ impl Render for SoundOverlayView {
                             .gap(px(4.0))
                             .child(
                                 div()
-                                    .id("hud-db-btn")
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .bg(rgba(0xFFFFFF16))
-                                    .hover(|s| s.bg(rgba(0xFFFFFF26)))
-                                    .text_size(px(10.0))
-                                    .text_color(T::text())
-                                    .cursor_pointer()
-                                    .child(if overlay.db_mode { "dB" } else { "%" })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let mut s = this.backend.settings.write();
-                                        s.overlay.db_mode = !s.overlay.db_mode;
-                                        s.save();
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                div()
                                     .id("hud-compact-btn")
                                     .px(px(6.0))
                                     .py(px(2.0))
                                     .rounded(px(4.0))
                                     .bg(rgba(0xFFFFFF16))
-                                    .hover(|s| s.bg(rgba(0xFFFFFF26)))
+                                    .hover(|s| s.bg(rgba(0xFFFFFF28)))
                                     .text_size(px(10.5))
                                     .text_color(T::text())
                                     .cursor_pointer()
@@ -218,19 +738,19 @@ impl Render for SoundOverlayView {
                                             s.overlay.compact_mode = true;
                                             s.save();
                                         }
-                                        window.resize(size(px(260.0), px(120.0)));
+                                        window.resize(size(px(300.0), px(126.0)));
                                         cx.notify();
                                     })),
                             )
                             .child(
                                 div()
                                     .id("hud-close-btn")
-                                    .px(px(6.0))
+                                    .px(px(7.0))
                                     .py(px(2.0))
                                     .rounded(px(4.0))
-                                    .hover(|s| s.bg(rgba(0xEF444444)))
-                                    .text_size(px(10.5))
-                                    .text_color(T::text_sec())
+                                    .hover(|s| s.bg(rgba(0xEF4444AA)).text_color(rgb(0xFFFFFF)))
+                                    .text_size(px(12.0))
+                                    .text_color(T::text())
                                     .cursor_pointer()
                                     .child("✕")
                                     .on_click(move |_, window, _| {
@@ -239,23 +759,12 @@ impl Render for SoundOverlayView {
                             ),
                     ),
             )
-            // Live 24-segment LED meter body
-            .child(
-                div().flex_1().px(px(10.0)).py(px(8.0)).child(render_led_meters(
-                    &meter.channel_labels,
-                    &meter.peaks,
-                    &meter.peak_holds,
-                    18,
-                    118.0,
-                    false,
-                    overlay.db_mode,
-                    true,
-                )),
-            )
-            // Opacity & info footer
+            .child(mod_bar)
+            .child(stack)
+            // Opacity & modular footer
             .child(
                 div()
-                    .h(px(28.0))
+                    .h(px(26.0))
                     .px(px(10.0))
                     .bg(rgba(0x161513CC))
                     .border_t_1()
@@ -263,21 +772,26 @@ impl Render for SoundOverlayView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .text_size(px(10.5))
+                    .text_size(px(10.0))
                     .text_color(T::text_sec())
-                    .child(format!("{} ch · WASAPI Peak", meter.peaks.len()))
+                    .child(
+                        div()
+                            .when_some(snap.last_toast.clone(), |d, t| d.text_color(T::cyan()).child(t))
+                            .when(snap.last_toast.is_none(), |d| d.child("Drag header · Click pills to toggle modules")),
+                    )
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
-                            .child(format!("Opacity {}%", (overlay.opacity * 100.0).round() as i32))
+                            .gap(px(5.0))
+                            .flex_shrink_0()
+                            .child(format!("{}%", (overlay.opacity * 100.0).round() as i32))
                             .child(
                                 div()
                                     .id("hud-op-down")
                                     .px(px(5.0))
                                     .rounded(px(3.0))
-                                    .bg(rgba(0xFFFFFF16))
+                                    .bg(rgba(0xFFFFFF18))
                                     .cursor_pointer()
                                     .child("−")
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -292,7 +806,7 @@ impl Render for SoundOverlayView {
                                     .id("hud-op-up")
                                     .px(px(5.0))
                                     .rounded(px(3.0))
-                                    .bg(rgba(0xFFFFFF16))
+                                    .bg(rgba(0xFFFFFF18))
                                     .cursor_pointer()
                                     .child("+")
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -306,4 +820,74 @@ impl Render for SoundOverlayView {
             )
             .into_any_element()
     }
+}
+
+fn hud_mod_pill(id: &'static str, label: &'static str, active: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px(px(6.5))
+        .py(px(2.5))
+        .rounded(px(4.0))
+        .bg(if active { T::accent_bg() } else { rgba(0xFFFFFF0C) })
+        .border_1()
+        .border_color(if active { T::accent() } else { rgba(0xFFFFFF18) })
+        .text_size(px(9.5))
+        .font_weight(if active { FontWeight::BOLD } else { FontWeight::NORMAL })
+        .text_color(if active { T::accent() } else { T::muted() })
+        .cursor_pointer()
+        .child(label)
+}
+
+fn hud_action_btn(id: &'static str, label: &str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px(px(6.0))
+        .py(px(2.0))
+        .rounded(px(4.0))
+        .bg(rgba(0xFFFFFF16))
+        .hover(|s| s.bg(rgba(0xFF6B0044)))
+        .text_size(px(9.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(T::text())
+        .cursor_pointer()
+        .child(label.to_string())
+}
+
+fn hud_kv_chip(k: &str, v: &str, color: Rgba) -> Div {
+    div()
+        .px(px(5.0))
+        .py(px(1.5))
+        .rounded(px(3.5))
+        .bg(rgba(0x00000044))
+        .border_1()
+        .border_color(rgba(0xFFFFFF14))
+        .flex()
+        .gap(px(3.0))
+        .child(div().text_color(T::muted()).child(k.to_string()))
+        .child(div().font_weight(FontWeight::BOLD).text_color(color).child(v.to_string()))
+}
+
+fn hud_batt_bar(label: &str, value_str: String, frac: f32, color: Rgba) -> Div {
+    div()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .gap(px(3.0))
+        .child(
+            div()
+                .flex()
+                .justify_between()
+                .text_size(px(9.5))
+                .child(div().text_color(T::text_sec()).child(label.to_string()))
+                .child(div().font_weight(FontWeight::BOLD).text_color(color).child(value_str)),
+        )
+        .child(
+            div()
+                .w_full()
+                .h(px(6.0))
+                .rounded(px(3.0))
+                .bg(rgba(0x00000066))
+                .overflow_hidden()
+                .child(div().h_full().w(relative(frac.clamp(0.0, 1.0))).bg(color)),
+        )
 }

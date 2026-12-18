@@ -240,7 +240,7 @@ impl Render for RigmasterShell {
                             .bg(T::elevated())
                             .text_size(px(10.0))
                             .text_color(T::text_sec())
-                            .child("v2.6 · Rust GPUI"),
+                            .child("v2.7 · Rust GPUI"),
                     ),
             )
             .child(
@@ -270,9 +270,9 @@ impl Render for RigmasterShell {
                         pill_btn(
                             "title-overlay-btn",
                             if self.overlay_window.is_some() {
-                                "● 7.1 Overlay ON"
+                                "● Pitwall HUD ON"
                             } else {
-                                "◰ 7.1 Overlay"
+                                "◰ Pitwall HUD"
                             },
                             false,
                         )

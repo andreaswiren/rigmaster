@@ -4,6 +4,7 @@ pub mod autostart;
 pub mod config_timeline;
 pub mod hardware_catalog;
 pub mod hardware_inputs;
+pub mod headset_battery;
 pub mod marvin_ffb;
 pub mod nvidia_surround;
 pub mod paths;
