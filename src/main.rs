@@ -101,6 +101,7 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
 
             let bounds = Bounds::centered(None, size(px(1480.0), px(900.0)), cx);
             let options = WindowOptions {
@@ -117,11 +118,11 @@ fn main() {
 
             let b = backend.clone();
             let rx_holder = std::rc::Rc::new(std::cell::RefCell::new(Some(tray_rx)));
-            gpui_kit::open_window(options, cx, move |_, cx| {
+            gpui_kit::open_window(options, cx, move |window, cx| {
                 #[cfg(windows)]
                 register_window_icon_and_tray_hook(start_minimized);
                 let rx = rx_holder.borrow_mut().take().unwrap_or_else(|| mpsc::channel().1);
-                cx.new(|cx| RigmasterShell::new(b.clone(), rx, cx))
+                cx.new(|cx| RigmasterShell::new(b.clone(), rx, window, cx))
             })
             .detach_and_log_err(cx);
         });

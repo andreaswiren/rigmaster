@@ -6,6 +6,7 @@ use crate::ui::{
     audio_view, compliance_view, dashboard, displays_view, hardware_view, pill_btn,
     render_led_meters, settings_view, timeline_view,
 };
+use gpui_kit::component::input::{EditorState, InputState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::sync::{Arc, Mutex, mpsc};
@@ -20,6 +21,10 @@ pub struct RigmasterShell {
     pub timeline_filter: String,
     pub selected_diff_target: Option<String>,
     pub selected_diff_event: Option<u64>,
+    pub config_search_input: Entity<InputState>,
+    pub config_editor: Entity<EditorState>,
+    pub config_edit_mode: bool,
+    pub editing_config_path: Option<String>,
     pub selected_marvin_idx: usize,
     pub hardware_tab: u8, // 0 = Live Inputs & HID, 1 = 5-Brand Catalog & Profiles
     pub catalog_brand_idx: usize,
@@ -31,7 +36,37 @@ impl RigmasterShell {
         self.overlay_window.is_some()
     }
 
-    pub fn new(backend: AppBackend, tray_rx: mpsc::Receiver<tray::TrayCommand>, cx: &mut Context<Self>) -> Self {
+    pub fn open_config_in_editor(
+        &mut self,
+        full_path: &str,
+        content: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = content.to_string();
+        self.config_editor.update(cx, |ed, cx| {
+            ed.set_value(text, window, cx);
+        });
+        self.editing_config_path = Some(full_path.to_string());
+        self.config_edit_mode = true;
+        cx.notify();
+    }
+
+    pub fn new(
+        backend: AppBackend,
+        tray_rx: mpsc::Receiver<tray::TrayCommand>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let config_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Search keys, values, or config lines…")
+        });
+        let config_editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .line_number(true)
+                .searchable(true)
+        });
         let rx = Arc::new(Mutex::new(tray_rx));
         // 30Hz UI repaint + tray command pump
         cx.spawn(async move |this, cx| loop {
@@ -76,6 +111,10 @@ impl RigmasterShell {
             timeline_filter: "ALL".into(),
             selected_diff_target: None,
             selected_diff_event: None,
+            config_search_input,
+            config_editor,
+            config_edit_mode: false,
+            editing_config_path: None,
             selected_marvin_idx: 0,
             hardware_tab: 0,
             catalog_brand_idx: 0,
@@ -201,7 +240,7 @@ impl Render for RigmasterShell {
                             .bg(T::elevated())
                             .text_size(px(10.0))
                             .text_color(T::text_sec())
-                            .child("v2.5 · Rust GPUI"),
+                            .child("v2.6 · Rust GPUI"),
                     ),
             )
             .child(

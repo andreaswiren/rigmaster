@@ -2,13 +2,18 @@ use crate::backend::config_timeline::{self, DiffLineKind, FullFileDiff};
 use crate::theme::PitwallTheme as T;
 use crate::ui::app_shell::RigmasterShell;
 use crate::ui::{modular_card, pill_btn, sim_badge, status_pill};
+use gpui_kit::component::input::{Editor, Input};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+
+const CONSOLE_FONT: &str = "Consolas";
 
 pub fn render_timeline(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) -> Div {
     let tl = shell.backend.snapshot.read().timeline.clone();
     let filter = shell.timeline_filter.clone();
     let drifted_total = tl.drifted_count();
+    let search_raw = shell.config_search_input.read(cx).value().to_string();
+    let search_q = search_raw.trim().to_lowercase();
 
     let filters = ["ALL", "iRacing", "LMU", "R3E", "ACE", "ACR", "AMS2", "SimHub", "Marvin"];
     let mut filter_bar = div().flex().flex_wrap().gap(px(5.0));
@@ -60,7 +65,7 @@ pub fn render_timeline(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
         );
     }
 
-    // Determine active inspection subject (selected event > selected file > first drifted file > first visible file)
+    // Active inspection subject (selected event > selected file > first drifted file > first visible file)
     let visible_targets: Vec<_> = tl
         .targets
         .iter()
@@ -101,7 +106,12 @@ pub fn render_timeline(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
         let p_acc = p_str.clone();
         let is_selected = active_target_path.as_deref() == Some(p_str.as_str());
 
-        let mut inline_diffs = div().flex().flex_wrap().gap(px(4.0)).pt(px(3.0));
+        let mut inline_diffs = div()
+            .flex()
+            .flex_wrap()
+            .gap(px(4.0))
+            .pt(px(3.0))
+            .font_family(CONSOLE_FONT);
         for d in t.drift_diffs.iter().take(3) {
             inline_diffs = inline_diffs.child(
                 div()
@@ -137,6 +147,7 @@ pub fn render_timeline(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.selected_diff_event = None;
                     this.selected_diff_target = Some(p_sel.clone());
+                    this.config_edit_mode = false;
                     cx.notify();
                 }))
                 .flex()
@@ -170,6 +181,7 @@ pub fn render_timeline(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                                 )
                                 .child(
                                     div()
+                                        .font_family(CONSOLE_FONT)
                                         .text_size(px(9.5))
                                         .text_color(T::muted())
                                         .child(format!(
@@ -230,175 +242,62 @@ pub fn render_timeline(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
         );
     }
 
-    // ===================== TOP RIGHT: FULL CONFIG DIFF & BASELINE INSPECTOR =====================
+    // ===================== TOP RIGHT: TERMINAL DIFF INSPECTOR & LIVE CONFIG EDITOR =====================
     let inspector_card = if let Some(diff) = inspected_diff {
         let p_acc = diff.full_path.clone();
         let p_rev = diff.full_path.clone();
-
-        // Key-value comparison table (Previous Value vs New/Current Value)
-        let mut kv_table = div().flex().flex_col().gap(px(3.0));
-        if !diff.key_diffs.is_empty() {
-            kv_table = kv_table.child(
-                div()
-                    .px(px(8.0))
-                    .py(px(4.0))
-                    .rounded(px(4.0))
-                    .bg(T::surface())
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .text_size(px(10.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(T::muted())
-                    .child(div().flex_1().child("SETTING KEY"))
-                    .child(div().w(px(170.0)).child("PREVIOUS VALUE"))
-                    .child(div().w(px(170.0)).child("NEW / CURRENT VALUE")),
-            );
-            for d in diff.key_diffs.iter().take(24) {
-                kv_table = kv_table.child(
-                    div()
-                        .px(px(8.0))
-                        .py(px(4.0))
-                        .rounded(px(4.0))
-                        .bg(T::well())
-                        .border_1()
-                        .border_color(T::border())
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .text_size(px(10.5))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(T::text())
-                                .child(d.key.clone()),
-                        )
-                        .child(
-                            div()
-                                .w(px(170.0))
-                                .px(px(6.0))
-                                .py(px(1.5))
-                                .rounded(px(4.0))
-                                .bg(rgba(0xEF444422))
-                                .text_color(T::err())
-                                .child(format!("− {}", d.old_val)),
-                        )
-                        .child(
-                            div()
-                                .w(px(170.0))
-                                .px(px(6.0))
-                                .py(px(1.5))
-                                .rounded(px(4.0))
-                                .bg(rgba(0x22C55E22))
-                                .text_color(T::ok())
-                                .child(format!("+ {}", d.new_val)),
-                        ),
-                );
-            }
-        }
-
-        // Unified line-by-line diff (or archived baseline full-file preview when identical)
-        let mut lines_box = div()
-            .p(px(8.0))
-            .rounded(px(6.0))
-            .bg(T::well())
-            .border_1()
-            .border_color(T::border())
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .text_size(px(10.0));
-
-        if !diff.identical && !diff.line_diffs.is_empty() {
-            lines_box = lines_box.child(
-                div()
-                    .pb(px(4.0))
-                    .mb(px(2.0))
-                    .border_b_1()
-                    .border_color(T::border())
-                    .text_size(px(10.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(T::text_sec())
-                    .child(format!(
-                        "Full-File Line Diff ({} line change(s) from archived snapshot)",
-                        diff.line_diffs
-                            .iter()
-                            .filter(|l| l.kind != DiffLineKind::Context)
-                            .count()
-                    )),
-            );
-            for dl in diff.line_diffs.iter().take(48) {
-                let (prefix, bg, fg) = match dl.kind {
-                    DiffLineKind::Removed => ("−", rgba(0xEF444424), T::err()),
-                    DiffLineKind::Added => ("+", rgba(0x22C55E24), T::ok()),
-                    DiffLineKind::Context => (" ", T::well(), T::muted()),
-                };
-                let ln = match (dl.old_line, dl.new_line) {
-                    (Some(o), Some(n)) => format!("{o:>4} {n:>4}"),
-                    (Some(o), None) => format!("{o:>4}     "),
-                    (None, Some(n)) => format!("     {n:>4}"),
-                    _ => "         ".into(),
-                };
-                lines_box = lines_box.child(
-                    div()
-                        .px(px(6.0))
-                        .py(px(1.5))
-                        .rounded(px(3.0))
-                        .bg(bg)
-                        .flex()
-                        .gap(px(8.0))
-                        .child(div().text_color(T::muted()).child(ln))
-                        .child(div().font_weight(FontWeight::BOLD).text_color(fg).child(prefix))
-                        .child(div().flex_1().min_w_0().text_color(fg).child(dl.text.clone())),
-                );
-            }
-        } else {
-            lines_box = lines_box.child(
-                div()
-                    .pb(px(4.0))
-                    .mb(px(2.0))
-                    .border_b_1()
-                    .border_color(T::border())
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(T::ok())
-                            .child("✓ File matches archived full baseline copy — showing saved snapshot preview:"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(9.5))
-                            .text_color(T::muted())
-                            .child(diff.old_snapshot_file.clone()),
-                    ),
-            );
-            for (ln, text) in diff.preview_lines.iter().take(18) {
-                lines_box = lines_box.child(
-                    div()
-                        .flex()
-                        .gap(px(8.0))
-                        .child(div().w(px(32.0)).text_color(T::muted()).child(format!("{ln:>4}")))
-                        .child(div().flex_1().min_w_0().text_color(T::text_sec()).child(text.clone())),
-                );
-            }
-        }
+        let p_edit = diff.full_path.clone();
+        let live_text_for_edit = diff.live_text.clone();
+        let in_edit_mode = shell.config_edit_mode
+            && shell.editing_config_path.as_deref() == Some(diff.full_path.as_str());
 
         let header_actions = div()
             .flex()
             .items_center()
-            .gap(px(6.0))
-            .when_some(active_event_id, |d, ev_id| {
+            .gap(px(5.0))
+            .when(!in_edit_mode, |d| {
+                let p_edit2 = p_edit.clone();
+                let txt2 = live_text_for_edit.clone();
                 d.child(
-                    pill_btn("diff-ack-ev", "✓ Accept Snapshot as Baseline", false).on_click(
+                    pill_btn("diff-edit-open", "✎ Edit File", false).on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            this.open_config_in_editor(&p_edit2, &txt2, window, cx);
+                        },
+                    )),
+                )
+            })
+            .when(in_edit_mode, |d| {
+                let p_save = diff.full_path.clone();
+                let p_save_acc = diff.full_path.clone();
+                d.child(
+                    pill_btn("diff-save-file", "💾 Save File", true).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            let content = this.config_editor.read(cx).value().to_string();
+                            match config_timeline::save_edited_config(&p_save, &content, false) {
+                                Ok(m) => {
+                                    this.config_edit_mode = false;
+                                    this.selected_diff_event = None;
+                                    this.selected_diff_target = Some(p_save.clone());
+                                    this.backend.set_toast(m);
+                                }
+                                Err(e) => this.backend.set_toast(e),
+                            }
+                            this.backend.force_refresh_slow();
+                            cx.notify();
+                        },
+                    )),
+                )
+                .child(
+                    pill_btn("diff-save-accept", "✓ Save & Accept Baseline", false).on_click(
                         cx.listener(move |this, _, _, cx| {
-                            match config_timeline::acknowledge_event_as_baseline(ev_id) {
-                                Ok(m) => this.backend.set_toast(m),
+                            let content = this.config_editor.read(cx).value().to_string();
+                            match config_timeline::save_edited_config(&p_save_acc, &content, true) {
+                                Ok(m) => {
+                                    this.config_edit_mode = false;
+                                    this.selected_diff_event = None;
+                                    this.selected_diff_target = Some(p_save_acc.clone());
+                                    this.backend.set_toast(m);
+                                }
                                 Err(e) => this.backend.set_toast(e),
                             }
                             this.backend.force_refresh_slow();
@@ -407,7 +306,30 @@ pub fn render_timeline(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                     ),
                 )
                 .child(
-                    pill_btn("diff-rest-ev", "↺ Restore This Snapshot", true).on_click(cx.listener(
+                    pill_btn("diff-edit-cancel", "✕ Cancel", false).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.config_edit_mode = false;
+                            cx.notify();
+                        },
+                    )),
+                )
+            })
+            .when(!in_edit_mode && active_event_id.is_some(), |d| {
+                let ev_id = active_event_id.unwrap_or(0);
+                d.child(
+                    pill_btn("diff-ack-ev", "✓ Accept as Baseline", false).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            match config_timeline::acknowledge_event_as_baseline(ev_id) {
+                                Ok(m) => this.backend.set_toast(m),
+                                Err(e) => this.backend.set_toast(e),
+                            }
+                            this.backend.force_refresh_slow();
+                            cx.notify();
+                        },
+                    )),
+                )
+                .child(
+                    pill_btn("diff-rest-ev", "↺ Restore Snapshot", true).on_click(cx.listener(
                         move |this, _, _, cx| {
                             match config_timeline::restore_event_snapshot(ev_id) {
                                 Ok(m) => this.backend.set_toast(m),
@@ -419,45 +341,368 @@ pub fn render_timeline(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                     )),
                 )
             })
-            .when(active_event_id.is_none(), |d| {
+            .when(!in_edit_mode && active_event_id.is_none(), |d| {
                 let p_acc2 = p_acc.clone();
                 let p_rev2 = p_rev.clone();
                 d.child(
-                    pill_btn("diff-accept-base", "✓ Accept Current as Baseline", false).on_click(
-                        cx.listener(move |this, _, _, cx| {
+                    pill_btn("diff-accept-base", "✓ Accept Baseline", false).on_click(cx.listener(
+                        move |this, _, _, cx| {
                             match config_timeline::pin_current_as_baseline(&p_acc2) {
                                 Ok(m) => this.backend.set_toast(m),
                                 Err(e) => this.backend.set_toast(e),
                             }
                             this.backend.force_refresh_slow();
                             cx.notify();
-                        }),
-                    ),
+                        },
+                    )),
                 )
                 .when(!diff.identical, |d2| {
                     d2.child(
-                        pill_btn("diff-revert-base", "↺ Revert to Baseline", true).on_click(
-                            cx.listener(move |this, _, _, cx| {
+                        pill_btn("diff-revert-base", "↺ Revert", true).on_click(cx.listener(
+                            move |this, _, _, cx| {
                                 match config_timeline::revert_to_baseline(&p_rev2) {
                                     Ok(m) => this.backend.set_toast(m),
                                     Err(e) => this.backend.set_toast(e),
                                 }
                                 this.backend.force_refresh_slow();
                                 cx.notify();
-                            }),
-                        ),
+                            },
+                        )),
                     )
                 })
             });
 
+        let body = if in_edit_mode {
+            // LIVE EDITABLE TERMINAL CONFIG EDITOR (Consolas / Mono + Line Numbers + Ctrl+F Search/Replace)
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(5.0))
+                        .bg(T::accent_bg())
+                        .border_1()
+                        .border_color(T::accent())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(10.5))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(T::accent())
+                                .child(format!(
+                                    "✎ Editing live file: {}  (Ctrl+F to Find & Replace · Ctrl+Z Undo)",
+                                    diff.file_label
+                                )),
+                        )
+                        .child(
+                            div()
+                                .font_family(CONSOLE_FONT)
+                                .text_size(px(9.5))
+                                .text_color(T::text_sec())
+                                .child(diff.full_path.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .rounded(px(6.0))
+                        .bg(T::well())
+                        .border_1()
+                        .border_color(T::border())
+                        .font_family(CONSOLE_FONT)
+                        .text_size(px(11.5))
+                        .child(Editor::new(&shell.config_editor).h(px(360.0)).bordered(false)),
+                )
+        } else {
+            // TERMINAL-FONT SEARCHABLE DIFF VIEWER
+            let filtered_kv: Vec<_> = diff
+                .key_diffs
+                .iter()
+                .filter(|d| {
+                    search_q.is_empty()
+                        || d.key.to_lowercase().contains(&search_q)
+                        || d.old_val.to_lowercase().contains(&search_q)
+                        || d.new_val.to_lowercase().contains(&search_q)
+                })
+                .collect();
+
+            let filtered_line_diffs: Vec<_> = diff
+                .line_diffs
+                .iter()
+                .filter(|dl| search_q.is_empty() || dl.text.to_lowercase().contains(&search_q))
+                .collect();
+
+            let filtered_preview: Vec<_> = diff
+                .preview_lines
+                .iter()
+                .filter(|(_, text)| search_q.is_empty() || text.to_lowercase().contains(&search_q))
+                .collect();
+
+            let match_badge = if !search_q.is_empty() {
+                if !diff.identical {
+                    format!(
+                        "{} key(s) · {} diff line(s)",
+                        filtered_kv.len(),
+                        filtered_line_diffs.len()
+                    )
+                } else {
+                    format!(
+                        "{} / {} line(s) matched",
+                        filtered_preview.len(),
+                        diff.preview_lines.len()
+                    )
+                }
+            } else {
+                format!("{} total lines", diff.preview_lines.len())
+            };
+
+            let search_row = div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .font_family(CONSOLE_FONT)
+                        .text_size(px(11.0))
+                        .child(Input::new(&shell.config_search_input)),
+                )
+                .child(
+                    div()
+                        .px(px(7.0))
+                        .py(px(4.0))
+                        .rounded(px(4.0))
+                        .bg(T::surface())
+                        .border_1()
+                        .border_color(T::border())
+                        .font_family(CONSOLE_FONT)
+                        .text_size(px(10.0))
+                        .text_color(if !search_q.is_empty() { T::cyan() } else { T::muted() })
+                        .child(match_badge),
+                )
+                .when(!search_q.is_empty(), |d| {
+                    d.child(
+                        pill_btn("diff-clear-search", "✕ Clear", false).on_click(cx.listener(
+                            |this, _, window, cx| {
+                                this.config_search_input.update(cx, |inp, cx| {
+                                    inp.set_value("", window, cx);
+                                });
+                                cx.notify();
+                            },
+                        )),
+                    )
+                });
+
+            // Structured key-value comparison table in terminal monospace font
+            let mut kv_table = div().flex().flex_col().gap(px(3.0)).font_family(CONSOLE_FONT);
+            if !filtered_kv.is_empty() {
+                kv_table = kv_table.child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(4.0))
+                        .bg(T::surface())
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(T::muted())
+                        .child(div().flex_1().child("SETTING KEY"))
+                        .child(div().w(px(175.0)).child("PREVIOUS VALUE"))
+                        .child(div().w(px(175.0)).child("NEW / CURRENT VALUE")),
+                );
+                for d in filtered_kv.iter().take(32) {
+                    kv_table = kv_table.child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(4.0))
+                            .bg(T::well())
+                            .border_1()
+                            .border_color(T::border())
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .text_size(px(10.5))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(T::text())
+                                    .child(d.key.clone()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(175.0))
+                                    .px(px(6.0))
+                                    .py(px(1.5))
+                                    .rounded(px(4.0))
+                                    .bg(rgba(0xEF444422))
+                                    .text_color(T::err())
+                                    .child(format!("− {}", d.old_val)),
+                            )
+                            .child(
+                                div()
+                                    .w(px(175.0))
+                                    .px(px(6.0))
+                                    .py(px(1.5))
+                                    .rounded(px(4.0))
+                                    .bg(rgba(0x22C55E22))
+                                    .text_color(T::ok())
+                                    .child(format!("+ {}", d.new_val)),
+                            ),
+                    );
+                }
+            }
+
+            // Terminal-font unified diff or searchable file preview
+            let mut lines_box = div()
+                .p(px(8.0))
+                .rounded(px(6.0))
+                .bg(T::well())
+                .border_1()
+                .border_color(T::border())
+                .font_family(CONSOLE_FONT)
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .text_size(px(10.5));
+
+            if !diff.identical && !diff.line_diffs.is_empty() {
+                lines_box = lines_box.child(
+                    div()
+                        .pb(px(4.0))
+                        .mb(px(2.0))
+                        .border_b_1()
+                        .border_color(T::border())
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(T::text_sec())
+                        .child(format!(
+                            "Unified Console Diff ({} matching line(s) · Consolas)",
+                            filtered_line_diffs.len()
+                        )),
+                );
+                if filtered_line_diffs.is_empty() {
+                    lines_box = lines_box.child(
+                        div()
+                            .py(px(8.0))
+                            .text_color(T::muted())
+                            .child(format!("No diff lines match \"{}\"", search_raw.trim())),
+                    );
+                } else {
+                    for dl in filtered_line_diffs.iter().take(60) {
+                        let (prefix, bg, fg) = match dl.kind {
+                            DiffLineKind::Removed => ("-", rgba(0xEF444424), T::err()),
+                            DiffLineKind::Added => ("+", rgba(0x22C55E24), T::ok()),
+                            DiffLineKind::Context => (" ", T::well(), T::muted()),
+                        };
+                        let ln = match (dl.old_line, dl.new_line) {
+                            (Some(o), Some(n)) => format!("{o:>4} {n:>4}"),
+                            (Some(o), None) => format!("{o:>4}     "),
+                            (None, Some(n)) => format!("     {n:>4}"),
+                            _ => "         ".into(),
+                        };
+                        lines_box = lines_box.child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.5))
+                                .rounded(px(3.0))
+                                .bg(bg)
+                                .flex()
+                                .gap(px(8.0))
+                                .child(div().text_color(T::muted()).child(ln))
+                                .child(div().font_weight(FontWeight::BOLD).text_color(fg).child(prefix))
+                                .child(div().flex_1().min_w_0().text_color(fg).child(dl.text.clone())),
+                        );
+                    }
+                }
+            } else {
+                lines_box = lines_box.child(
+                    div()
+                        .pb(px(4.0))
+                        .mb(px(2.0))
+                        .border_b_1()
+                        .border_color(T::border())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(T::ok())
+                                .child(if search_q.is_empty() {
+                                    "✓ Matches archived baseline copy (search above or click ✎ Edit File):".into()
+                                } else {
+                                    format!(
+                                        "🔍 Showing {} matching line(s) in {}:",
+                                        filtered_preview.len(),
+                                        diff.file_label
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .text_color(T::muted())
+                                .child(diff.old_snapshot_file.clone()),
+                        ),
+                );
+                if filtered_preview.is_empty() {
+                    lines_box = lines_box.child(
+                        div()
+                            .py(px(8.0))
+                            .text_color(T::muted())
+                            .child(format!("No config lines match \"{}\"", search_raw.trim())),
+                    );
+                } else {
+                    for (ln, text) in filtered_preview.iter().take(28) {
+                        lines_box = lines_box.child(
+                            div()
+                                .px(px(4.0))
+                                .py(px(1.0))
+                                .rounded(px(3.0))
+                                .bg(if !search_q.is_empty() { rgba(0x38BDF818) } else { T::well() })
+                                .flex()
+                                .gap(px(8.0))
+                                .child(div().w(px(36.0)).text_color(T::muted()).child(format!("{ln:>4}")))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_color(if !search_q.is_empty() { T::text() } else { T::text_sec() })
+                                        .child(text.clone()),
+                                ),
+                        );
+                    }
+                }
+            }
+
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(7.0))
+                .child(search_row)
+                .when(!filtered_kv.is_empty(), |d| d.child(kv_table))
+                .child(lines_box)
+        };
+
         modular_card(
-            format!("Full Config Diff Inspector — {}", diff.title),
+            format!("Config Diff & Console Editor — {}", diff.title),
             shell.edit_layout,
             header_actions,
             div()
                 .flex()
                 .flex_col()
-                .gap(px(8.0))
+                .gap(px(7.0))
                 .child(
                     div()
                         .px(px(8.0))
@@ -466,6 +711,7 @@ pub fn render_timeline(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                         .bg(T::elevated())
                         .border_1()
                         .border_color(T::border())
+                        .font_family(CONSOLE_FONT)
                         .flex()
                         .items_center()
                         .justify_between()
@@ -474,32 +720,27 @@ pub fn render_timeline(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                             div()
                                 .text_color(T::text_sec())
                                 .child(format!(
-                                    "{} ({:.1} KB)  →  {} ({:.1} KB)",
+                                    "{} ({:.1} KB)  ->  {} ({:.1} KB)",
                                     diff.old_label,
                                     (diff.old_size_bytes as f32) / 1024.0,
                                     diff.new_label,
                                     (diff.new_size_bytes as f32) / 1024.0
                                 )),
                         )
-                        .child(
-                            div()
-                                .text_color(T::muted())
-                                .child(diff.full_path.clone()),
-                        ),
+                        .child(div().text_color(T::muted()).child(diff.full_path.clone())),
                 )
-                .when(!diff.key_diffs.is_empty(), |d| d.child(kv_table))
-                .child(lines_box),
+                .child(body),
         )
     } else {
         modular_card(
-            "Full Config Diff Inspector",
+            "Config Diff & Console Editor",
             shell.edit_layout,
             status_pill(true, "READY", ""),
             div()
                 .p(px(12.0))
                 .text_size(px(11.5))
                 .text_color(T::muted())
-                .child("Click any tracked config file or timeline event to inspect its archived snapshot copy, previous values, and full line-by-line diff."),
+                .child("Click any tracked config file or timeline event to search, diff, edit, and save."),
         )
     };
 
@@ -513,7 +754,10 @@ pub fn render_timeline(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
     {
         let ev_id = ev.id;
         let is_selected = active_event_id == Some(ev_id);
-        let mut diff_chips = div().flex().flex_wrap().gap(px(4.0));
+        let needs_ack = !ev.acknowledged
+            && !ev.origin.contains("Baseline")
+            && !ev.origin.contains("Revert");
+        let mut diff_chips = div().flex().flex_wrap().gap(px(4.0)).font_family(CONSOLE_FONT);
         for d in ev.diffs.iter().take(5) {
             diff_chips = diff_chips.child(
                 div()
@@ -525,13 +769,10 @@ pub fn render_timeline(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                     .border_color(T::border())
                     .text_size(px(10.0))
                     .text_color(T::warn())
-                    .child(format!("{}: {} → {}", d.key, d.old_val, d.new_val)),
+                    .child(format!("{}: {} -> {}", d.key, d.old_val, d.new_val)),
             );
         }
 
-        let needs_ack = !ev.acknowledged
-            && !ev.origin.contains("Baseline")
-            && !ev.origin.contains("Revert");
         events_col = events_col.child(
             div()
                 .id(SharedString::from(format!("tl-ev-row-{ev_id}")))
@@ -545,6 +786,7 @@ pub fn render_timeline(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.selected_diff_event = Some(ev_id);
+                    this.config_edit_mode = false;
                     cx.notify();
                 }))
                 .flex()
@@ -563,6 +805,7 @@ pub fn render_timeline(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                                 .gap(px(6.0))
                                 .child(
                                     div()
+                                        .font_family(CONSOLE_FONT)
                                         .text_size(px(10.0))
                                         .text_color(T::muted())
                                         .child(ev.timestamp.clone()),
@@ -689,7 +932,7 @@ pub fn render_timeline(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                 .flex_row()
                 .items_start()
                 .gap(px(10.0))
-                .child(div().w(px(450.0)).flex_shrink_0().child(modular_card(
+                .child(div().w(px(430.0)).flex_shrink_0().child(modular_card(
                     format!("Tracked Config Files ({})", visible_targets.len()),
                     shell.edit_layout,
                     status_pill(

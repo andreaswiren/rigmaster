@@ -57,6 +57,7 @@ pub struct FullFileDiff {
     pub key_diffs: Vec<ConfigKeyDiff>,
     pub line_diffs: Vec<DiffLine>,
     pub preview_lines: Vec<(usize, String)>,
+    pub live_text: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -421,12 +422,11 @@ pub fn load_target_diff(full_path: &str) -> Result<FullFileDiff, String> {
     let line_diffs = if identical {
         Vec::new()
     } else {
-        compute_line_diff(&b_text, &live_text, 120)
+        compute_line_diff(&b_text, &live_text, 400)
     };
-    let preview_lines: Vec<(usize, String)> = b_text
+    let preview_lines: Vec<(usize, String)> = live_text
         .lines()
         .enumerate()
-        .take(45)
         .map(|(i, l)| (i + 1, l.to_string()))
         .collect();
 
@@ -445,6 +445,7 @@ pub fn load_target_diff(full_path: &str) -> Result<FullFileDiff, String> {
         key_diffs,
         line_diffs,
         preview_lines,
+        live_text,
     })
 }
 
@@ -484,14 +485,14 @@ pub fn load_event_diff(event_id: u64) -> Result<FullFileDiff, String> {
     let line_diffs = if identical {
         Vec::new()
     } else {
-        compute_line_diff(&old_text, &new_text, 120)
+        compute_line_diff(&old_text, &new_text, 400)
     };
     let preview_lines: Vec<(usize, String)> = new_text
         .lines()
         .enumerate()
-        .take(45)
         .map(|(i, l)| (i + 1, l.to_string()))
         .collect();
+    let live_text = std::fs::read_to_string(&ev.full_path).unwrap_or(new_text);
 
     Ok(FullFileDiff {
         title: format!("{} · {} @ {} ({})", ev.sim, ev.file_label, ev.timestamp, ev.origin),
@@ -508,7 +509,29 @@ pub fn load_event_diff(event_id: u64) -> Result<FullFileDiff, String> {
         key_diffs,
         line_diffs,
         preview_lines,
+        live_text,
     })
+}
+
+/// Saves edited config text back to disk, archives a full snapshot copy, updates the timeline,
+/// and optionally accepts the saved version as the new compliant baseline.
+pub fn save_edited_config(
+    full_path: &str,
+    content: &str,
+    accept_baseline: bool,
+) -> Result<String, String> {
+    std::fs::write(full_path, content.as_bytes()).map_err(|e| format!("Failed to save {full_path}: {e}"))?;
+    let _ = scan_and_update_timeline();
+    let label = Path::new(full_path)
+        .file_name()
+        .map(|f| f.to_string_lossy().to_string())
+        .unwrap_or_else(|| full_path.into());
+    if accept_baseline {
+        pin_current_as_baseline(full_path)?;
+        Ok(format!("Saved {label} & accepted as new compliant baseline ✓"))
+    } else {
+        Ok(format!("Saved {label} to disk (full snapshot archived; diff logged)"))
+    }
 }
 
 /// Reverts a tracked file back to its pinned baseline snapshot copy.
