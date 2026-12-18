@@ -1,0 +1,507 @@
+use crate::backend::{config_timeline, marvin_ffb, nvidia_surround, system_health};
+use crate::state::{ActiveWorkspace, AppBackend};
+use crate::theme::PitwallTheme as T;
+use crate::ui::sound_overlay::SoundOverlayView;
+use crate::ui::{
+    audio_view, compliance_view, dashboard, displays_view, hardware_view, pill_btn,
+    render_led_meters, timeline_view,
+};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+use std::time::Duration;
+
+/// Concept C — "Modular Pitwall" GPUI Application Shell
+/// Slim 52px icon rail + 38px Workspace Ribbon with [Edit Layout] + modular bento viewport + 44px persistent live telemetry strip.
+pub struct RigmasterShell {
+    pub backend: AppBackend,
+    pub workspace: ActiveWorkspace,
+    pub edit_layout: bool,
+    pub timeline_filter: String,
+    pub selected_marvin_idx: usize,
+    overlay_window: Option<AnyWindowHandle>,
+}
+
+impl RigmasterShell {
+    pub fn new(backend: AppBackend, cx: &mut Context<Self>) -> Self {
+        // 30Hz UI repaint loop so live audio meters & Fanatec/Moza telemetry animate smoothly
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_millis(33)).await;
+            let ok = this.update(cx, |_, cx| cx.notify()).is_ok();
+            if !ok {
+                break;
+            }
+        })
+        .detach();
+
+        Self {
+            backend,
+            workspace: ActiveWorkspace::Cockpit,
+            edit_layout: false,
+            timeline_filter: "ALL".into(),
+            selected_marvin_idx: 0,
+            overlay_window: None,
+        }
+    }
+
+    pub fn toggle_sound_overlay(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.overlay_window.take() {
+            let _ = handle.update(cx, |_, window, _| {
+                window.remove_window();
+            });
+            self.backend.set_toast("Sound Overlay closed");
+            cx.notify();
+            return;
+        }
+
+        let backend = self.backend.clone();
+        let task = SoundOverlayView::open_window(backend, cx);
+        cx.spawn(async move |this, cx| {
+            if let Ok(handle) = task.await {
+                let _ = this.update(cx, |shell, cx| {
+                    shell.overlay_window = Some(handle);
+                    shell.backend.set_toast("7.1 Transparent Sound Overlay opened");
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn run_fix_all(&mut self) {
+        let snap = self.backend.snapshot.read().clone();
+        let mut actions = 0usize;
+
+        // 1. Re-apply active display profile if non-compliant
+        if !snap.displays.compliant {
+            if let Some(prof) = snap.displays.saved_profiles.first() {
+                if nvidia_surround::apply_display_profile(prof).is_ok() {
+                    actions += 1;
+                }
+            }
+        }
+        // 2. Revert drifted config files to baseline
+        for t in &snap.timeline.targets {
+            if t.drifted {
+                if config_timeline::revert_to_baseline(&t.full_path.to_string_lossy()).is_ok() {
+                    actions += 1;
+                }
+            }
+        }
+        // 3. Restore drifted Marvin contexts
+        for key in &snap.marvin.drifted_contexts {
+            if let Some(base) = snap.marvin.baselines.get(key) {
+                if marvin_ffb::write_marvin_context(base).is_ok() {
+                    actions += 1;
+                }
+            }
+        }
+        // 4. Launch enabled stopped companion apps with valid paths
+        for app in &snap.system.apps {
+            if app.enabled && !app.running && !app.launch_path.is_empty() {
+                if system_health::launch_app(&app.launch_path).is_ok() {
+                    actions += 1;
+                }
+            }
+        }
+
+        self.backend.set_toast(format!("Fix All executed ({actions} remediation(s) applied)"));
+        self.backend.force_refresh_slow();
+    }
+}
+
+impl Render for RigmasterShell {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let snap = self.backend.snapshot.read().clone();
+        let drifts = snap.total_drifts();
+
+        // Top 36px Win11 frameless titlebar (drag region separated from clickable controls)
+        let titlebar = div()
+            .h(px(36.0))
+            .px(px(12.0))
+            .bg(T::bg())
+            .border_b_1()
+            .border_color(T::border())
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(
+                        div()
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .rounded(px(5.0))
+                            .bg(T::accent_cta())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0xFFFFFF))
+                            .child("R"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(T::text())
+                            .child("RIGMASTER"),
+                    )
+                    .child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(1.5))
+                            .rounded(px(4.0))
+                            .bg(T::elevated())
+                            .text_size(px(10.0))
+                            .text_color(T::text_sec())
+                            .child("v2.0 · Rust GPUI"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(2.5))
+                            .rounded(px(5.0))
+                            .bg(T::surface())
+                            .border_1()
+                            .border_color(T::border())
+                            .text_size(px(11.0))
+                            .text_color(T::text_sec())
+                            .child(format!(
+                                "CPU {:.0}% · RAM {:.1}/{:.0}G · C: {:.0}G free",
+                                snap.system.cpu_pct,
+                                snap.system.ram_used_gb,
+                                snap.system.ram_total_gb,
+                                snap.system.disk_free_gb
+                            )),
+                    )
+                    .child(
+                        pill_btn(
+                            "title-overlay-btn",
+                            if self.overlay_window.is_some() {
+                                "● 7.1 Overlay ON"
+                            } else {
+                                "◰ 7.1 Overlay"
+                            },
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_sound_overlay(cx);
+                        })),
+                    )
+                    .child(
+                        pill_btn(
+                            "title-fix-all",
+                            if drifts > 0 {
+                                format!("Fix All ({drifts})")
+                            } else {
+                                "✓ Ready".into()
+                            },
+                            drifts > 0,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.run_fix_all();
+                            cx.notify();
+                        })),
+                    )
+                    // Custom Win11 / Arke window controls
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .pl(px(6.0))
+                            .ml(px(4.0))
+                            .border_l_1()
+                            .border_color(T::border())
+                            .child(
+                                div()
+                                    .id("win-min")
+                                    .w(px(26.0))
+                                    .h(px(24.0))
+                                    .rounded(px(4.0))
+                                    .hover(|s| s.bg(T::hover()))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.0))
+                                    .text_color(T::text_sec())
+                                    .cursor_pointer()
+                                    .child("─")
+                                    .on_click(|_, window, _| window.minimize_window()),
+                            )
+                            .child(
+                                div()
+                                    .id("win-max")
+                                    .w(px(26.0))
+                                    .h(px(24.0))
+                                    .rounded(px(4.0))
+                                    .hover(|s| s.bg(T::hover()))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.0))
+                                    .text_color(T::text_sec())
+                                    .cursor_pointer()
+                                    .child("□")
+                                    .on_click(|_, window, _| window.zoom_window()),
+                            )
+                            .child(
+                                div()
+                                    .id("win-close")
+                                    .w(px(26.0))
+                                    .h(px(24.0))
+                                    .rounded(px(4.0))
+                                    .hover(|s| s.bg(rgba(0xEF444455)).text_color(rgb(0xFFFFFF)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.0))
+                                    .text_color(T::text_sec())
+                                    .cursor_pointer()
+                                    .child("✕")
+                                    .on_click(|_, window, _| window.remove_window()),
+                            ),
+                    ),
+            );
+
+        // Concept C 38px Workspace Ribbon
+        let mut ribbon_tabs = div().flex().items_center().gap(px(2.0));
+        for ws in ActiveWorkspace::all() {
+            let active = self.workspace == *ws;
+            let w = *ws;
+            ribbon_tabs = ribbon_tabs.child(
+                div()
+                    .id(SharedString::from(format!("rib-tab-{:?}", w)))
+                    .h(px(38.0))
+                    .px(px(12.0))
+                    .flex()
+                    .items_center()
+                    .border_b_2()
+                    .border_color(if active { T::accent() } else { rgba(0x00000000) })
+                    .text_size(px(12.0))
+                    .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                    .text_color(if active { T::text() } else { T::text_sec() })
+                    .hover(|s| s.text_color(T::text()))
+                    .cursor_pointer()
+                    .child(w.label())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.workspace = w;
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let ribbon = div()
+            .h(px(38.0))
+            .px(px(12.0))
+            .bg(T::rail())
+            .border_b_1()
+            .border_color(T::border())
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(ribbon_tabs)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .when_some(snap.last_toast.clone(), |d, msg| {
+                        d.child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(T::accent_bg())
+                                .text_size(px(10.5))
+                                .text_color(T::accent())
+                                .child(msg),
+                        )
+                    })
+                    .child(
+                        pill_btn(
+                            "ribbon-edit-layout",
+                            if self.edit_layout { "✓ Done Editing" } else { "⊞ Edit Layout" },
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.edit_layout = !this.edit_layout;
+                            cx.notify();
+                        })),
+                    ),
+            );
+
+        // Slim 52px Left Icon Rail
+        let mut rail_icons = div().flex().flex_col().items_center().gap(px(4.0)).p(px(6.0));
+        for ws in ActiveWorkspace::all() {
+            let active = self.workspace == *ws;
+            let w = *ws;
+            rail_icons = rail_icons.child(
+                div()
+                    .id(SharedString::from(format!("rail-btn-{:?}", w)))
+                    .w(px(38.0))
+                    .h(px(36.0))
+                    .rounded(px(6.0))
+                    .bg(if active { T::active() } else { rgba(0x00000000) })
+                    .border_1()
+                    .border_color(if active { T::accent_border() } else { rgba(0x00000000) })
+                    .hover(|s| s.bg(T::hover()))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(15.0))
+                    .text_color(if active { T::accent() } else { T::text_sec() })
+                    .cursor_pointer()
+                    .child(w.short_icon())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.workspace = w;
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let left_rail = div()
+            .w(px(52.0))
+            .bg(T::rail())
+            .border_r_1()
+            .border_color(T::border())
+            .flex()
+            .flex_col()
+            .justify_between()
+            .child(rail_icons)
+            .child(
+                div()
+                    .p(px(8.0))
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w(px(10.0))
+                            .h(px(10.0))
+                            .rounded_full()
+                            .bg(if drifts == 0 { T::ok() } else { T::warn() }),
+                    ),
+            );
+
+        // Active Workspace Body
+        let content = match self.workspace {
+            ActiveWorkspace::Cockpit => dashboard::render_cockpit(self, cx),
+            ActiveWorkspace::Displays => displays_view::render_displays(self, cx),
+            ActiveWorkspace::Audio => audio_view::render_audio(self, cx),
+            ActiveWorkspace::Hardware => hardware_view::render_hardware(self, cx),
+            ActiveWorkspace::Compliance => compliance_view::render_compliance(self, cx),
+            ActiveWorkspace::Timeline => timeline_view::render_timeline(self, cx),
+        };
+
+        // Persistent 44px Live Telemetry & 7.1 Audio Footer Strip (Concept C signature)
+        let hw = &snap.hardware;
+        let audio = &snap.audio_meter;
+        let footer = div()
+            .h(px(44.0))
+            .px(px(12.0))
+            .bg(T::rail())
+            .border_t_1()
+            .border_color(T::border())
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .text_size(px(11.0))
+                    .child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(T::ok_bg())
+                            .text_color(T::ok())
+                            .font_weight(FontWeight::BOLD)
+                            .child("LIVE"),
+                    )
+                    .child(format!("Steer {:+.1}°", hw.steer_deg))
+                    .child(div().text_color(T::ok()).child(format!("T {:.0}%", hw.throttle_pct)))
+                    .child(div().text_color(T::err()).child(format!("B {:.0}%", hw.brake_pct)))
+                    .child(div().text_color(T::warn()).child(format!("HB {:.0}%", hw.moza_hb_out * 100.0)))
+                    .child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(1.5))
+                            .rounded(px(4.0))
+                            .bg(T::surface())
+                            .border_1()
+                            .border_color(T::border())
+                            .text_color(T::accent())
+                            .child(format!("Gear {}", hw.moza_shifter_gear)),
+                    )
+                    .child(
+                        div()
+                            .w(px(124.0))
+                            .child(render_led_meters(
+                                &audio.channel_labels,
+                                &audio.peaks,
+                                &audio.peak_holds,
+                                6,
+                                22.0,
+                                true,
+                                true,
+                                false,
+                            )),
+                    ),
+            )
+            .child(
+                pill_btn(
+                    "footer-pop-hud",
+                    if self.overlay_window.is_some() { "Hide 7.1 HUD" } else { "◰ Pop 7.1 HUD" },
+                    false,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_sound_overlay(cx);
+                })),
+            );
+
+        div()
+            .size_full()
+            .bg(T::bg())
+            .text_color(T::text())
+            .flex()
+            .flex_col()
+            .child(titlebar)
+            .child(ribbon)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_row()
+                    .child(left_rail)
+                    .child(
+                        div()
+                            .id("main-scroll-canvas")
+                            .flex_1()
+                            .min_w_0()
+                            .bg(T::canvas())
+                            .p(px(12.0))
+                            .overflow_y_scroll()
+                            .child(content),
+                    ),
+            )
+            .child(footer)
+    }
+}

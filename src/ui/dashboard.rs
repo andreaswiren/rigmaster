@@ -1,0 +1,699 @@
+use crate::backend::{config_timeline, nvidia_surround, system_health};
+use crate::state::ActiveWorkspace;
+use crate::theme::PitwallTheme as T;
+use crate::ui::app_shell::RigmasterShell;
+use crate::ui::{modular_card, pill_btn, render_led_meters, sim_badge, status_pill};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+
+pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) -> Div {
+    let snap = shell.backend.snapshot.read().clone();
+    let edit = shell.edit_layout;
+    let drifts = snap.total_drifts();
+
+    // --- CARD 1: RIG HEALTH & COMPLIANCE ---
+    let apps_enabled = snap.system.apps.iter().filter(|a| a.enabled).count();
+    let apps_up = snap.system.apps.iter().filter(|a| a.enabled && a.running).count();
+    let missing_app = snap
+        .system
+        .apps
+        .iter()
+        .find(|a| a.enabled && !a.running)
+        .cloned();
+
+    let sim_list = ["iRacing", "LMU", "R3E", "ACE", "ACR", "AMS2"];
+    let mut sim_chip_row = div().flex().flex_wrap().gap(px(4.0)).pt(px(4.0));
+    for sim in sim_list {
+        let found = snap.timeline.targets.iter().any(|t| t.sim == sim);
+        let drifted = snap.timeline.targets.iter().any(|t| t.sim == sim && t.drifted);
+        let (fg, bd, mark) = if !found {
+            (T::muted(), T::border(), "—")
+        } else if drifted {
+            (T::warn(), T::warn(), "▲")
+        } else {
+            (T::ok(), T::border(), "✓")
+        };
+        sim_chip_row = sim_chip_row.child(
+            div()
+                .id(SharedString::from(format!("cockpit-sim-{sim}")))
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .bg(T::elevated())
+                .border_1()
+                .border_color(bd)
+                .text_size(px(10.5))
+                .text_color(fg)
+                .cursor_pointer()
+                .child(format!("{sim} {mark}"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.timeline_filter = sim.to_string();
+                    this.workspace = ActiveWorkspace::Timeline;
+                    cx.notify();
+                })),
+        );
+    }
+
+    let health_card = modular_card(
+        "Rig Health & Compliance",
+        edit,
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(status_pill(drifts == 0, "ALL READY", &format!("{drifts} DRIFTS")))
+            .when(drifts > 0, |d| {
+                d.child(
+                    pill_btn("cockpit-fix-all", "Fix All", true)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.run_fix_all();
+                            cx.notify();
+                        })),
+                )
+            }),
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .text_size(px(12.0))
+            // NVIDIA Surround row
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pb(px(5.0))
+                    .border_b_1()
+                    .border_color(T::border())
+                    .child(format!(
+                        "{} Displays ({} active · {})",
+                        if snap.displays.compliant { "●" } else { "▲" },
+                        snap.displays.live_displays.len(),
+                        if snap.displays.surround_active { "Surround" } else { "Extended" }
+                    ))
+                    .child(status_pill(snap.displays.compliant, "COMPLIANT", "DRIFT")),
+            )
+            // Marvin FFB row
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pb(px(5.0))
+                    .border_b_1()
+                    .border_color(T::border())
+                    .child(format!(
+                        "{} Marvin FFB ({} car contexts)",
+                        if snap.marvin.drifted_contexts.is_empty() { "●" } else { "▲" },
+                        snap.marvin.contexts.len()
+                    ))
+                    .child(status_pill(
+                        snap.marvin.drifted_contexts.is_empty(),
+                        "SYNCED",
+                        &format!("{} DRIFT", snap.marvin.drifted_contexts.len()),
+                    )),
+            )
+            // SimHub row
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pb(px(5.0))
+                    .border_b_1()
+                    .border_color(T::border())
+                    .child(format!(
+                        "{} SimHub ({} configs tracked)",
+                        if snap.simhub.compliant { "●" } else { "▲" },
+                        snap.simhub.files.len()
+                    ))
+                    .child(status_pill(snap.simhub.compliant, "COMPLIANT", "DRIFT")),
+            )
+            // Companion apps row
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pb(px(5.0))
+                    .border_b_1()
+                    .border_color(T::border())
+                    .child(format!(
+                        "Companion Apps ({apps_up}/{apps_enabled} running · CPU {:.0}% · RAM {:.1}G)",
+                        snap.system.cpu_pct, snap.system.ram_used_gb
+                    ))
+                    .child(if let Some(app) = missing_app {
+                        let p = app.launch_path.clone();
+                        let name = app.name.clone();
+                        pill_btn("cockpit-launch-app", format!("Launch {name}"), false)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                match system_health::launch_app(&p) {
+                                    Ok(m) => this.backend.set_toast(m),
+                                    Err(e) => this.backend.set_toast(e),
+                                }
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    } else {
+                        status_pill(true, "ALL UP", "").into_any_element()
+                    }),
+            )
+            .child(sim_chip_row),
+    );
+
+    // --- CARD 2: EMBEDDED NVIDIA SURROUND TOPOLOGY MINI-MAP ---
+    let mut disp_boxes = div().flex().flex_wrap().items_center().justify_center().gap(px(6.0));
+    for (idx, d) in snap.displays.live_displays.iter().enumerate() {
+        let w_px = if d.is_surround_span { 196.0 } else { 112.0 };
+        disp_boxes = disp_boxes.child(
+            div()
+                .w(px(w_px))
+                .h(px(56.0))
+                .rounded(px(6.0))
+                .bg(if d.is_surround_span { T::accent_bg() } else { T::ok_bg() })
+                .border_1()
+                .border_color(if d.is_surround_span { T::accent() } else { T::ok() })
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(T::text())
+                        .child(format!(
+                            "D{}{}",
+                            idx + 1,
+                            if d.is_primary { " ★" } else { "" }
+                        )),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(T::text())
+                        .child(format!("{}×{}", d.width, d.height)),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(T::text_sec())
+                        .child(format!("{} Hz", d.refresh_hz)),
+                ),
+        );
+    }
+
+    let active_prof = snap
+        .displays
+        .active_profile_name
+        .clone()
+        .unwrap_or_else(|| "Current Baseline".into());
+    let first_prof = snap.displays.saved_profiles.first().cloned();
+
+    let surround_card = modular_card(
+        "NVIDIA Surround Topology",
+        edit,
+        div()
+            .id("cockpit-expand-displays")
+            .text_size(px(11.0))
+            .text_color(T::accent())
+            .cursor_pointer()
+            .child("Expand ↗")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.workspace = ActiveWorkspace::Displays;
+                cx.notify();
+            })),
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .p(px(12.0))
+                    .rounded(px(6.0))
+                    .bg(T::well())
+                    .border_1()
+                    .border_color(T::border())
+                    .min_h(px(104.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(T::text_sec())
+                            .child(format!(
+                                "{} · NVAPI {}",
+                                snap.displays.gpu_name,
+                                if snap.displays.nvapi_present { "Ready" } else { "N/A" }
+                            )),
+                    )
+                    .child(disp_boxes),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(T::text_sec())
+                            .child(format!("Profile: {active_prof}")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(6.0))
+                            .child(
+                                pill_btn("cockpit-save-disp", "Save Current", false).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        let res = nvidia_surround::save_current_as_profile("Rigmaster Saved");
+                                        this.backend.set_toast(match res {
+                                            Ok(p) => format!("Saved display profile '{}'", p.name),
+                                            Err(e) => e,
+                                        });
+                                        this.backend.force_refresh_slow();
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                pill_btn("cockpit-reapply-disp", "Re-Apply", true).on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        if let Some(p) = &first_prof {
+                                            match nvidia_surround::apply_display_profile(p) {
+                                                Ok(m) => this.backend.set_toast(m),
+                                                Err(e) => this.backend.set_toast(e),
+                                            }
+                                            this.backend.force_refresh_slow();
+                                            cx.notify();
+                                        }
+                                    }),
+                                ),
+                            ),
+                    ),
+            ),
+    );
+
+    // --- CARD 3: EMBEDDED 7.1 SOUND METERS ---
+    let audio_card = modular_card(
+        "7.1 Audio & Overlay",
+        edit,
+        div()
+            .id("cockpit-pop-hud")
+            .text_size(px(11.0))
+            .text_color(T::accent())
+            .cursor_pointer()
+            .child("Pop Out ◰")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_sound_overlay(cx);
+            })),
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(11.0))
+                    .child(
+                        div()
+                            .text_color(T::text_sec())
+                            .child(
+                                snap.audio_meter
+                                    .device_name
+                                    .split(" (")
+                                    .next()
+                                    .unwrap_or("Output")
+                                    .to_string(),
+                            ),
+                    )
+                    .child(status_pill(snap.sonar.healthy(), "SONAR OK", "SONAR CHECK")),
+            )
+            .child(render_led_meters(
+                &snap.audio_meter.channel_labels,
+                &snap.audio_meter.peaks,
+                &snap.audio_meter.peak_holds,
+                14,
+                76.0,
+                true,
+                true,
+                true,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(6.0))
+                    .child(
+                        pill_btn("cockpit-hud-cta", "Toggle Transparent HUD", true)
+                            .flex_1()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_sound_overlay(cx);
+                            })),
+                    )
+                    .child(
+                        pill_btn("cockpit-audio-doc", "Doctor", false).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.workspace = ActiveWorkspace::Audio;
+                                cx.notify();
+                            },
+                        )),
+                    ),
+            ),
+    );
+
+    // --- CARD 4: EMBEDDED FANATEC + MOZA LIVE ---
+    let hw = &snap.hardware;
+    let fanatec_label = if hw.fanatec.connected {
+        format!("{} ({:.0} Nm)", hw.fanatec.name, hw.fanatec.max_torque_nm)
+    } else if hw.fanatec_hid_connected {
+        "Fanatec USB HID Connected".into()
+    } else {
+        "Fanatec Standby".into()
+    };
+
+    let hardware_card = modular_card(
+        "Fanatec & Moza Live",
+        edit,
+        div()
+            .id("cockpit-expand-hw")
+            .text_size(px(11.0))
+            .text_color(T::accent())
+            .cursor_pointer()
+            .child("Curves ↗")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.workspace = ActiveWorkspace::Hardware;
+                cx.notify();
+            })),
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(7.0))
+            .text_size(px(11.5))
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .child(div().text_color(T::text_sec()).child(fanatec_label))
+                    .child(
+                        div()
+                            .text_color(T::cyan())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("{:+.1}°", hw.steer_deg)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(6.0))
+                    .child(metric_well("THR", &format!("{:.0}%", hw.throttle_pct), T::ok()))
+                    .child(metric_well("BRK", &format!("{:.0}%", hw.brake_pct), T::err()))
+                    .child(metric_well(
+                        "MOZA HB",
+                        &format!("{:.0}%", hw.moza_hb_out * 100.0),
+                        T::warn(),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pt(px(2.0))
+                    .child(
+                        div()
+                            .text_color(T::text_sec())
+                            .child(format!(
+                                "Moza Shifter · {} HID dev(s)",
+                                hw.joysticks.len()
+                            )),
+                    )
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(T::accent_bg())
+                            .text_color(T::accent())
+                            .font_weight(FontWeight::BOLD)
+                            .child(format!("Gear {}", hw.moza_shifter_gear)),
+                    ),
+            ),
+    );
+
+    // --- CARD 5: RECENT CONFIG TIMELINE ---
+    let mut tl_list = div().flex().flex_col().gap(px(6.0));
+    for ev in snap.timeline.events.iter().take(3) {
+        let diff_summary = if let Some(d) = ev.diffs.first() {
+            format!("{}: {} → {}", d.key, d.old_val, d.new_val)
+        } else {
+            format!("{} · {}", ev.file_label, ev.origin)
+        };
+        let path_clone = ev.full_path.clone();
+        let is_drifted = snap
+            .timeline
+            .targets
+            .iter()
+            .any(|t| t.full_path.to_string_lossy() == ev.full_path && t.drifted);
+
+        tl_list = tl_list.child(
+            div()
+                .p(px(7.0))
+                .rounded(px(6.0))
+                .bg(T::elevated())
+                .border_1()
+                .border_color(T::border())
+                .border_l_2()
+                .border_color(rgb(T::sim_color(&ev.sim)))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(sim_badge(&ev.sim))
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(T::muted())
+                                        .child(ev.timestamp.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(T::text())
+                                .child(diff_summary),
+                        ),
+                )
+                .child(if is_drifted {
+                    pill_btn(SharedString::from(format!("cockpit-rev-{}", ev.id)), "↺", true)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            match config_timeline::revert_to_baseline(&path_clone) {
+                                Ok(m) => this.backend.set_toast(m),
+                                Err(e) => this.backend.set_toast(e),
+                            }
+                            this.backend.force_refresh_slow();
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                } else {
+                    div().text_color(T::ok()).text_size(px(11.0)).child("✓").into_any_element()
+                }),
+        );
+    }
+
+    let timeline_card = modular_card(
+        "Config Drift Timeline",
+        edit,
+        div()
+            .id("cockpit-expand-tl")
+            .text_size(px(11.0))
+            .text_color(T::accent())
+            .cursor_pointer()
+            .child("All 6 Sims ↗")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.workspace = ActiveWorkspace::Timeline;
+                cx.notify();
+            })),
+        tl_list,
+    );
+
+    // --- CARD 6: COMPANION APPS & SYSTEM / NETWORK TELEMETRY ---
+    let mut app_chips = div().flex().flex_wrap().gap(px(6.0));
+    for (idx, a) in snap.system.apps.iter().enumerate() {
+        let p = a.launch_path.clone();
+        let can_launch = !a.running && !p.is_empty();
+        let mem_s = if a.running && a.memory_mb > 0 {
+            format!(" · {}M", a.memory_mb)
+        } else {
+            String::new()
+        };
+        app_chips = app_chips.child(
+            div()
+                .id(SharedString::from(format!("cockpit-app-{idx}")))
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(5.0))
+                .bg(T::elevated())
+                .border_1()
+                .border_color(if a.running {
+                    T::border()
+                } else if a.enabled {
+                    T::warn()
+                } else {
+                    T::border()
+                })
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .text_size(px(11.0))
+                .cursor(if can_launch { CursorStyle::PointingHand } else { CursorStyle::Arrow })
+                .child(
+                    div()
+                        .text_color(if a.running {
+                            T::ok()
+                        } else if a.enabled {
+                            T::err()
+                        } else {
+                            T::muted()
+                        })
+                        .child(if a.running { "●" } else { "○" }),
+                )
+                .child(format!("{}{}", a.name, mem_s))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if can_launch {
+                        match system_health::launch_app(&p) {
+                            Ok(m) => this.backend.set_toast(m),
+                            Err(e) => this.backend.set_toast(e),
+                        }
+                        cx.notify();
+                    }
+                })),
+        );
+    }
+
+    let mut ping_strip = div().flex().items_center().gap(px(10.0)).text_size(px(11.0));
+    for p in &snap.system.pings {
+        let ms_txt = p
+            .latency_ms
+            .map(|ms| format!("{ms}ms"))
+            .unwrap_or_else(|| "—".into());
+        ping_strip = ping_strip.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .child(div().text_color(T::muted()).child(p.label.clone()))
+                .child(
+                    div()
+                        .text_color(if p.latency_ms.is_some() { T::ok() } else { T::warn() })
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(ms_txt),
+                ),
+        );
+    }
+
+    let system_card = modular_card(
+        "Companion Apps & System Health",
+        edit,
+        ping_strip,
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(app_chips)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .text_size(px(11.0))
+                    .text_color(T::text_sec())
+                    .child(format!("CPU {:.1}%", snap.system.cpu_pct))
+                    .child(format!(
+                        "RAM {:.1} / {:.0} GB",
+                        snap.system.ram_used_gb, snap.system.ram_total_gb
+                    ))
+                    .child(format!("C: {:.0} GB Free", snap.system.disk_free_gb)),
+            ),
+    );
+
+    // Concept C Modular Pitwall Bento Grid
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .when(edit, |d| {
+            d.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .bg(T::accent_bg())
+                    .border_1()
+                    .border_color(T::accent_border())
+                    .text_size(px(11.5))
+                    .text_color(T::accent())
+                    .child("Edit Layout Mode Active — Arke Modular Pitwall cards highlighted. Click 'Done Editing' in the ribbon to lock layout."),
+            )
+        })
+        // Top 2-column row (6 + 6, equal height)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_stretch()
+                .gap(px(10.0))
+                .child(div().flex_1().child(health_card))
+                .child(div().flex_1().child(surround_card)),
+        )
+        // Middle 3-column row (4 + 4 + 4, equal height)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_stretch()
+                .gap(px(10.0))
+                .child(div().flex_1().child(audio_card))
+                .child(div().flex_1().child(hardware_card))
+                .child(div().flex_1().child(timeline_card)),
+        )
+        // Bottom full-width Companion Apps & System Telemetry strip
+        .child(system_card)
+}
+
+fn metric_well(label: &str, val: &str, color: Rgba) -> Div {
+    div()
+        .flex_1()
+        .p(px(6.0))
+        .rounded(px(5.0))
+        .bg(T::elevated())
+        .border_1()
+        .border_color(T::border())
+        .flex()
+        .flex_col()
+        .items_center()
+        .child(div().text_size(px(9.5)).text_color(T::muted()).child(label.to_string()))
+        .child(
+            div()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::BOLD)
+                .text_color(color)
+                .child(val.to_string()),
+        )
+}
