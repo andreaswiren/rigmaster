@@ -297,8 +297,11 @@ pub fn render_compliance(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
     }
 
     div()
+        .flex_1()
+        .min_h_full()
         .flex()
         .flex_row()
+        .items_stretch()
         .gap(px(10.0))
         .child(div().flex_1().child(modular_card(
             format!("Marvin Force Feedback (MAIRA · {} contexts)", marvin.contexts.len()),

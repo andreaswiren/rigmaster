@@ -162,51 +162,131 @@ pub fn restart_steelseries_gg() -> Result<String, String> {
     }
 }
 
-/// Generates a short in-memory PCM WAV sine burst and plays it via WinMM `PlaySoundW`
-/// for speaker channel verification or 42Hz bass-shaker kerb-strike testing.
-pub fn play_test_tone(freq_hz: f32, duration_ms: u32, kerb_rhythm: bool) {
+/// Plays a native WASAPI shared-mode multichannel float signal directly to a specific
+/// Windows render endpoint (`device_id` e.g. `{0.0.0.00000000}.{...}`).
+/// - `target_channel`: `Some(ch)` isolates playback exclusively to channel `ch` (e.g. FL=0, FR=1, C=2, LFE=3, RL=4, RR=5, SL=6, SR=7);
+///   `None` plays across all channels of the target device (used for SimHub bass shakers).
+/// - `kerb_rhythm`: when true, outputs 42Hz kerb-slat bursts (110ms on / 70ms gap).
+pub fn play_wasapi_signal(
+    device_id: String,
+    target_channel: Option<usize>,
+    freq_hz: f32,
+    duration_ms: u32,
+    kerb_rhythm: bool,
+    gain: f32,
+) -> Result<(), String> {
+    if device_id.is_empty() {
+        return Err("Target audio device ID is empty".into());
+    }
+
     #[cfg(windows)]
     std::thread::spawn(move || {
-        use windows::Win32::Media::Audio::{PlaySoundW, SND_MEMORY, SND_SYNC};
-        let sample_rate: u32 = 44_100;
-        let num_samples = (sample_rate * duration_ms / 1000) as usize;
-        let data_bytes = (num_samples * 2) as u32;
-        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
-        wav.extend_from_slice(b"RIFF");
-        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
-        wav.extend_from_slice(b"WAVEfmt ");
-        wav.extend_from_slice(&16u32.to_le_bytes()); // PCM header size
-        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM format
-        wav.extend_from_slice(&1u16.to_le_bytes()); // Mono
-        wav.extend_from_slice(&sample_rate.to_le_bytes());
-        wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
-        wav.extend_from_slice(&2u16.to_le_bytes());
-        wav.extend_from_slice(&16u16.to_le_bytes());
-        wav.extend_from_slice(b"data");
-        wav.extend_from_slice(&data_bytes.to_le_bytes());
-
-        for i in 0..num_samples {
-            let t = i as f32 / sample_rate as f32;
-            let env = if kerb_rhythm {
-                // Kerb-slat 12Hz pulse modulation on 42Hz fundamental
-                if ((t * 12.0) % 1.0) < 0.55 { 0.85 } else { 0.1 }
-            } else {
-                let fade = (i as f32 / 800.0).min(1.0) * ((num_samples - i) as f32 / 800.0).min(1.0);
-                0.45 * fade
-            };
-            let s = (2.0 * std::f32::consts::PI * freq_hz * t).sin() * env;
-            let pcm = (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-            wav.extend_from_slice(&pcm.to_le_bytes());
-        }
+        use windows::Win32::Media::Audio::{
+            AUDCLNT_SHAREMODE_SHARED, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator,
+            MMDeviceEnumerator,
+        };
+        use windows::Win32::System::Com::{
+            CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+            CoUninitialize,
+        };
+        use windows::core::PCWSTR;
 
         unsafe {
-            let _ = PlaySoundW(
-                windows::core::PCWSTR(wav.as_ptr() as *const u16),
-                None,
-                SND_MEMORY | SND_SYNC,
-            );
+            let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            let _ = (|| -> windows::core::Result<()> {
+                let enumerator: IMMDeviceEnumerator =
+                    CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+                let id_w: Vec<u16> = device_id.encode_utf16().chain(Some(0)).collect();
+                let device = enumerator.GetDevice(PCWSTR(id_w.as_ptr()))?;
+                let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+                let mix_ptr = client.GetMixFormat()?;
+                let mix = *mix_ptr;
+                let sample_rate = mix.nSamplesPerSec.max(44_100);
+                let channels = (mix.nChannels as usize).max(1);
+                let bits = mix.wBitsPerSample;
+
+                // 100ms shared-mode buffer (in 100-ns units)
+                let hns_buf_dur: i64 = 1_000_000;
+                client.Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    0,
+                    hns_buf_dur,
+                    0,
+                    mix_ptr,
+                    None,
+                )?;
+                let buf_frames = client.GetBufferSize()?;
+                let render: IAudioRenderClient = client.GetService()?;
+                CoTaskMemFree(Some(mix_ptr as *const _));
+
+                let total_frames = ((sample_rate as u64 * duration_ms as u64) / 1000) as usize;
+                let mut written: usize = 0;
+
+                client.Start()?;
+
+                while written < total_frames {
+                    let padding = client.GetCurrentPadding()?;
+                    let avail = (buf_frames.saturating_sub(padding)) as usize;
+                    if avail == 0 {
+                        std::thread::sleep(Duration::from_millis(8));
+                        continue;
+                    }
+                    let chunk = avail.min(total_frames - written);
+                    let data_ptr = render.GetBuffer(chunk as u32)?;
+
+                    for f in 0..chunk {
+                        let frame_idx = written + f;
+                        let t = frame_idx as f32 / sample_rate as f32;
+
+                        let env = if kerb_rhythm {
+                            // 110ms burst + 70ms gap (180ms kerb-slat cycle)
+                            let phase_ms = (t * 1000.0) % 180.0;
+                            if phase_ms < 110.0 {
+                                let edge = (phase_ms / 8.0).min(1.0) * ((110.0 - phase_ms) / 8.0).min(1.0);
+                                gain * edge
+                            } else {
+                                0.0
+                            }
+                        } else {
+                            let fade = (frame_idx as f32 / (sample_rate as f32 * 0.02)).min(1.0)
+                                * ((total_frames - frame_idx) as f32 / (sample_rate as f32 * 0.02)).min(1.0);
+                            gain * fade
+                        };
+
+                        let sample = (2.0 * std::f32::consts::PI * freq_hz * t).sin() * env;
+
+                        for ch in 0..channels {
+                            let active = match target_channel {
+                                Some(want) => ch == want,
+                                None => true,
+                            };
+                            let val = if active { sample } else { 0.0 };
+                            if bits == 32 {
+                                let out = (data_ptr as *mut f32).add(f * channels + ch);
+                                *out = val;
+                            } else if bits == 16 {
+                                let out = (data_ptr as *mut i16).add(f * channels + ch);
+                                *out = (val.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+                            }
+                        }
+                    }
+
+                    render.ReleaseBuffer(chunk as u32, 0)?;
+                    written += chunk;
+                }
+
+                // Let remaining buffered frames finish playing cleanly
+                std::thread::sleep(Duration::from_millis(120));
+                let _ = client.Stop();
+                Ok(())
+            })();
+            if com_ok {
+                CoUninitialize();
+            }
         }
     });
+
+    Ok(())
 }
 
 fn url_encode(s: &str) -> String {

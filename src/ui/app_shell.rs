@@ -165,7 +165,7 @@ impl Render for RigmasterShell {
                             .bg(T::elevated())
                             .text_size(px(10.0))
                             .text_color(T::text_sec())
-                            .child("v2.1 · Rust GPUI"),
+                            .child("v2.2 · Rust GPUI"),
                     ),
             )
             .child(
@@ -500,10 +500,18 @@ impl Render for RigmasterShell {
                             .id("main-scroll-canvas")
                             .flex_1()
                             .min_w_0()
+                            .min_h_0()
                             .bg(T::canvas())
                             .p(px(12.0))
                             .overflow_y_scroll()
-                            .child(content),
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_h_full()
+                                    .flex()
+                                    .flex_col()
+                                    .child(content),
+                            ),
                     ),
             )
             .child(footer)

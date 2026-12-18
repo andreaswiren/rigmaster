@@ -211,6 +211,8 @@ pub fn render_timeline(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
     }
 
     div()
+        .flex_1()
+        .min_h_full()
         .flex()
         .flex_col()
         .gap(px(10.0))
@@ -232,8 +234,10 @@ pub fn render_timeline(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
         )
         .child(
             div()
+                .flex_1()
                 .flex()
                 .flex_row()
+                .items_stretch()
                 .gap(px(10.0))
                 .child(div().flex_1().child(modular_card(
                     format!("Tracked Config Files ({})", tl.targets.len()),

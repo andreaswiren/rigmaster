@@ -1,6 +1,6 @@
 [package]
 name = "rigmaster"
-version = "2.1.0"
+version = "2.2.0"
 edition = "2024"
 description = "Rigmaster v2 — Sim-racing rig cockpit, NVIDIA Surround validator, 7.1 Sound Overlay, Fanatec/Moza live telemetry, Marvin FFB & SimHub compliance, and multi-sim config timeline (Rust + GPUI Kit)"
 
@@ -36,6 +36,9 @@ windows = { version = "0.61", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
 ] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 [profile.dev]
 opt-level = 1

@@ -556,6 +556,8 @@ pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
     };
 
     div()
+        .flex_1()
+        .min_h_full()
         .flex()
         .flex_col()
         .gap(px(10.0))
@@ -568,7 +570,7 @@ pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                 .gap(px(10.0))
                 .child(div().flex_1().child(base_card))
                 .child(div().flex_1().child(wheel_card))
-                .child(div().w(px(230.0)).flex_shrink_0().child(wheel_dial_card)),
+                .child(div().w(px(240.0)).flex_shrink_0().child(wheel_dial_card)),
         )
         // Middle Row: Pedals + Moza Handbrake + Moza Shifter
         .child(
@@ -582,7 +584,7 @@ pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                 .child(div().flex_1().child(shifter_card)),
         )
         .child(bottom_switcher)
-        .child(bottom_panel)
+        .child(div().flex_1().child(bottom_panel))
 }
 
 /// Renders a real-time 1:1 rotating steering wheel dial using GPUI `canvas()` + `PathBuilder`.
