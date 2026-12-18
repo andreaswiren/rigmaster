@@ -21,6 +21,7 @@ pub enum ActiveWorkspace {
     Hardware,
     Compliance,
     Timeline,
+    Settings,
 }
 
 impl ActiveWorkspace {
@@ -32,6 +33,7 @@ impl ActiveWorkspace {
             Self::Hardware,
             Self::Compliance,
             Self::Timeline,
+            Self::Settings,
         ]
     }
 
@@ -43,6 +45,7 @@ impl ActiveWorkspace {
             Self::Hardware => "Hardware Live",
             Self::Compliance => "Marvin & SimHub",
             Self::Timeline => "Config Timeline",
+            Self::Settings => "Settings",
         }
     }
 
@@ -54,6 +57,7 @@ impl ActiveWorkspace {
             Self::Hardware => "◎",
             Self::Compliance => "⚡",
             Self::Timeline => "◷",
+            Self::Settings => "⚙",
         }
     }
 }
@@ -79,12 +83,22 @@ impl Default for OverlaySettings {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PersistedSettings {
     pub active_display_profile: Option<String>,
     pub handbrake: MozaHandbrakeConfig,
     pub overlay: OverlaySettings,
     pub cockpit_cards_visible: Vec<String>,
+    #[serde(default = "default_true")]
+    pub start_minimized: bool,
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
+    #[serde(default)]
+    pub autostart_initialized: bool,
 }
 
 impl Default for PersistedSettings {
@@ -100,6 +114,9 @@ impl Default for PersistedSettings {
                 "hardware".into(),
                 "timeline".into(),
             ],
+            start_minimized: true,
+            close_to_tray: true,
+            autostart_initialized: false,
         }
     }
 }
@@ -160,7 +177,13 @@ pub struct AppBackend {
 
 impl AppBackend {
     pub fn start() -> Self {
-        let settings = Arc::new(RwLock::new(PersistedSettings::load()));
+        let mut loaded = PersistedSettings::load();
+        if !loaded.autostart_initialized {
+            let _ = crate::backend::autostart::set_autostart(true, loaded.start_minimized);
+            loaded.autostart_initialized = true;
+            loaded.save();
+        }
+        let settings = Arc::new(RwLock::new(loaded));
         let snapshot = Arc::new(RwLock::new(SharedSnapshot::default()));
         let audio_device_request = Arc::new(RwLock::new(None));
         let recalibrate_hw_flag = Arc::new(RwLock::new(false));

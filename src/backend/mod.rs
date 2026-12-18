@@ -1,5 +1,6 @@
 pub mod audio_meter;
 pub mod audio_sonar;
+pub mod autostart;
 pub mod config_timeline;
 pub mod hardware_catalog;
 pub mod hardware_inputs;
@@ -8,3 +9,4 @@ pub mod nvidia_surround;
 pub mod paths;
 pub mod simhub;
 pub mod system_health;
+pub mod tray;

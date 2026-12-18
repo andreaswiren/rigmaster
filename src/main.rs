@@ -6,68 +6,96 @@ mod state;
 mod theme;
 mod ui;
 
+use backend::tray;
 use gpui_kit::*;
 use state::AppBackend;
+use std::sync::mpsc;
 use ui::app_shell::RigmasterShell;
 
 #[cfg(windows)]
-fn apply_exe_window_icon() {
-    // Runs shortly after window creation so the embedded app.ico resource (ID 1)
-    // is applied to both ICON_BIG (Alt-Tab) and ICON_SMALL (Taskbar / Titlebar).
-    std::thread::spawn(|| {
+fn register_window_icon_and_tray_hook(start_minimized: bool) {
+    // Applies embedded app.ico (ID 1) to ICON_BIG/ICON_SMALL, registers the main HWND
+    // with the system tray controller, and hides immediately to tray if `--minimized` was passed.
+    std::thread::spawn(move || {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
         use windows::Win32::System::Threading::GetCurrentProcessId;
         use windows::Win32::UI::WindowsAndMessaging::{
-            EnumWindows, GetWindowThreadProcessId, ICON_BIG, ICON_SMALL, IMAGE_ICON,
-            IsWindowVisible, LR_DEFAULTSIZE, LR_SHARED, LoadImageW, SendMessageW, WM_SETICON,
+            EnumWindows, GetWindowRect, GetWindowThreadProcessId, ICON_BIG, ICON_SMALL,
+            IMAGE_ICON, IsWindowVisible, LR_DEFAULTSIZE, LR_SHARED, LoadImageW, SendMessageW,
+            WM_SETICON,
         };
         use windows::core::{BOOL, PCWSTR};
 
-        std::thread::sleep(std::time::Duration::from_millis(250));
-        unsafe {
-            let Ok(hmod) = GetModuleHandleW(None) else { return };
-            let hinst: windows::Win32::Foundation::HINSTANCE = hmod.into();
-            let big = LoadImageW(Some(hinst), PCWSTR(1 as *const u16), IMAGE_ICON, 48, 48, LR_SHARED | LR_DEFAULTSIZE).ok();
-            let small = LoadImageW(Some(hinst), PCWSTR(1 as *const u16), IMAGE_ICON, 16, 16, LR_SHARED).ok();
-            if big.is_none() && small.is_none() {
-                return;
-            }
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            unsafe {
+                let Ok(hmod) = GetModuleHandleW(None) else { return };
+                let hinst: windows::Win32::Foundation::HINSTANCE = hmod.into();
+                let big = LoadImageW(Some(hinst), PCWSTR(1 as *const u16), IMAGE_ICON, 48, 48, LR_SHARED | LR_DEFAULTSIZE).ok();
+                let small = LoadImageW(Some(hinst), PCWSTR(1 as *const u16), IMAGE_ICON, 16, 16, LR_SHARED).ok();
 
-            struct Ctx {
-                pid: u32,
-                big: usize,
-                small: usize,
-            }
-            unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: windows::Win32::Foundation::LPARAM) -> BOOL {
-                let ctx = unsafe { &*(lparam.0 as *const Ctx) };
-                let mut pid = 0u32;
-                unsafe {
-                    GetWindowThreadProcessId(hwnd, Some(&mut pid));
-                    if pid == ctx.pid && IsWindowVisible(hwnd).as_bool() {
-                        if ctx.big != 0 {
-                            SendMessageW(hwnd, WM_SETICON, Some(windows::Win32::Foundation::WPARAM(ICON_BIG as usize)), Some(windows::Win32::Foundation::LPARAM(ctx.big as isize)));
-                        }
-                        if ctx.small != 0 {
-                            SendMessageW(hwnd, WM_SETICON, Some(windows::Win32::Foundation::WPARAM(ICON_SMALL as usize)), Some(windows::Win32::Foundation::LPARAM(ctx.small as isize)));
+                struct Ctx {
+                    pid: u32,
+                    big: usize,
+                    small: usize,
+                    found_hwnd: isize,
+                }
+                unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: windows::Win32::Foundation::LPARAM) -> BOOL {
+                    let ctx = unsafe { &mut *(lparam.0 as *mut Ctx) };
+                    let mut pid = 0u32;
+                    unsafe {
+                        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                        if pid == ctx.pid && IsWindowVisible(hwnd).as_bool() {
+                            let mut r = windows::Win32::Foundation::RECT::default();
+                            if GetWindowRect(hwnd, &mut r).is_ok() && (r.right - r.left) > 500 {
+                                ctx.found_hwnd = hwnd.0 as isize;
+                                if ctx.big != 0 {
+                                    SendMessageW(
+                                        hwnd,
+                                        WM_SETICON,
+                                        Some(windows::Win32::Foundation::WPARAM(ICON_BIG as usize)),
+                                        Some(windows::Win32::Foundation::LPARAM(ctx.big as isize)),
+                                    );
+                                }
+                                if ctx.small != 0 {
+                                    SendMessageW(
+                                        hwnd,
+                                        WM_SETICON,
+                                        Some(windows::Win32::Foundation::WPARAM(ICON_SMALL as usize)),
+                                        Some(windows::Win32::Foundation::LPARAM(ctx.small as isize)),
+                                    );
+                                }
+                            }
                         }
                     }
+                    BOOL(1)
                 }
-                BOOL(1)
-            }
 
-            let ctx = Ctx {
-                pid: GetCurrentProcessId(),
-                big: big.map(|h| h.0 as usize).unwrap_or(0),
-                small: small.map(|h| h.0 as usize).unwrap_or(0),
-            };
-            let _ = EnumWindows(Some(enum_cb), windows::Win32::Foundation::LPARAM(&ctx as *const Ctx as isize));
+                let mut ctx = Ctx {
+                    pid: GetCurrentProcessId(),
+                    big: big.map(|h| h.0 as usize).unwrap_or(0),
+                    small: small.map(|h| h.0 as usize).unwrap_or(0),
+                    found_hwnd: 0,
+                };
+                let _ = EnumWindows(Some(enum_cb), windows::Win32::Foundation::LPARAM(&mut ctx as *mut Ctx as isize));
+                if ctx.found_hwnd != 0 {
+                    tray::register_main_hwnd(ctx.found_hwnd);
+                    if start_minimized {
+                        tray::hide_main_window();
+                    }
+                    break;
+                }
+            }
         }
     });
 }
 
 fn main() {
+    let start_minimized = std::env::args().any(|a| a == "--minimized");
     let backend = AppBackend::start();
+    let (tray_tx, tray_rx) = mpsc::channel();
+    tray::spawn_tray_icon(tray_tx);
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -83,14 +111,17 @@ fn main() {
                     ..Default::default()
                 }),
                 window_min_size: Some(size(px(1080.0), px(700.0))),
+                show: true,
                 ..Default::default()
             };
 
             let b = backend.clone();
+            let rx_holder = std::rc::Rc::new(std::cell::RefCell::new(Some(tray_rx)));
             gpui_kit::open_window(options, cx, move |_, cx| {
                 #[cfg(windows)]
-                apply_exe_window_icon();
-                cx.new(|cx| RigmasterShell::new(b.clone(), cx))
+                register_window_icon_and_tray_hook(start_minimized);
+                let rx = rx_holder.borrow_mut().take().unwrap_or_else(|| mpsc::channel().1);
+                cx.new(|cx| RigmasterShell::new(b.clone(), rx, cx))
             })
             .detach_and_log_err(cx);
         });

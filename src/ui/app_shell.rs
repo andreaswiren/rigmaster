@@ -1,13 +1,14 @@
-use crate::backend::{config_timeline, marvin_ffb, nvidia_surround, system_health};
+use crate::backend::{autostart, config_timeline, marvin_ffb, nvidia_surround, system_health, tray};
 use crate::state::{ActiveWorkspace, AppBackend};
 use crate::theme::PitwallTheme as T;
 use crate::ui::sound_overlay::SoundOverlayView;
 use crate::ui::{
     audio_view, compliance_view, dashboard, displays_view, hardware_view, pill_btn,
-    render_led_meters, timeline_view,
+    render_led_meters, settings_view, timeline_view,
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 /// Concept C — "Modular Pitwall" GPUI Application Shell
@@ -24,11 +25,42 @@ pub struct RigmasterShell {
 }
 
 impl RigmasterShell {
-    pub fn new(backend: AppBackend, cx: &mut Context<Self>) -> Self {
-        // 30Hz UI repaint loop so live audio meters & Fanatec/Moza telemetry animate smoothly
+    pub fn has_overlay(&self) -> bool {
+        self.overlay_window.is_some()
+    }
+
+    pub fn new(backend: AppBackend, tray_rx: mpsc::Receiver<tray::TrayCommand>, cx: &mut Context<Self>) -> Self {
+        let rx = Arc::new(Mutex::new(tray_rx));
+        // 30Hz UI repaint + tray command pump
         cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_millis(33)).await;
-            let ok = this.update(cx, |_, cx| cx.notify()).is_ok();
+            let mut cmds = Vec::new();
+            if let Ok(guard) = rx.lock() {
+                while let Ok(cmd) = guard.try_recv() {
+                    cmds.push(cmd);
+                }
+            }
+            let ok = this
+                .update(cx, |shell, cx| {
+                    for cmd in cmds {
+                        match cmd {
+                            tray::TrayCommand::ToggleWindow => tray::toggle_main_window_visibility(),
+                            tray::TrayCommand::ToggleOverlay => shell.toggle_sound_overlay(cx),
+                            tray::TrayCommand::FixAll => shell.run_fix_all(),
+                            tray::TrayCommand::ToggleAutostart => {
+                                let cur = autostart::is_autostart_enabled();
+                                let min = shell.backend.settings.read().start_minimized;
+                                match autostart::set_autostart(!cur, min) {
+                                    Ok(m) => shell.backend.set_toast(m),
+                                    Err(e) => shell.backend.set_toast(e),
+                                }
+                            }
+                            tray::TrayCommand::Quit => std::process::exit(0),
+                        }
+                    }
+                    cx.notify();
+                })
+                .is_ok();
             if !ok {
                 break;
             }
@@ -165,7 +197,7 @@ impl Render for RigmasterShell {
                             .bg(T::elevated())
                             .text_size(px(10.0))
                             .text_color(T::text_sec())
-                            .child("v2.2 · Rust GPUI"),
+                            .child("v2.3 · Rust GPUI"),
                     ),
             )
             .child(
@@ -276,7 +308,14 @@ impl Render for RigmasterShell {
                                     .text_color(T::text_sec())
                                     .cursor_pointer()
                                     .child("✕")
-                                    .on_click(|_, window, _| window.remove_window()),
+                                    .on_click(cx.listener(|this, _, window, _| {
+                                        if this.backend.settings.read().close_to_tray {
+                                            tray::hide_main_window();
+                                        } else {
+                                            window.remove_window();
+                                            std::process::exit(0);
+                                        }
+                                    })),
                             ),
                     ),
             );
@@ -408,6 +447,7 @@ impl Render for RigmasterShell {
             ActiveWorkspace::Hardware => hardware_view::render_hardware(self, cx),
             ActiveWorkspace::Compliance => compliance_view::render_compliance(self, cx),
             ActiveWorkspace::Timeline => timeline_view::render_timeline(self, cx),
+            ActiveWorkspace::Settings => settings_view::render_settings(self, cx),
         };
 
         // Persistent 44px Live Telemetry & 7.1 Audio Footer Strip (Concept C signature)

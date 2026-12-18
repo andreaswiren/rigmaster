@@ -534,21 +534,24 @@ pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                         div()
                             .text_color(T::cyan())
                             .child(format!(
-                                "X:{:.0}% Y:{:.0}% Z:{:.0}% R:{:.0}% U:{:.0}% Btn:{:?}",
+                                "X:{:.0}% Y:{:.0}% Z:{:.0}% Rx:{:.0}% Ry:{:.0}% Rz:{:.0}% S0:{:.0}% S1:{:.0}% Btn:{:?}",
                                 j.x * 100.0,
                                 j.y * 100.0,
                                 j.z * 100.0,
-                                j.r * 100.0,
-                                j.u * 100.0,
+                                j.rx * 100.0,
+                                j.ry * 100.0,
+                                j.rz * 100.0,
+                                j.s0 * 100.0,
+                                j.s1 * 100.0,
                                 j.active_buttons
                             )),
                     ),
             );
         }
         modular_card(
-            "Detected USB HID Controllers (Real Windows OEM Names & Live Axes)",
+            "Detected DirectInput8 Controllers (All 8 Axes & 128 Buttons Live)",
             shell.edit_layout,
-            div().text_size(px(10.5)).text_color(T::muted()).child("30Hz Live Poll"),
+            div().text_size(px(10.5)).text_color(T::muted()).child("DirectInput8 · 30Hz"),
             raw_list,
         )
     } else {

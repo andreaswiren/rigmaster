@@ -93,14 +93,23 @@ pub struct DetectedJoystick {
     pub pid: u16,
     pub num_axes: u32,
     pub num_buttons: u32,
+    // Full 8 DirectInput8 axes normalized 0.0..1.0: [X, Y, Z, Rx, Ry, Rz, Slider0, Slider1]
     pub x: f32,
     pub y: f32,
     pub z: f32,
-    pub r: f32,
-    pub u: f32,
-    pub v: f32,
-    pub buttons_mask: u32,
+    pub rx: f32,
+    pub ry: f32,
+    pub rz: f32,
+    pub s0: f32,
+    pub s1: f32,
+    pub buttons_mask: u64,
     pub active_buttons: Vec<u32>,
+}
+
+impl DetectedJoystick {
+    pub fn axes8(&self) -> [f32; 8] {
+        [self.x, self.y, self.z, self.rx, self.ry, self.rz, self.s0, self.s1]
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -108,7 +117,6 @@ pub struct HardwareTelemetrySnapshot {
     pub fanatec: FanatecDeviceSnapshot,
     pub detected_profile: DetectedRigProfile,
     pub joysticks: Vec<DetectedJoystick>,
-    // Unified normalized live readouts
     pub steer_deg: f32,
     pub steer_max_half_deg: f32,
     pub wheel_buttons: Vec<u32>,
@@ -123,7 +131,7 @@ pub struct HardwareTelemetrySnapshot {
     pub moza_shifter_name: String,
     pub moza_shifter_is_sequential: bool,
     pub moza_shifter_gear: String,
-    pub moza_shifter_pulse: String, // "", "UP", "DN"
+    pub moza_shifter_pulse: String,
     pub moza_shifter_buttons: Vec<u32>,
     pub wheelbase_hid_connected: bool,
 }
@@ -295,21 +303,281 @@ impl Drop for FanatecBridge {
     }
 }
 
-/// Stateful joystick poller that caches Windows Registry OEM names, tracks resting axis baselines
-/// so inverted/centered pedal & handbrake axes calibrate cleanly, avoids dual-HID overwrites
-/// (e.g. Fanatec DD2 exposing two `VID_0EB7&PID_0007` collections), and decodes sequential shifter pulses.
+// ===================== DIRECTINPUT 8 BACKEND (8 AXES + 128 BUTTONS) =====================
+#[cfg(windows)]
+struct DiDeviceEntry {
+    id: u32,
+    name: String,
+    vid: u16,
+    pid: u16,
+    num_axes: u32,
+    num_buttons: u32,
+    dev: windows::Win32::Devices::HumanInterfaceDevice::IDirectInputDevice8W,
+}
+
+#[cfg(windows)]
+struct DirectInput8Manager {
+    _di: windows::Win32::Devices::HumanInterfaceDevice::IDirectInput8W,
+    devices: Vec<DiDeviceEntry>,
+    _data_format_storage: Box<DiJoy2DataFormat>,
+}
+
+#[cfg(windows)]
+struct DiJoy2DataFormat {
+    objs: Vec<windows::Win32::Devices::HumanInterfaceDevice::DIOBJECTDATAFORMAT>,
+    fmt: windows::Win32::Devices::HumanInterfaceDevice::DIDATAFORMAT,
+}
+
+#[cfg(windows)]
+impl DiJoy2DataFormat {
+    fn new() -> Box<Self> {
+        use windows::Win32::Devices::HumanInterfaceDevice::{
+            DIDF_ABSAXIS, DIDATAFORMAT, DIDFT_ANYINSTANCE, DIDFT_AXIS, DIDFT_BUTTON, DIDFT_POV,
+            DIJOYSTATE2, DIOBJECTDATAFORMAT,
+        };
+        const DIDFT_OPTIONAL: u32 = 0x8000_0000;
+        use windows::core::GUID;
+
+        // Standard DirectInput8 axis/POV GUIDs
+        static GUID_X: GUID = GUID::from_u128(0xA36D02E0_C9F3_11CF_BFC7_444553540000);
+        static GUID_Y: GUID = GUID::from_u128(0xA36D02E1_C9F3_11CF_BFC7_444553540000);
+        static GUID_Z: GUID = GUID::from_u128(0xA36D02E2_C9F3_11CF_BFC7_444553540000);
+        static GUID_RX: GUID = GUID::from_u128(0xA36D02F4_C9F3_11CF_BFC7_444553540000);
+        static GUID_RY: GUID = GUID::from_u128(0xA36D02F5_C9F3_11CF_BFC7_444553540000);
+        static GUID_RZ: GUID = GUID::from_u128(0xA36D02E3_C9F3_11CF_BFC7_444553540000);
+        static GUID_SLIDER: GUID = GUID::from_u128(0xA36D02E4_C9F3_11CF_BFC7_444553540000);
+        static GUID_POV: GUID = GUID::from_u128(0xA36D02F2_C9F3_11CF_BFC7_444553540000);
+
+        let axis_flags = DIDFT_AXIS | DIDFT_ANYINSTANCE | DIDFT_OPTIONAL;
+        let pov_flags = DIDFT_POV | DIDFT_ANYINSTANCE | DIDFT_OPTIONAL;
+        let btn_flags = DIDFT_BUTTON | DIDFT_ANYINSTANCE | DIDFT_OPTIONAL;
+
+        let mut objs = Vec::with_capacity(8 + 4 + 128);
+        // 8 axes (offsets in DIJOYSTATE2: 0, 4, 8, 12, 16, 20, 24, 28)
+        let axis_defs: [(&GUID, u32); 8] = [
+            (&GUID_X, 0),
+            (&GUID_Y, 4),
+            (&GUID_Z, 8),
+            (&GUID_RX, 12),
+            (&GUID_RY, 16),
+            (&GUID_RZ, 20),
+            (&GUID_SLIDER, 24),
+            (&GUID_SLIDER, 28),
+        ];
+        for (g, off) in axis_defs {
+            objs.push(DIOBJECTDATAFORMAT {
+                pguid: g as *const GUID,
+                dwOfs: off,
+                dwType: axis_flags,
+                dwFlags: 0,
+            });
+        }
+        // 4 POVs (offsets 32..48)
+        for i in 0..4u32 {
+            objs.push(DIOBJECTDATAFORMAT {
+                pguid: &GUID_POV as *const GUID,
+                dwOfs: 32 + i * 4,
+                dwType: pov_flags,
+                dwFlags: 0,
+            });
+        }
+        // 128 buttons (offsets 48..176)
+        for i in 0..128u32 {
+            objs.push(DIOBJECTDATAFORMAT {
+                pguid: std::ptr::null(),
+                dwOfs: 48 + i,
+                dwType: btn_flags,
+                dwFlags: 0,
+            });
+        }
+
+        let mut boxed = Box::new(Self {
+            objs,
+            fmt: DIDATAFORMAT::default(),
+        });
+        boxed.fmt = DIDATAFORMAT {
+            dwSize: std::mem::size_of::<DIDATAFORMAT>() as u32,
+            dwObjSize: std::mem::size_of::<DIOBJECTDATAFORMAT>() as u32,
+            dwFlags: DIDF_ABSAXIS,
+            dwDataSize: std::mem::size_of::<DIJOYSTATE2>() as u32,
+            dwNumObjs: boxed.objs.len() as u32,
+            rgodf: boxed.objs.as_mut_ptr(),
+        };
+        boxed
+    }
+}
+
+#[cfg(windows)]
+impl DirectInput8Manager {
+    fn try_new() -> Option<Self> {
+        use windows::Win32::Devices::HumanInterfaceDevice::{
+            DI8DEVCLASS_GAMECTRL, DIDEVCAPS, DIDEVICEINSTANCEW, DIEDFL_ATTACHEDONLY,
+            DISCL_BACKGROUND, DISCL_NONEXCLUSIVE, DirectInput8Create, IDirectInput8W,
+            IDirectInputDevice8W,
+        };
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::core::{BOOL, Interface};
+
+        unsafe {
+            let hmod = GetModuleHandleW(None).ok()?;
+            let mut raw_di: *mut core::ffi::c_void = std::ptr::null_mut();
+            DirectInput8Create(
+                hmod.into(),
+                0x0800,
+                &IDirectInput8W::IID,
+                &mut raw_di,
+                None,
+            )
+            .ok()?;
+            let di: IDirectInput8W = IDirectInput8W::from_raw(raw_di);
+
+            let mut instances: Vec<DIDEVICEINSTANCEW> = Vec::new();
+            unsafe extern "system" fn enum_cb(
+                inst: *mut DIDEVICEINSTANCEW,
+                ctx: *mut core::ffi::c_void,
+            ) -> BOOL {
+                if !inst.is_null() && !ctx.is_null() {
+                    let list = unsafe { &mut *(ctx as *mut Vec<DIDEVICEINSTANCEW>) };
+                    list.push(unsafe { *inst });
+                }
+                BOOL(1)
+            }
+
+            let _ = di.EnumDevices(
+                DI8DEVCLASS_GAMECTRL,
+                Some(enum_cb),
+                &mut instances as *mut _ as *mut core::ffi::c_void,
+                DIEDFL_ATTACHEDONLY,
+            );
+
+            let mut df = DiJoy2DataFormat::new();
+            let mut devices = Vec::new();
+            for (idx, inst) in instances.into_iter().enumerate() {
+                let mut dev_opt: Option<IDirectInputDevice8W> = None;
+                if di.CreateDevice(&inst.guidInstance, &mut dev_opt, None).is_err() {
+                    continue;
+                }
+                let Some(dev) = dev_opt else { continue };
+                if dev.SetDataFormat(&mut df.fmt).is_err() {
+                    continue;
+                }
+                let _ = dev.SetCooperativeLevel(HWND::default(), DISCL_BACKGROUND | DISCL_NONEXCLUSIVE);
+                let _ = dev.Acquire();
+
+                let mut caps = DIDEVCAPS {
+                    dwSize: std::mem::size_of::<DIDEVCAPS>() as u32,
+                    ..Default::default()
+                };
+                let _ = dev.GetCapabilities(&mut caps);
+
+                // Extract USB VID/PID from guidProduct.data1 = (PID << 16) | VID
+                let d1 = inst.guidProduct.data1;
+                let vid = (d1 & 0xFFFF) as u16;
+                let pid = ((d1 >> 16) & 0xFFFF) as u16;
+
+                let pname = inst.tszProductName;
+                let len = pname.iter().position(|&c| c == 0).unwrap_or(pname.len());
+                let name = String::from_utf16_lossy(&pname[..len]).trim().to_string();
+
+                devices.push(DiDeviceEntry {
+                    id: idx as u32,
+                    name,
+                    vid,
+                    pid,
+                    num_axes: caps.dwAxes,
+                    num_buttons: caps.dwButtons,
+                    dev,
+                });
+            }
+
+            Some(Self {
+                _di: di,
+                devices,
+                _data_format_storage: df,
+            })
+        }
+    }
+
+    fn poll_all(&self) -> Vec<DetectedJoystick> {
+        use windows::Win32::Devices::HumanInterfaceDevice::DIJOYSTATE2;
+        let mut out = Vec::with_capacity(self.devices.len());
+
+        for entry in &self.devices {
+            unsafe {
+                let _ = entry.dev.Poll();
+                let mut st = DIJOYSTATE2::default();
+                let res = entry.dev.GetDeviceState(
+                    std::mem::size_of::<DIJOYSTATE2>() as u32,
+                    &mut st as *mut _ as *mut core::ffi::c_void,
+                );
+                if res.is_err() {
+                    let _ = entry.dev.Acquire();
+                    let _ = entry.dev.Poll();
+                    if entry
+                        .dev
+                        .GetDeviceState(
+                            std::mem::size_of::<DIJOYSTATE2>() as u32,
+                            &mut st as *mut _ as *mut core::ffi::c_void,
+                        )
+                        .is_err()
+                    {
+                        continue;
+                    }
+                }
+
+                let norm = |v: i32| -> f32 { (v.clamp(0, 65535) as f32) / 65535.0 };
+                let mut active_buttons = Vec::new();
+                let mut mask: u64 = 0;
+                for (i, &b) in st.rgbButtons.iter().enumerate() {
+                    if (b & 0x80) != 0 {
+                        active_buttons.push((i + 1) as u32);
+                        if i < 64 {
+                            mask |= 1u64 << i;
+                        }
+                    }
+                }
+
+                out.push(DetectedJoystick {
+                    id: entry.id,
+                    name: entry.name.clone(),
+                    vid: entry.vid,
+                    pid: entry.pid,
+                    num_axes: entry.num_axes,
+                    num_buttons: entry.num_buttons,
+                    x: norm(st.lX),
+                    y: norm(st.lY),
+                    z: norm(st.lZ),
+                    rx: norm(st.lRx),
+                    ry: norm(st.lRy),
+                    rz: norm(st.lRz),
+                    s0: norm(st.rglSlider[0]),
+                    s1: norm(st.rglSlider[1]),
+                    buttons_mask: mask,
+                    active_buttons,
+                });
+            }
+        }
+        out
+    }
+}
+
+/// Stateful DirectInput8 hardware poller (with adaptive rest-axis calibration, active-HID selection
+/// for dual-HID Fanatec wheelbases, Moza HBP multi-axis Dial/Slider/Rx/Ry reading, and SGP/HGP shifter decoding).
 pub struct LiveHardwarePoller {
-    oem_cache: HashMap<(u16, u16), String>,
-    rest_axes: HashMap<u32, [f32; 6]>,
+    #[cfg(windows)]
+    di8: Option<DirectInput8Manager>,
+    rest_axes: HashMap<u32, [f32; 8]>,
     warmup_ticks: u32,
-    seq_gear: i32, // -1 = R, 0 = N, 1..6
-    prev_shifter_mask: u32,
+    seq_gear: i32,
+    prev_shifter_mask: u64,
 }
 
 impl LiveHardwarePoller {
     pub fn new() -> Self {
         Self {
-            oem_cache: HashMap::new(),
+            #[cfg(windows)]
+            di8: DirectInput8Manager::try_new(),
             rest_axes: HashMap::new(),
             warmup_ticks: 0,
             seq_gear: 0,
@@ -320,17 +588,10 @@ impl LiveHardwarePoller {
     pub fn recalibrate_rest(&mut self) {
         self.rest_axes.clear();
         self.warmup_ticks = 0;
-    }
-
-    fn oem_name(&mut self, vid: u16, pid: u16, fallback: &str) -> String {
-        if let Some(cached) = self.oem_cache.get(&(vid, pid)) {
-            return cached.clone();
+        #[cfg(windows)]
+        {
+            self.di8 = DirectInput8Manager::try_new();
         }
-        let resolved = read_windows_oem_name(vid, pid)
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| fallback.to_string());
-        self.oem_cache.insert((vid, pid), resolved.clone());
-        resolved
     }
 
     pub fn poll(&mut self, hb_cfg: &MozaHandbrakeConfig, fanatec: FanatecDeviceSnapshot) -> HardwareTelemetrySnapshot {
@@ -339,85 +600,20 @@ impl LiveHardwarePoller {
             ..Default::default()
         };
 
-        let mut joysticks = Vec::new();
-
         #[cfg(windows)]
-        unsafe {
-            use windows::Win32::Media::Multimedia::{
-                JOYCAPSW, JOYINFOEX, joyGetDevCapsW, joyGetNumDevs, joyGetPosEx,
-            };
-            const JOY_RETURNALL: u32 = 0x0000_00FF;
+        let joysticks = self.di8.as_ref().map(|m| m.poll_all()).unwrap_or_default();
+        #[cfg(not(windows))]
+        let joysticks: Vec<DetectedJoystick> = Vec::new();
 
-            let max_devs = joyGetNumDevs().min(16);
-            for id in 0..max_devs {
-                let mut caps = JOYCAPSW::default();
-                if joyGetDevCapsW(id as usize, &mut caps, std::mem::size_of::<JOYCAPSW>() as u32) != 0 {
-                    continue;
-                }
-                let mut info = JOYINFOEX {
-                    dwSize: std::mem::size_of::<JOYINFOEX>() as u32,
-                    dwFlags: JOY_RETURNALL,
-                    ..Default::default()
-                };
-                if joyGetPosEx(id, &mut info) != 0 {
-                    continue;
-                }
-
-                let pname = caps.szPname;
-                let len = pname.iter().position(|&c| c == 0).unwrap_or(pname.len());
-                let raw_name = String::from_utf16_lossy(&pname[..len]);
-                let name = self.oem_name(caps.wMid, caps.wPid, &raw_name);
-
-                let norm = |v: u32, lo: u32, hi: u32| -> f32 {
-                    if hi <= lo {
-                        0.0
-                    } else {
-                        ((v.saturating_sub(lo)) as f32 / (hi - lo) as f32).clamp(0.0, 1.0)
-                    }
-                };
-
-                let x = norm(info.dwXpos, caps.wXmin, caps.wXmax);
-                let y = norm(info.dwYpos, caps.wYmin, caps.wYmax);
-                let z = norm(info.dwZpos, caps.wZmin, caps.wZmax);
-                let r = norm(info.dwRpos, caps.wRmin, caps.wRmax);
-                let u = norm(info.dwUpos, caps.wUmin, caps.wUmax);
-                let v = norm(info.dwVpos, caps.wVmin, caps.wVmax);
-
-                // Update rest baseline during the first 10 warmup ticks (~330ms) so transient
-                // driver wake frames never stick as a false rest offset.
-                if self.warmup_ticks < 10 {
-                    self.rest_axes.insert(id, [x, y, z, r, u, v]);
-                } else {
-                    self.rest_axes.entry(id).or_insert([x, y, z, r, u, v]);
-                }
-
-                let mut active_buttons = Vec::new();
-                for b in 0..32u32 {
-                    if (info.dwButtons & (1 << b)) != 0 {
-                        active_buttons.push(b + 1);
-                    }
-                }
-
-                joysticks.push(DetectedJoystick {
-                    id,
-                    name,
-                    vid: caps.wMid,
-                    pid: caps.wPid,
-                    num_axes: caps.wNumAxes,
-                    num_buttons: caps.wNumButtons,
-                    x,
-                    y,
-                    z,
-                    r,
-                    u,
-                    v,
-                    buttons_mask: info.dwButtons,
-                    active_buttons,
-                });
+        for j in &joysticks {
+            if self.warmup_ticks < 10 {
+                self.rest_axes.insert(j.id, j.axes8());
+            } else {
+                self.rest_axes.entry(j.id).or_insert(j.axes8());
             }
         }
 
-        // 1. Detect connected wheel base + steering wheel from catalog (SDK + USB VID/PID + OEMName)
+        // 1. Detect connected wheel base + steering wheel from 5-brand catalog
         let usb_summary: Vec<(u16, u16, String)> = joysticks
             .iter()
             .map(|j| (j.vid, j.pid, j.name.clone()))
@@ -430,7 +626,7 @@ impl LiveHardwarePoller {
             &usb_summary,
         );
 
-        // 2. Pick primary Wheelbase joystick WITHOUT letting an idle secondary collection (#4) overwrite active (#3)
+        // 2. Pick primary wheelbase DirectInput device (active motion wins over idle secondary HID collection!)
         let is_wheelbase_dev = |j: &DetectedJoystick| -> bool {
             let nl = j.name.to_lowercase();
             let is_moza_periph = j.vid == 0x346E
@@ -451,14 +647,12 @@ impl LiveHardwarePoller {
             .filter(|j| is_wheelbase_dev(j))
             .max_by(|a, b| {
                 let score = |j: &DetectedJoystick| -> f32 {
-                    let rest = self.rest_axes.get(&j.id).copied().unwrap_or([0.5; 6]);
+                    let rest = self.rest_axes.get(&j.id).copied().unwrap_or([0.5; 8]);
                     let motion = (j.x - 0.5).abs() * 3.0
-                        + (j.y - rest[1]).abs()
-                        + (j.z - rest[2]).abs()
-                        + (j.r - rest[3]).abs()
-                        + (j.u - rest[4]).abs()
+                        + (j.y - rest[1]).abs() * 2.0
+                        + (j.rz - rest[5]).abs() * 2.0
+                        + (j.z - rest[2]).abs() * 2.0
                         + if j.buttons_mask != 0 { 1.0 } else { 0.0 };
-                    // Prefer active motion; tie-break by lower joystick index (COL01 comes before COL02!)
                     motion * 100.0 - (j.id as f32) * 0.01
                 };
                 score(a).partial_cmp(&score(b)).unwrap_or(std::cmp::Ordering::Equal)
@@ -466,7 +660,7 @@ impl LiveHardwarePoller {
 
         if let Some(wj) = best_wheel_joy {
             snap.wheelbase_hid_connected = true;
-            let rest = self.rest_axes.get(&wj.id).copied().unwrap_or([0.5; 6]);
+            let rest = self.rest_axes.get(&wj.id).copied().unwrap_or([0.5; 8]);
             let half_deg = if fanatec.sen >= 90 {
                 (fanatec.sen as f32) / 2.0
             } else {
@@ -476,17 +670,35 @@ impl LiveHardwarePoller {
             snap.steer_deg = (wj.x - 0.5) * 2.0 * half_deg;
             snap.wheel_buttons = wj.active_buttons.clone();
 
-            // Adaptive pedal travel (works whether pedals rest at 1.0, 0.5, or 0.0!)
+            // Standard DirectInput8 Fanatec / DD pedal usages:
+            //   Y  (0x31, idx 1) = Throttle
+            //   Rz (0x35, idx 5) = Brake (primary)
+            //   Z  (0x32, idx 2) = Clutch (or Brake on 2-pedal sets)
+            //   Slider0 (idx 6)  = Analog handbrake/clutch fallback
             snap.throttle_pct = adaptive_axis_travel(wj.y, rest[1]) * 100.0;
-            let brk_z = adaptive_axis_travel(wj.z, rest[2]);
-            let brk_r = adaptive_axis_travel(wj.r, rest[3]);
-            snap.brake_pct = brk_z.max(brk_r) * 100.0;
-            let clu_u = adaptive_axis_travel(wj.u, rest[4]);
-            let clu_v = adaptive_axis_travel(wj.v, rest[5]);
-            snap.clutch_pct = clu_u.max(clu_v) * 100.0;
+            snap.brake_pct = adaptive_axis_travel(wj.rz, rest[5]) * 100.0;
+            snap.clutch_pct = adaptive_axis_travel(wj.z, rest[2])
+                .max(adaptive_axis_travel(wj.s0, rest[6]))
+                * 100.0;
         }
 
-        // 3. Moza HBP Handbrake (VID 0x346E PID 0x001F/0x0022 or OEMName "HBP"/"Handbrake")
+        // Also check if a standalone USB pedal set is connected (Simagic P1000/P2000, Heusinkveld, VRS, Fanatec USB Pedals)
+        if let Some(ped) = joysticks.iter().find(|j| {
+            let nl = j.name.to_lowercase();
+            nl.contains("pedal") || nl.contains("p1000") || nl.contains("p2000") || nl.contains("heusinkveld") || nl.contains("srp") || nl.contains("crp")
+        }) {
+            let rest = self.rest_axes.get(&ped.id).copied().unwrap_or([0.0; 8]);
+            let t = adaptive_axis_travel(ped.x, rest[0]).max(adaptive_axis_travel(ped.y, rest[1]));
+            let b = adaptive_axis_travel(ped.y, rest[1]).max(adaptive_axis_travel(ped.rz, rest[5]));
+            let c = adaptive_axis_travel(ped.z, rest[2]).max(adaptive_axis_travel(ped.rx, rest[3]));
+            if t > 0.01 || b > 0.01 || c > 0.01 {
+                snap.throttle_pct = t * 100.0;
+                snap.brake_pct = b * 100.0;
+                snap.clutch_pct = c * 100.0;
+            }
+        }
+
+        // 3. Moza HBP Handbrake (VID 0x346E PID 0x001F/0x0022 — uses DirectInput8 Dial/Slider1/Rx/Ry!)
         if let Some(hb) = joysticks.iter().find(|j| {
             let nl = j.name.to_lowercase();
             (j.vid == 0x346E && matches!(j.pid, 0x001F | 0x0022))
@@ -495,9 +707,8 @@ impl LiveHardwarePoller {
         }) {
             snap.moza_hb_connected = true;
             snap.moza_hb_name = hb.name.clone();
-            let rest = self.rest_axes.get(&hb.id).copied().unwrap_or([0.5, 0.5, 0.5, 0.5, 0.0, 0.0]);
-            let vals = [hb.x, hb.y, hb.z, hb.r, hb.u, hb.v];
-            // Pick whichever axis moved farthest from rest!
+            let rest = self.rest_axes.get(&hb.id).copied().unwrap_or([0.0; 8]);
+            let vals = hb.axes8();
             let raw_travel = vals
                 .iter()
                 .zip(rest.iter())
@@ -525,14 +736,13 @@ impl LiveHardwarePoller {
             if is_seq {
                 let rising = sh.buttons_mask & !self.prev_shifter_mask;
                 self.prev_shifter_mask = sh.buttons_mask;
-                // SGP sequential shifter fires button 1 / 2 (or 13 / 14) on pull/push
                 let up_pressed = sh.active_buttons.iter().any(|&b| b == 1 || b == 13);
                 let dn_pressed = sh.active_buttons.iter().any(|&b| b == 2 || b == 14);
                 let neutral_pressed = sh.active_buttons.iter().any(|&b| b == 3 || b == 4);
 
-                if (rising & ((1 << 0) | (1 << 12))) != 0 {
+                if (rising & ((1u64 << 0) | (1u64 << 12))) != 0 {
                     self.seq_gear = (self.seq_gear + 1).min(6);
-                } else if (rising & ((1 << 1) | (1 << 13))) != 0 {
+                } else if (rising & ((1u64 << 1) | (1u64 << 13))) != 0 {
                     self.seq_gear = (self.seq_gear - 1).max(-1);
                 } else if neutral_pressed {
                     self.seq_gear = 0;
@@ -576,7 +786,7 @@ impl LiveHardwarePoller {
 /// value `rest` (handles rest at 0.0, rest at 1.0 inverted, and rest at 0.50 centered).
 fn adaptive_axis_travel(cur: f32, rest: f32) -> f32 {
     let delta = (cur - rest).abs();
-    if delta < 0.012 {
+    if delta < 0.010 {
         return 0.0;
     }
     if rest > 0.85 {
@@ -584,56 +794,6 @@ fn adaptive_axis_travel(cur: f32, rest: f32) -> f32 {
     } else if rest < 0.15 {
         ((cur - rest) / (1.0 - rest).max(0.1)).clamp(0.0, 1.0)
     } else {
-        // Resting centered (~0.50): full travel reaches either 0.0 or 1.0
         (delta / 0.5).clamp(0.0, 1.0)
     }
-}
-
-#[cfg(windows)]
-fn read_windows_oem_name(vid: u16, pid: u16) -> Option<String> {
-    use windows::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_SZ, RegCloseKey,
-        RegGetValueW, RegOpenKeyExW,
-    };
-    use windows::core::PCWSTR;
-
-    let subkey = format!(
-        "System\\CurrentControlSet\\Control\\MediaProperties\\PrivateProperties\\Joystick\\OEM\\VID_{vid:04X}&PID_{pid:04X}\0"
-    );
-    let subkey_w: Vec<u16> = subkey.encode_utf16().collect();
-    let val_w: Vec<u16> = "OEMName\0".encode_utf16().collect();
-
-    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
-        unsafe {
-            let mut hkey = HKEY::default();
-            if RegOpenKeyExW(root, PCWSTR(subkey_w.as_ptr()), Some(0), KEY_READ, &mut hkey).is_ok() {
-                let mut buf = [0u16; 128];
-                let mut cb = (buf.len() * 2) as u32;
-                let ok = RegGetValueW(
-                    hkey,
-                    PCWSTR::null(),
-                    PCWSTR(val_w.as_ptr()),
-                    RRF_RT_REG_SZ,
-                    None,
-                    Some(buf.as_mut_ptr() as *mut _),
-                    Some(&mut cb),
-                )
-                .is_ok();
-                let _ = RegCloseKey(hkey);
-                if ok && cb >= 2 {
-                    let len = buf.iter().position(|&c| c == 0).unwrap_or((cb as usize) / 2);
-                    let s = String::from_utf16_lossy(&buf[..len]).trim().to_string();
-                    if !s.is_empty() {
-                        return Some(s);
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-#[cfg(not(windows))]
-fn read_windows_oem_name(_vid: u16, _pid: u16) -> Option<String> {
-    None
 }
