@@ -3,6 +3,7 @@ pub mod audio_view;
 pub mod compliance_view;
 pub mod dashboard;
 pub mod displays_view;
+pub mod hardware_assets;
 pub mod hardware_view;
 pub mod sound_overlay;
 pub mod timeline_view;

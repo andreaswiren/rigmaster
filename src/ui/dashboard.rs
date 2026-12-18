@@ -369,23 +369,41 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
 
     // --- CARD 4: EMBEDDED FANATEC + MOZA LIVE ---
     let hw = &snap.hardware;
-    let fanatec_label = if hw.fanatec.connected {
-        format!("{} ({:.0} Nm)", hw.fanatec.name, hw.fanatec.max_torque_nm)
-    } else if hw.fanatec_hid_connected {
-        "Fanatec USB HID Connected".into()
-    } else {
-        "Fanatec Standby".into()
-    };
+    let base_title = hw
+        .detected_profile
+        .base
+        .as_ref()
+        .map(|b| format!("{} ({:.0} Nm)", b.name, hw.fanatec.max_torque_nm.max(b.max_torque_nm)))
+        .unwrap_or_else(|| {
+            if hw.fanatec.connected {
+                format!("{} ({:.0} Nm)", hw.fanatec.name, hw.fanatec.max_torque_nm)
+            } else if hw.wheelbase_hid_connected {
+                "Wheelbase USB HID Active".into()
+            } else {
+                "Wheelbase Standby".into()
+            }
+        });
+    let wheel_sub = hw
+        .detected_profile
+        .wheel
+        .as_ref()
+        .map(|w| w.name.to_string())
+        .unwrap_or_else(|| format!("{} · {} HID dev(s)", hw.moza_shifter_name, hw.joysticks.len()));
+    let wheel_thumb = hw
+        .detected_profile
+        .wheel
+        .as_ref()
+        .and_then(|w| crate::ui::hardware_assets::hardware_image(w.image_key));
 
     let hardware_card = modular_card(
-        "Fanatec & Moza Live",
+        "Wheel, Base & Moza Live",
         edit,
         div()
             .id("cockpit-expand-hw")
             .text_size(px(11.0))
             .text_color(T::accent())
             .cursor_pointer()
-            .child("Curves ↗")
+            .child("Telemetry & Catalog ↗")
             .on_click(cx.listener(|this, _, _, cx| {
                 this.workspace = ActiveWorkspace::Hardware;
                 cx.notify();
@@ -398,12 +416,49 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
             .child(
                 div()
                     .flex()
+                    .items_center()
                     .justify_between()
-                    .child(div().text_color(T::text_sec()).child(fanatec_label))
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .min_w_0()
+                            .when_some(wheel_thumb, |d, image| {
+                                d.child(
+                                    img(image)
+                                        .w(px(34.0))
+                                        .h(px(34.0))
+                                        .rounded(px(5.0))
+                                        .border_1()
+                                        .border_color(T::border()),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(T::text())
+                                            .child(base_title),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(T::text_sec())
+                                            .child(wheel_sub),
+                                    ),
+                            ),
+                    )
                     .child(
                         div()
                             .text_color(T::cyan())
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_weight(FontWeight::BOLD)
                             .child(format!("{:+.1}°", hw.steer_deg)),
                     ),
             )
@@ -429,7 +484,8 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
                         div()
                             .text_color(T::text_sec())
                             .child(format!(
-                                "Moza Shifter · {} HID dev(s)",
+                                "{} · {} HID dev(s)",
+                                hw.moza_shifter_name,
                                 hw.joysticks.len()
                             )),
                     )

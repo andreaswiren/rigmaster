@@ -1,6 +1,7 @@
 pub mod audio_meter;
 pub mod audio_sonar;
 pub mod config_timeline;
+pub mod hardware_catalog;
 pub mod hardware_inputs;
 pub mod marvin_ffb;
 pub mod nvidia_surround;

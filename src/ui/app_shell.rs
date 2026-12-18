@@ -18,6 +18,8 @@ pub struct RigmasterShell {
     pub edit_layout: bool,
     pub timeline_filter: String,
     pub selected_marvin_idx: usize,
+    pub hardware_tab: u8, // 0 = Live Inputs & HID, 1 = 5-Brand Catalog & Profiles
+    pub catalog_brand_idx: usize,
     overlay_window: Option<AnyWindowHandle>,
 }
 
@@ -39,6 +41,8 @@ impl RigmasterShell {
             edit_layout: false,
             timeline_filter: "ALL".into(),
             selected_marvin_idx: 0,
+            hardware_tab: 0,
+            catalog_brand_idx: 0,
             overlay_window: None,
         }
     }
@@ -161,7 +165,7 @@ impl Render for RigmasterShell {
                             .bg(T::elevated())
                             .text_size(px(10.0))
                             .text_color(T::text_sec())
-                            .child("v2.0 · Rust GPUI"),
+                            .child("v2.1 · Rust GPUI"),
                     ),
             )
             .child(

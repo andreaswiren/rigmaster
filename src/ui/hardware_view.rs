@@ -1,20 +1,264 @@
+use crate::backend::hardware_catalog::{self, Brand};
 use crate::backend::hardware_inputs::CurvePreset;
 use crate::theme::PitwallTheme as T;
 use crate::ui::app_shell::RigmasterShell;
+use crate::ui::hardware_assets::hardware_image;
 use crate::ui::{modular_card, pill_btn, status_pill};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) -> Div {
     let hw = shell.backend.snapshot.read().hardware.clone();
     let hb_cfg = shell.backend.settings.read().handbrake.clone();
+    let prof = &hw.detected_profile;
 
-    // Steering indicator position (0..100%)
-    let steer_norm = ((hw.steer_deg / 540.0) * 0.5 + 0.5).clamp(0.0, 1.0);
+    // ===================== HERO ROW: WHEEL BASE + STEERING WHEEL + ROTATING WHEEL DIAL =====================
+    let base_img = prof
+        .base
+        .as_ref()
+        .and_then(|b| hardware_image(b.image_key))
+        .or_else(|| hardware_image("base_fanatec_dd2"));
 
-    // Visual Moza Handbrake curve chart (20 discrete bars showing curve shape + live input highlight)
+    let wheel_img = prof
+        .wheel
+        .as_ref()
+        .and_then(|w| hardware_image(w.image_key))
+        .or_else(|| hardware_image("wheel_fanatec_podium_hub"));
+
+    let base_card = modular_card(
+        "Connected Wheel Base",
+        shell.edit_layout,
+        status_pill(
+            hw.fanatec.connected || prof.base.is_some(),
+            prof.base.as_ref().map(|b| b.brand.label()).unwrap_or("ONLINE"),
+            "STANDBY",
+        ),
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(12.0))
+            .when_some(base_img, |d, image| {
+                d.child(
+                    div()
+                        .w(px(118.0))
+                        .h(px(118.0))
+                        .rounded(px(8.0))
+                        .bg(T::well())
+                        .border_1()
+                        .border_color(T::border())
+                        .overflow_hidden()
+                        .flex_shrink_0()
+                        .child(img(image).w(px(118.0)).h(px(118.0))),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(T::text())
+                            .child(
+                                prof.base
+                                    .as_ref()
+                                    .map(|b| b.name.to_string())
+                                    .unwrap_or_else(|| "No Wheel Base Detected".into()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(T::text_sec())
+                            .child(
+                                prof.base
+                                    .as_ref()
+                                    .map(|b| {
+                                        if hw.fanatec.connected {
+                                            format!(
+                                                "{} · FW {} · Active {:.0} Nm (Rated {:.0} Nm)",
+                                                b.drive_type,
+                                                hw.fanatec.firmware,
+                                                hw.fanatec.max_torque_nm,
+                                                b.max_torque_nm
+                                            )
+                                        } else {
+                                            format!("{} · Rated {:.1} Nm", b.drive_type, b.max_torque_nm)
+                                        }
+                                    })
+                                    .unwrap_or_else(|| "Connect Fanatec, Simagic, Simucube, Moza, or Logitech base".into()),
+                            ),
+                    )
+                    .when(hw.fanatec.connected, |d| {
+                        d.child(
+                            div()
+                                .mt(px(4.0))
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .rounded(px(5.0))
+                                .bg(T::elevated())
+                                .border_1()
+                                .border_color(T::border())
+                                .text_size(px(11.0))
+                                .text_color(T::accent())
+                                .child(format!(
+                                    "SEN {} · FF {}% · NDP {} · NFR {} · BRF {}",
+                                    if hw.fanatec.sen == 0 {
+                                        "AUTO".into()
+                                    } else {
+                                        format!("{}°", hw.fanatec.sen)
+                                    },
+                                    hw.fanatec.ff,
+                                    hw.fanatec.ndp,
+                                    hw.fanatec.nfr,
+                                    hw.fanatec.brf
+                                )),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(T::muted())
+                            .child(prof.detection_source.clone()),
+                    ),
+            ),
+    );
+
+    let wheel_card = modular_card(
+        "Connected Steering Wheel",
+        shell.edit_layout,
+        status_pill(
+            prof.wheel.is_some(),
+            prof.wheel.as_ref().map(|w| w.form_factor.label()).unwrap_or("READY"),
+            "NO RIM",
+        ),
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(12.0))
+            .when_some(wheel_img, |d, image| {
+                d.child(
+                    div()
+                        .w(px(118.0))
+                        .h(px(118.0))
+                        .rounded(px(8.0))
+                        .bg(T::well())
+                        .border_1()
+                        .border_color(T::border())
+                        .overflow_hidden()
+                        .flex_shrink_0()
+                        .child(img(image).w(px(118.0)).h(px(118.0))),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(T::text())
+                            .child(
+                                prof.wheel
+                                    .as_ref()
+                                    .map(|w| w.name.to_string())
+                                    .unwrap_or_else(|| "No Steering Wheel Detected".into()),
+                            ),
+                    )
+                    .when_some(prof.wheel.as_ref(), |d, w| {
+                        d.child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(T::text_sec())
+                                .child(format!(
+                                    "Ø {} mm · {} · {} · {}",
+                                    w.diameter_mm,
+                                    w.form_factor.label(),
+                                    if w.has_display { "OLED" } else { "No Screen" },
+                                    if w.has_rev_leds { "RevLEDs" } else { "No LEDs" }
+                                )),
+                        )
+                    })
+                    .when_some(prof.pedals_name.clone(), |d, ped| {
+                        d.child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(T::ok())
+                                .child(format!("Pedals: {ped}")),
+                        )
+                    })
+                    .child(
+                        div()
+                            .mt(px(3.0))
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .bg(T::elevated())
+                            .border_1()
+                            .border_color(T::border())
+                            .text_size(px(10.5))
+                            .text_color(if hw.wheel_buttons.is_empty() { T::muted() } else { T::cyan() })
+                            .child(if hw.wheel_buttons.is_empty() {
+                                "Buttons / Paddles: idle (press any button to test)".into()
+                            } else {
+                                format!("Active Buttons: {:?}", hw.wheel_buttons)
+                            }),
+                    ),
+            ),
+    );
+
+    // Real-time Rotating Steering Wheel Indicator (GPUI Canvas!)
+    let steer_deg = hw.steer_deg;
+    let max_half = hw.steer_max_half_deg.max(90.0);
+    let wheel_dial_card = modular_card(
+        "Live Wheel Rotation",
+        shell.edit_layout,
+        div()
+            .text_size(px(12.0))
+            .font_weight(FontWeight::BOLD)
+            .text_color(T::cyan())
+            .child(format!("{steer_deg:+.1}°")),
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(4.0))
+            .child(render_rotating_wheel_canvas(steer_deg, max_half))
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(T::muted())
+                    .child(format!("Range ±{max_half:.0}° · Live 1:1 Rotation")),
+            ),
+    );
+
+    // ===================== MIDDLE ROW: PEDALS + MOZA HANDBRAKE + MOZA SHIFTER =====================
+    let pedals_card = modular_card(
+        "Live Pedals Telemetry",
+        shell.edit_layout,
+        status_pill(hw.wheelbase_hid_connected, "LIVE HID", "WAITING"),
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(9.0))
+            .child(pedal_bar("Throttle", hw.throttle_pct, T::ok()))
+            .child(pedal_bar("Brake (Load Cell)", hw.brake_pct, T::err()))
+            .child(pedal_bar("Clutch", hw.clutch_pct, T::cyan())),
+    );
+
+    // Moza Handbrake curve visualization
     let live_bin = (hw.moza_hb_raw * 19.0).round() as usize;
     let mut curve_bars = div()
-        .h(px(72.0))
+        .h(px(74.0))
         .p(px(5.0))
         .rounded(px(6.0))
         .bg(T::well())
@@ -27,7 +271,7 @@ pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
     for i in 0..20usize {
         let x = i as f32 / 19.0;
         let y = hb_cfg.evaluate(x);
-        let h_px = (y * 58.0).max(3.0);
+        let h_px = (y * 60.0).max(3.0);
         let is_live = i == live_bin;
         let in_dz = x < hb_cfg.deadzone_min || x > hb_cfg.deadzone_max;
         let color = if is_live {
@@ -40,10 +284,6 @@ pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
         curve_bars = curve_bars.child(div().flex_1().h(px(h_px)).rounded(px(2.0)).bg(color));
     }
 
-    // Moza H-Gate layout
-    let top_gears = ["R", "1", "3", "5", "7"];
-    let bot_gears = ["N", "2", "4", "6", "SEQ"];
-
     let mut presets_row = div().flex().gap(px(4.0));
     for preset in [
         CurvePreset::Linear,
@@ -55,13 +295,13 @@ pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
         presets_row = presets_row.child(
             div()
                 .id(SharedString::from(format!("hb-preset-{:?}", preset)))
-                .px(px(7.0))
-                .py(px(3.0))
+                .px(px(6.0))
+                .py(px(2.5))
                 .rounded(px(4.0))
                 .bg(if active { T::accent_bg() } else { T::elevated() })
                 .border_1()
                 .border_color(if active { T::accent() } else { T::border() })
-                .text_size(px(10.5))
+                .text_size(px(10.0))
                 .text_color(if active { T::accent() } else { T::text_sec() })
                 .cursor_pointer()
                 .child(preset.label())
@@ -74,16 +314,205 @@ pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
         );
     }
 
-    // Raw detected controllers table
-    let mut raw_list = div().flex().flex_col().gap(px(4.0));
-    if hw.joysticks.is_empty() {
-        raw_list = raw_list.child(
-            div()
-                .text_size(px(11.0))
-                .text_color(T::muted())
-                .child("No active WinMM HID game controllers detected right now."),
-        );
+    let handbrake_card = modular_card(
+        format!("Moza {}", hw.moza_hb_name),
+        shell.edit_layout,
+        status_pill(hw.moza_hb_connected, "CONNECTED", "WAITING"),
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(presets_row)
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(T::cyan())
+                            .child(format!(
+                                "Raw {:.0}% → Out {:.0}%",
+                                hw.moza_hb_raw * 100.0,
+                                hw.moza_hb_out * 100.0
+                            )),
+                    ),
+            )
+            .child(curve_bars)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(10.5))
+                    .text_color(T::text_sec())
+                    .child(format!(
+                        "DZ {:.0}%–{:.0}%",
+                        hb_cfg.deadzone_min * 100.0,
+                        hb_cfg.deadzone_max * 100.0
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(4.0))
+                            .child(
+                                pill_btn("hb-dz-up", "Min +2%", false).on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        let mut s = this.backend.settings.write();
+                                        s.handbrake.deadzone_min = (s.handbrake.deadzone_min + 0.02).min(0.25);
+                                        s.save();
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                pill_btn("hb-dz-dn", "Min −2%", false).on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        let mut s = this.backend.settings.write();
+                                        s.handbrake.deadzone_min = (s.handbrake.deadzone_min - 0.02).max(0.0);
+                                        s.save();
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    ),
+            ),
+    );
+
+    // Moza Shifter (auto-switches between SGP Sequential & HGP H-Pattern!)
+    let shifter_body = if hw.moza_shifter_is_sequential {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .h(px(44.0))
+                            .rounded(px(6.0))
+                            .bg(if hw.moza_shifter_pulse == "DN" { T::accent_cta() } else { T::elevated() })
+                            .border_1()
+                            .border_color(if hw.moza_shifter_pulse == "DN" { T::accent() } else { T::border() })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::BOLD)
+                            .child("▼ SHIFT DN"),
+                    )
+                    .child(
+                        div()
+                            .w(px(58.0))
+                            .h(px(52.0))
+                            .rounded(px(7.0))
+                            .bg(T::accent_bg())
+                            .border_1()
+                            .border_color(T::accent())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(22.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(T::accent())
+                            .child(hw.moza_shifter_gear.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .h(px(44.0))
+                            .rounded(px(6.0))
+                            .bg(if hw.moza_shifter_pulse == "UP" { T::accent_cta() } else { T::elevated() })
+                            .border_1()
+                            .border_color(if hw.moza_shifter_pulse == "UP" { T::accent() } else { T::border() })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::BOLD)
+                            .child("▲ SHIFT UP"),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(T::text_sec())
+                    .child(if hw.moza_shifter_buttons.is_empty() {
+                        "Sequential Mode · Pull or push lever to test".into()
+                    } else {
+                        format!("Active Shifter Buttons: {:?}", hw.moza_shifter_buttons)
+                    }),
+            )
     } else {
+        let top_gears = ["R", "1", "3", "5", "7"];
+        let bot_gears = ["N", "2", "4", "6", "SEQ"];
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(gear_row(&top_gears, &hw.moza_shifter_gear))
+            .child(gear_row(&bot_gears, &hw.moza_shifter_gear))
+    };
+
+    let shifter_card = modular_card(
+        format!("Moza {}", hw.moza_shifter_name),
+        shell.edit_layout,
+        status_pill(
+            hw.moza_shifter_connected,
+            if hw.moza_shifter_is_sequential { "SGP SEQ" } else { "HGP H-GATE" },
+            "WAITING",
+        ),
+        shifter_body,
+    );
+
+    // ===================== BOTTOM SECTION: SWITCH BETWEEN LIVE USB HID & 5-BRAND CATALOG =====================
+    let bottom_switcher = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .flex()
+                .gap(px(6.0))
+                .child(
+                    pill_btn(
+                        "hw-tab-hid",
+                        format!("Live USB HID Controllers ({})", hw.joysticks.len()),
+                        shell.hardware_tab == 0,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.hardware_tab = 0;
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    pill_btn(
+                        "hw-tab-catalog",
+                        "5-Brand Wheel & Base Catalog (Fanatec · Simagic · Simucube · Moza · Logitech)",
+                        shell.hardware_tab == 1,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.hardware_tab = 1;
+                        cx.notify();
+                    })),
+                ),
+        )
+        .child(
+            pill_btn("hw-rezero-btn", "⌖ Zero Rest Axes", false).on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.backend.request_recalibrate_hw();
+                    cx.notify();
+                },
+            )),
+        );
+
+    let bottom_panel = if shell.hardware_tab == 0 {
+        let mut raw_list = div().flex().flex_col().gap(px(4.0));
         for j in &hw.joysticks {
             raw_list = raw_list.child(
                 div()
@@ -98,225 +527,346 @@ pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                     .justify_between()
                     .text_size(px(11.0))
                     .child(format!(
-                        "#{} {} (VID:{:04X} PID:{:04X})",
-                        j.id, j.name, j.vid, j.pid
+                        "#{} {} (VID:{:04X} PID:{:04X} · {}ax/{}btn)",
+                        j.id, j.name, j.vid, j.pid, j.num_axes, j.num_buttons
                     ))
                     .child(
                         div()
                             .text_color(T::cyan())
                             .child(format!(
-                                "X:{:.0}% Y:{:.0}% Z:{:.0}% Btn:{:?}",
+                                "X:{:.0}% Y:{:.0}% Z:{:.0}% R:{:.0}% U:{:.0}% Btn:{:?}",
                                 j.x * 100.0,
                                 j.y * 100.0,
                                 j.z * 100.0,
+                                j.r * 100.0,
+                                j.u * 100.0,
                                 j.active_buttons
                             )),
                     ),
             );
         }
-    }
+        modular_card(
+            "Detected USB HID Controllers (Real Windows OEM Names & Live Axes)",
+            shell.edit_layout,
+            div().text_size(px(10.5)).text_color(T::muted()).child("30Hz Live Poll"),
+            raw_list,
+        )
+    } else {
+        render_catalog_browser(shell, &hw.detected_profile, cx)
+    };
 
     div()
         .flex()
         .flex_col()
         .gap(px(10.0))
+        // Hero Row: Base Image + Wheel Image + Rotating Wheel Dial
         .child(
             div()
                 .flex()
                 .flex_row()
+                .items_stretch()
                 .gap(px(10.0))
-                // Left: Fanatec SDK + Live Wheel & Pedals
-                .child(div().flex_1().child(modular_card(
-                    "Fanatec SDK & Real-Time Wheel / Pedals",
-                    shell.edit_layout,
-                    status_pill(
-                        hw.fanatec.connected || hw.fanatec_hid_connected,
-                        "CONNECTED",
-                        "STANDBY",
-                    ),
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.0))
-                        .text_size(px(11.5))
-                        .child(
-                            div()
-                                .p(px(8.0))
-                                .rounded(px(6.0))
-                                .bg(T::elevated())
-                                .border_1()
-                                .border_color(T::border())
-                                .flex()
-                                .justify_between()
-                                .child(if hw.fanatec.connected {
-                                    format!(
-                                        "{} · FW {} · {:.1} Nm",
-                                        hw.fanatec.name, hw.fanatec.firmware, hw.fanatec.max_torque_nm
-                                    )
-                                } else {
-                                    format!(
-                                        "Fanatec Bridge DLL: {} · HID: {}",
-                                        if hw.fanatec.sdk_dll_loaded { "Loaded" } else { "Not loaded" },
-                                        if hw.fanatec_hid_connected { "Active" } else { "Waiting" }
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .text_color(T::accent())
-                                        .child(format!(
-                                            "SEN {} · FF {}% · NDP {} · BRF {}",
-                                            if hw.fanatec.sen == 0 {
-                                                "AUTO".into()
-                                            } else {
-                                                format!("{}°", hw.fanatec.sen)
-                                            },
-                                            hw.fanatec.ff,
-                                            hw.fanatec.ndp,
-                                            hw.fanatec.brf
-                                        )),
-                                ),
-                        )
-                        // Linear steering gauge
-                        .child(
-                            div()
-                                .p(px(10.0))
-                                .rounded(px(6.0))
-                                .bg(T::well())
-                                .border_1()
-                                .border_color(T::border())
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .justify_between()
-                                        .child("Steering Angle")
-                                        .child(
-                                            div()
-                                                .text_size(px(14.0))
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(T::cyan())
-                                                .child(format!("{:+.1}°", hw.steer_deg)),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .h(px(10.0))
-                                        .rounded(px(5.0))
-                                        .bg(T::elevated())
-                                        .relative()
-                                        .child(
-                                            div()
-                                                .h(px(10.0))
-                                                .w(px(14.0))
-                                                .rounded(px(5.0))
-                                                .bg(T::cyan())
-                                                .ml(relative(steer_norm * 0.94)),
-                                        ),
-                                ),
-                        )
-                        .child(pedal_bar("Throttle", hw.throttle_pct, T::ok()))
-                        .child(pedal_bar("Brake (Load Cell)", hw.brake_pct, T::err()))
-                        .child(pedal_bar("Clutch", hw.clutch_pct, T::cyan())),
-                )))
-                // Right: Moza Handbrake Curves + Moza Shifter
+                .child(div().flex_1().child(base_card))
+                .child(div().flex_1().child(wheel_card))
+                .child(div().w(px(230.0)).flex_shrink_0().child(wheel_dial_card)),
+        )
+        // Middle Row: Pedals + Moza Handbrake + Moza Shifter
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_stretch()
+                .gap(px(10.0))
+                .child(div().flex_1().child(pedals_card))
+                .child(div().flex_1().child(handbrake_card))
+                .child(div().flex_1().child(shifter_card)),
+        )
+        .child(bottom_switcher)
+        .child(bottom_panel)
+}
+
+/// Renders a real-time 1:1 rotating steering wheel dial using GPUI `canvas()` + `PathBuilder`.
+fn render_rotating_wheel_canvas(steer_deg: f32, max_half_deg: f32) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let cx = bounds.origin.x + bounds.size.width / 2.0;
+            let cy = bounds.origin.y + bounds.size.height / 2.0;
+            let r = (bounds.size.width.min(bounds.size.height) * 0.43).max(px(30.0));
+            let rad_rot = steer_deg.to_radians();
+
+            // Helper: point on circle where angle=0 is 12-o'clock (top)
+            let pt_at = |angle_rad: f32, radius: Pixels| -> Point<Pixels> {
+                point(cx + radius * angle_rad.sin(), cy - radius * angle_rad.cos())
+            };
+
+            // 1. Subtle outer degree tick marks (-135°..+135° visual dial reference)
+            for deg_tick in (-135..=135).step_by(45) {
+                let a = (deg_tick as f32).to_radians();
+                let mut pb = PathBuilder::stroke(px(if deg_tick == 0 { 2.0 } else { 1.0 }));
+                pb.move_to(pt_at(a, r * 1.08));
+                pb.line_to(pt_at(a, r * 1.18));
+                if let Ok(path) = pb.build() {
+                    window.paint_path(
+                        path,
+                        if deg_tick == 0 { T::accent() } else { T::border_strong() },
+                    );
+                }
+            }
+
+            // 2. Live cyan rotation sweep arc from 0° to steer_deg (clamped visually to ±360°)
+            let visual_deg = steer_deg.clamp(-max_half_deg, max_half_deg).clamp(-350.0, 350.0);
+            if visual_deg.abs() > 1.5 {
+                let steps = ((visual_deg.abs() / 6.0).ceil() as usize).max(4);
+                let mut pb = PathBuilder::stroke(px(3.5));
+                for i in 0..=steps {
+                    let a = (visual_deg * (i as f32 / steps as f32)).to_radians();
+                    let p = pt_at(a, r * 1.13);
+                    if i == 0 { pb.move_to(p); } else { pb.line_to(p); }
+                }
+                if let Ok(path) = pb.build() {
+                    window.paint_path(path, T::cyan());
+                }
+            }
+
+            // 3. Steering wheel outer rim circle
+            {
+                let mut pb = PathBuilder::stroke(px(9.0));
+                let segs = 48;
+                for i in 0..=segs {
+                    let a = (i as f32 / segs as f32) * std::f32::consts::TAU;
+                    let p = pt_at(a, r);
+                    if i == 0 { pb.move_to(p); } else { pb.line_to(p); }
+                }
+                if let Ok(path) = pb.build() {
+                    window.paint_path(path, rgb(0x2D2A26));
+                }
+            }
+
+            // 4. Rotating 3 spokes (Left -90°, Right +90°, Bottom +180°) rotated by `rad_rot`
+            for spoke_deg in [-90.0f32, 90.0, 180.0] {
+                let a = rad_rot + spoke_deg.to_radians();
+                let mut pb = PathBuilder::stroke(px(6.5));
+                pb.move_to(pt_at(a, r * 0.22));
+                pb.line_to(pt_at(a, r * 0.90));
+                if let Ok(path) = pb.build() {
+                    window.paint_path(path, rgb(0x46413B));
+                }
+            }
+
+            // 5. Rotating bright Motorsport Amber 12-o'clock top center stripe!
+            {
+                let mut pb = PathBuilder::stroke(px(10.0));
+                let a0 = rad_rot - 0.11;
+                let a1 = rad_rot + 0.11;
+                pb.move_to(pt_at(a0, r));
+                pb.line_to(pt_at(rad_rot, r));
+                pb.line_to(pt_at(a1, r));
+                if let Ok(path) = pb.build() {
+                    window.paint_path(path, T::accent());
+                }
+            }
+
+            // 6. Center hub ring
+            {
+                let mut pb = PathBuilder::stroke(px(4.5));
+                let segs = 24;
+                for i in 0..=segs {
+                    let a = (i as f32 / segs as f32) * std::f32::consts::TAU;
+                    let p = pt_at(a, r * 0.24);
+                    if i == 0 { pb.move_to(p); } else { pb.line_to(p); }
+                }
+                if let Ok(path) = pb.build() {
+                    window.paint_path(path, T::accent_cta());
+                }
+            }
+        },
+    )
+    .w(px(152.0))
+    .h(px(136.0))
+}
+
+fn render_catalog_browser(
+    shell: &RigmasterShell,
+    detected: &hardware_catalog::DetectedRigProfile,
+    cx: &mut Context<RigmasterShell>,
+) -> Div {
+    let brands = Brand::all();
+    let sel_brand = brands[shell.catalog_brand_idx.min(brands.len() - 1)];
+    let bases: Vec<_> = hardware_catalog::all_wheel_bases()
+        .into_iter()
+        .filter(|b| b.brand == sel_brand)
+        .collect();
+    let wheels: Vec<_> = hardware_catalog::all_steering_wheels()
+        .into_iter()
+        .filter(|w| w.brand == sel_brand)
+        .collect();
+
+    let mut brand_tabs = div().flex().gap(px(5.0));
+    for (idx, b) in brands.iter().enumerate() {
+        let active = idx == shell.catalog_brand_idx;
+        brand_tabs = brand_tabs.child(
+            div()
+                .id(SharedString::from(format!("cat-brand-{idx}")))
+                .px(px(9.0))
+                .py(px(4.0))
+                .rounded(px(5.0))
+                .bg(if active { T::accent_bg() } else { T::elevated() })
+                .border_1()
+                .border_color(if active { T::accent() } else { T::border() })
+                .text_size(px(11.0))
+                .text_color(if active { T::accent() } else { T::text_sec() })
+                .cursor_pointer()
+                .child(b.label())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.catalog_brand_idx = idx;
+                    cx.notify();
+                })),
+        );
+    }
+
+    let mut base_grid = div().flex().flex_wrap().gap(px(8.0));
+    for b in &bases {
+        let is_det = detected.base.as_ref().map(|d| d.id == b.id).unwrap_or(false);
+        let pids_str = b
+            .usb_pids
+            .iter()
+            .map(|p| format!("{p:04X}"))
+            .collect::<Vec<_>>()
+            .join("/");
+        let im = hardware_image(b.image_key);
+        base_grid = base_grid.child(
+            div()
+                .w(px(290.0))
+                .p(px(8.0))
+                .rounded(px(6.0))
+                .bg(T::elevated())
+                .border_1()
+                .border_color(if is_det { T::ok() } else { T::border() })
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .when_some(im, |d, image| {
+                    d.child(img(image).w(px(52.0)).h(px(52.0)).rounded(px(5.0)))
+                })
                 .child(
                     div()
-                        .flex_1()
                         .flex()
                         .flex_col()
-                        .gap(px(10.0))
-                        .child(modular_card(
-                            "Moza Handbrake — Live Input & Curve",
-                            shell.edit_layout,
-                            status_pill(hw.moza_hb_connected, "MOZA HB", "WAITING"),
+                        .gap(px(2.0))
+                        .min_w_0()
+                        .child(
                             div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(presets_row)
-                                        .child(
-                                            div()
-                                                .text_size(px(11.0))
-                                                .text_color(T::cyan())
-                                                .child(format!(
-                                                    "Raw {:.0}% → Out {:.0}%",
-                                                    hw.moza_hb_raw * 100.0,
-                                                    hw.moza_hb_out * 100.0
-                                                )),
-                                        ),
-                                )
-                                .child(curve_bars)
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .text_size(px(11.0))
-                                        .text_color(T::text_sec())
-                                        .child(format!(
-                                            "Deadzone Min {:.0}% · Max {:.0}%",
-                                            hb_cfg.deadzone_min * 100.0,
-                                            hb_cfg.deadzone_max * 100.0
-                                        ))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .gap(px(4.0))
-                                                .child(
-                                                    pill_btn("hb-dz-up", "Min +2%", false).on_click(
-                                                        cx.listener(|this, _, _, cx| {
-                                                            let mut s = this.backend.settings.write();
-                                                            s.handbrake.deadzone_min =
-                                                                (s.handbrake.deadzone_min + 0.02).min(0.25);
-                                                            s.save();
-                                                            cx.notify();
-                                                        }),
-                                                    ),
-                                                )
-                                                .child(
-                                                    pill_btn("hb-dz-dn", "Min −2%", false).on_click(
-                                                        cx.listener(|this, _, _, cx| {
-                                                            let mut s = this.backend.settings.write();
-                                                            s.handbrake.deadzone_min =
-                                                                (s.handbrake.deadzone_min - 0.02).max(0.0);
-                                                            s.save();
-                                                            cx.notify();
-                                                        }),
-                                                    ),
-                                                ),
-                                        ),
-                                ),
-                        ))
-                        .child(modular_card(
-                            "Moza HGP / SGP Shifter",
-                            shell.edit_layout,
-                            status_pill(hw.moza_shifter_connected, "MOZA SHIFTER", "WAITING"),
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(T::text())
+                                .child(b.name),
+                        )
+                        .child(
                             div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.0))
-                                .child(gear_row(&top_gears, &hw.moza_shifter_gear))
-                                .child(gear_row(&bot_gears, &hw.moza_shifter_gear)),
-                        )),
+                                .text_size(px(10.0))
+                                .text_color(T::text_sec())
+                                .child(format!("{:.1} Nm · {}", b.max_torque_nm, b.drive_type)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .text_color(if is_det { T::ok() } else { T::muted() })
+                                .child(if is_det {
+                                    format!("● DETECTED · VID:{:04X} PID:{pids_str}", b.usb_vid)
+                                } else {
+                                    format!("VID:{:04X} PID:{pids_str}", b.usb_vid)
+                                }),
+                        ),
                 ),
-        )
-        .child(modular_card(
-            "Detected USB HID Controllers (Live Poll)",
-            shell.edit_layout,
+        );
+    }
+
+    let mut wheel_grid = div().flex().flex_wrap().gap(px(8.0));
+    for w in &wheels {
+        let is_det = detected.wheel.as_ref().map(|d| d.id == w.id).unwrap_or(false);
+        let im = hardware_image(w.image_key);
+        wheel_grid = wheel_grid.child(
             div()
-                .text_size(px(10.5))
-                .text_color(T::muted())
-                .child(format!("{} active", hw.joysticks.len())),
-            raw_list,
-        ))
+                .w(px(290.0))
+                .p(px(8.0))
+                .rounded(px(6.0))
+                .bg(T::elevated())
+                .border_1()
+                .border_color(if is_det { T::ok() } else { T::border() })
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .when_some(im, |d, image| {
+                    d.child(img(image).w(px(52.0)).h(px(52.0)).rounded(px(5.0)))
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(T::text())
+                                .child(w.name),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(T::text_sec())
+                                .child(format!("Ø {} mm · {}", w.diameter_mm, w.form_factor.label())),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .text_color(if is_det { T::ok() } else { T::muted() })
+                                .child(if is_det {
+                                    "● DETECTED ON RIG".into()
+                                } else {
+                                    format!(
+                                        "{} · {}",
+                                        if w.has_display { "Display" } else { "Standard" },
+                                        if w.has_rev_leds { "RevLEDs" } else { "No LEDs" }
+                                    )
+                                }),
+                        ),
+                ),
+        );
+    }
+
+    modular_card(
+        format!(
+            "{} Indexed Detection Profiles ({} Bases · {} Wheels)",
+            sel_brand.label(),
+            bases.len(),
+            wheels.len()
+        ),
+        shell.edit_layout,
+        brand_tabs,
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(T::text_sec())
+                    .child("WHEEL BASES"),
+            )
+            .child(base_grid)
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(T::text_sec())
+                    .child("STEERING WHEELS & HUBS"),
+            )
+            .child(wheel_grid),
+    )
 }
 
 fn pedal_bar(label: &str, pct: f32, color: Rgba) -> Div {
@@ -336,7 +886,7 @@ fn pedal_bar(label: &str, pct: f32, color: Rgba) -> Div {
         .child(
             div()
                 .w_full()
-                .h(px(9.0))
+                .h(px(10.0))
                 .rounded(px(4.0))
                 .bg(T::well())
                 .overflow_hidden()

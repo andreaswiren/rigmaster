@@ -155,6 +155,7 @@ pub struct AppBackend {
     pub snapshot: Arc<RwLock<SharedSnapshot>>,
     pub settings: Arc<RwLock<PersistedSettings>>,
     pub audio_device_request: Arc<RwLock<Option<Option<String>>>>,
+    pub recalibrate_hw_flag: Arc<RwLock<bool>>,
 }
 
 impl AppBackend {
@@ -162,11 +163,13 @@ impl AppBackend {
         let settings = Arc::new(RwLock::new(PersistedSettings::load()));
         let snapshot = Arc::new(RwLock::new(SharedSnapshot::default()));
         let audio_device_request = Arc::new(RwLock::new(None));
+        let recalibrate_hw_flag = Arc::new(RwLock::new(false));
 
         let backend = Self {
             snapshot: snapshot.clone(),
             settings: settings.clone(),
             audio_device_request: audio_device_request.clone(),
+            recalibrate_hw_flag: recalibrate_hw_flag.clone(),
         };
 
         // Fast 30Hz polling thread: WASAPI per-channel audio meter + Hardware HID/Joystick inputs
@@ -174,6 +177,7 @@ impl AppBackend {
             let snap = snapshot.clone();
             let sets = settings.clone();
             let dev_req = audio_device_request.clone();
+            let recal_flag = recalibrate_hw_flag.clone();
             std::thread::spawn(move || {
                 #[cfg(windows)]
                 let mut meter = {
@@ -181,6 +185,7 @@ impl AppBackend {
                     crate::backend::audio_meter::WasapiAudioMeter::new(pref)
                 };
                 let fanatec_bridge = crate::backend::hardware_inputs::FanatecBridge::try_load();
+                let mut hw_poller = crate::backend::hardware_inputs::LiveHardwarePoller::new();
                 let mut tick: u64 = 0;
                 let mut cached_fanatec = fanatec_bridge
                     .as_ref()
@@ -203,8 +208,12 @@ impl AppBackend {
                         }
                     }
 
+                    if *recal_flag.read() {
+                        *recal_flag.write() = false;
+                        hw_poller.recalibrate_rest();
+                    }
                     let hb_cfg = sets.read().handbrake.clone();
-                    let hw = crate::backend::hardware_inputs::poll_joysticks(&hb_cfg, cached_fanatec.clone());
+                    let hw = hw_poller.poll(&hb_cfg, cached_fanatec.clone());
                     snap.write().hardware = hw;
 
                     tick = tick.wrapping_add(1);
@@ -269,6 +278,11 @@ impl AppBackend {
 
     pub fn set_toast(&self, msg: impl Into<String>) {
         self.snapshot.write().last_toast = Some(msg.into());
+    }
+
+    pub fn request_recalibrate_hw(&self) {
+        *self.recalibrate_hw_flag.write() = true;
+        self.set_toast("Re-zeroed resting axis baselines for wheel, pedals & handbrake");
     }
 
     pub fn request_audio_device(&self, dev: Option<String>) {
