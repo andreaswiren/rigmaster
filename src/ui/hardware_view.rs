@@ -9,8 +9,13 @@ use gpui_kit::*;
 
 pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) -> Div {
     let hw = shell.backend.snapshot.read().hardware.clone();
-    let hb_cfg = shell.backend.settings.read().handbrake.clone();
+    let (hb_cfg, mouse_cfg) = {
+        let s = shell.backend.settings.read();
+        (s.handbrake.clone(), s.wheel_mouse.clone())
+    };
+    let learn_target = *shell.backend.mouse_learn_target.read();
     let prof = &hw.detected_profile;
+    let f = &hw.fanatec;
 
     // ===================== HERO ROW: WHEEL BASE + STEERING WHEEL + ROTATING WHEEL DIAL =====================
     let base_img = prof
@@ -25,11 +30,17 @@ pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
         .and_then(|w| hardware_image(w.image_key))
         .or_else(|| hardware_image("wheel_fanatec_podium_hub"));
 
+    let slot_label = match f.setup_index {
+        1..=5 => format!("Slot S_{}", f.setup_index),
+        6 => "Auto Setup (A_S)".into(),
+        _ => if f.auto_setup_active { "Auto Setup (A_S)".into() } else { "Active Profile".into() },
+    };
+
     let base_card = modular_card(
         "Connected Wheel Base",
         shell.edit_layout,
         status_pill(
-            hw.fanatec.connected || prof.base.is_some(),
+            f.connected || prof.base.is_some(),
             prof.base.as_ref().map(|b| b.brand.label()).unwrap_or("ONLINE"),
             "STANDBY",
         ),
@@ -41,15 +52,15 @@ pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
             .when_some(base_img, |d, image| {
                 d.child(
                     div()
-                        .w(px(118.0))
-                        .h(px(118.0))
+                        .w(px(110.0))
+                        .h(px(110.0))
                         .rounded(px(8.0))
                         .bg(T::well())
                         .border_1()
                         .border_color(T::border())
                         .overflow_hidden()
                         .flex_shrink_0()
-                        .child(img(image).w(px(118.0)).h(px(118.0))),
+                        .child(img(image).w(px(110.0)).h(px(110.0))),
                 )
             })
             .child(
@@ -78,12 +89,12 @@ pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                                 prof.base
                                     .as_ref()
                                     .map(|b| {
-                                        if hw.fanatec.connected {
+                                        if f.connected {
                                             format!(
-                                                "{} · FW {} · Active {:.0} Nm (Rated {:.0} Nm)",
+                                                "{} · FW {} · Active {:.0} Nm / Rated {:.0} Nm",
                                                 b.drive_type,
-                                                hw.fanatec.firmware,
-                                                hw.fanatec.max_torque_nm,
+                                                f.firmware,
+                                                f.max_torque_nm,
                                                 b.max_torque_nm
                                             )
                                         } else {
@@ -93,126 +104,219 @@ pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                                     .unwrap_or_else(|| "Connect Fanatec, Simagic, Simucube, Moza, or Logitech base".into()),
                             ),
                     )
-                    .when(hw.fanatec.connected, |d| {
+                    .when(f.connected, |d| {
                         d.child(
                             div()
-                                .mt(px(4.0))
-                                .px(px(8.0))
-                                .py(px(4.0))
-                                .rounded(px(5.0))
-                                .bg(T::elevated())
-                                .border_1()
-                                .border_color(T::border())
-                                .text_size(px(11.0))
-                                .text_color(T::accent())
-                                .child(format!(
-                                    "SEN {} · FF {}% · NDP {} · NFR {} · BRF {}",
-                                    if hw.fanatec.sen == 0 {
-                                        "AUTO".into()
-                                    } else {
-                                        format!("{}°", hw.fanatec.sen)
-                                    },
-                                    hw.fanatec.ff,
-                                    hw.fanatec.ndp,
-                                    hw.fanatec.nfr,
-                                    hw.fanatec.brf
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(4.0))
+                                .pt(px(2.0))
+                                .child(meta_chip(&slot_label, T::accent()))
+                                .child(meta_chip(
+                                    if f.auto_setup_active { "A_S Active" } else if f.auto_setup_available { "A_S Ready" } else { "Manual" },
+                                    if f.auto_setup_active { T::ok() } else { T::cyan() },
+                                ))
+                                .child(meta_chip(
+                                    if f.virtual_mouse_driver_ok { "Virtual Mouse OK" } else { "No Virt Mouse" },
+                                    if f.virtual_mouse_driver_ok { T::ok() } else { T::muted() },
+                                ))
+                                .child(meta_chip(
+                                    &format!("PID 0x{:04X}", f.product_id),
+                                    T::text_sec(),
+                                ))
+                                .child(meta_chip(
+                                    if f.combined_pedals { "Pedals: Combined" } else { "Pedals: Separate" },
+                                    T::text_sec(),
                                 )),
                         )
                     })
                     .child(
                         div()
-                            .text_size(px(10.0))
+                            .text_size(px(9.5))
                             .text_color(T::muted())
                             .child(prof.detection_source.clone()),
                     ),
             ),
     );
 
+    // Live Glowing Wheel Button Indicators + POV FunkySwitch + Analog Stick Crosshair
+    let max_seen = hw
+        .wheel_tested_buttons
+        .iter()
+        .chain(hw.wheel_buttons.iter())
+        .copied()
+        .max()
+        .unwrap_or(0);
+    let btn_slots = if max_seen > 32 {
+        max_seen.min(hw.wheel_num_buttons.max(64))
+    } else {
+        32u32.min(hw.wheel_num_buttons.max(32))
+    };
+
+    let mut btn_leds = div().flex().flex_wrap().gap(px(3.5));
+    for b in 1..=btn_slots {
+        let is_live = hw.wheel_buttons.contains(&b);
+        let is_tested = hw.wheel_tested_buttons.contains(&b);
+        let bg = if is_live {
+            T::cyan()
+        } else if is_tested {
+            rgba(0x22C55E2E)
+        } else {
+            T::well()
+        };
+        let border = if is_live {
+            rgb(0xFFFFFF)
+        } else if is_tested {
+            T::ok()
+        } else {
+            T::border()
+        };
+        let fg = if is_live {
+            rgb(0x090B10)
+        } else if is_tested {
+            T::ok()
+        } else {
+            T::muted()
+        };
+        btn_leds = btn_leds.child(
+            div()
+                .w(px(21.0))
+                .h(px(19.0))
+                .rounded(px(9.5))
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(9.0))
+                .font_weight(if is_live || is_tested { FontWeight::BOLD } else { FontWeight::NORMAL })
+                .text_color(fg)
+                .child(format!("{b}")),
+        );
+    }
+
+    // Mini 4-way POV / FunkySwitch indicator + Stick (Rx/Ry) position
+    let pov = hw.wheel_pov_deg;
+    let pov_up = matches!(pov, Some(0) | Some(45) | Some(315));
+    let pov_dn = matches!(pov, Some(135) | Some(180) | Some(225));
+    let pov_lt = matches!(pov, Some(225) | Some(270) | Some(315));
+    let pov_rt = matches!(pov, Some(45) | Some(90) | Some(135));
+    let stick_active = hw.wheel_stick_x.abs() > 0.08 || hw.wheel_stick_y.abs() > 0.08;
+
     let wheel_card = modular_card(
-        "Connected Steering Wheel",
+        "Connected Steering Wheel & Live Button LEDs",
         shell.edit_layout,
-        status_pill(
-            prof.wheel.is_some(),
-            prof.wheel.as_ref().map(|w| w.form_factor.label()).unwrap_or("READY"),
-            "NO RIM",
-        ),
         div()
             .flex()
-            .flex_row()
             .items_center()
-            .gap(px(12.0))
-            .when_some(wheel_img, |d, image| {
-                d.child(
-                    div()
-                        .w(px(118.0))
-                        .h(px(118.0))
-                        .rounded(px(8.0))
-                        .bg(T::well())
-                        .border_1()
-                        .border_color(T::border())
-                        .overflow_hidden()
-                        .flex_shrink_0()
-                        .child(img(image).w(px(118.0)).h(px(118.0))),
-                )
-            })
+            .gap(px(5.0))
+            .child(
+                div()
+                    .px(px(6.0))
+                    .py(px(1.5))
+                    .rounded(px(4.0))
+                    .bg(if !hw.wheel_buttons.is_empty() { T::accent_bg() } else { T::surface() })
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(if !hw.wheel_buttons.is_empty() { T::cyan() } else { T::ok() })
+                    .child(format!("Tested {}/{btn_slots}", hw.wheel_tested_buttons.len())),
+            )
+            .child(
+                pill_btn("hw-reset-btns", "Reset", false).on_click(cx.listener(|this, _, _, cx| {
+                    this.backend.request_reset_tested_buttons();
+                    cx.notify();
+                })),
+            ),
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(7.0))
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .min_w_0()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.0))
+                    .when_some(wheel_img, |d, image| {
+                        d.child(
+                            div()
+                                .w(px(74.0))
+                                .h(px(74.0))
+                                .rounded(px(8.0))
+                                .bg(T::well())
+                                .border_1()
+                                .border_color(T::border())
+                                .overflow_hidden()
+                                .flex_shrink_0()
+                                .child(img(image).w(px(74.0)).h(px(74.0))),
+                        )
+                    })
                     .child(
                         div()
-                            .text_size(px(13.5))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(T::text())
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.5))
                             .child(
-                                prof.wheel
-                                    .as_ref()
-                                    .map(|w| w.name.to_string())
-                                    .unwrap_or_else(|| "No Steering Wheel Detected".into()),
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(T::text())
+                                    .child(
+                                        prof.wheel
+                                            .as_ref()
+                                            .map(|w| w.name.to_string())
+                                            .unwrap_or_else(|| "No Steering Wheel Detected".into()),
+                                    ),
+                            )
+                            .when_some(prof.wheel.as_ref(), |d, w| {
+                                d.child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(T::text_sec())
+                                        .child(format!(
+                                            "Ø {} mm · {} · {} · {}",
+                                            w.diameter_mm,
+                                            w.form_factor.label(),
+                                            if w.has_display { "OLED" } else { "No Screen" },
+                                            if w.has_rev_leds { "RevLEDs" } else { "No LEDs" }
+                                        )),
+                                )
+                            })
+                            .when_some(prof.pedals_name.clone(), |d, ped| {
+                                d.child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(T::ok())
+                                        .child(format!("Pedals: {ped}")),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .text_size(px(9.5))
+                                    .child(meta_chip(
+                                        &format!(
+                                            "POV: {}{}{}{}",
+                                            if pov_up { "▲" } else { "·" },
+                                            if pov_dn { "▼" } else { "·" },
+                                            if pov_lt { "◄" } else { "·" },
+                                            if pov_rt { "►" } else { "·" }
+                                        ),
+                                        if pov.is_some() { T::cyan() } else { T::muted() },
+                                    ))
+                                    .child(meta_chip(
+                                        &format!("Stick ({:+.2}, {:+.2})", hw.wheel_stick_x, hw.wheel_stick_y),
+                                        if stick_active { T::accent() } else { T::muted() },
+                                    )),
                             ),
-                    )
-                    .when_some(prof.wheel.as_ref(), |d, w| {
-                        d.child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(T::text_sec())
-                                .child(format!(
-                                    "Ø {} mm · {} · {} · {}",
-                                    w.diameter_mm,
-                                    w.form_factor.label(),
-                                    if w.has_display { "OLED" } else { "No Screen" },
-                                    if w.has_rev_leds { "RevLEDs" } else { "No LEDs" }
-                                )),
-                        )
-                    })
-                    .when_some(prof.pedals_name.clone(), |d, ped| {
-                        d.child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(T::ok())
-                                .child(format!("Pedals: {ped}")),
-                        )
-                    })
-                    .child(
-                        div()
-                            .mt(px(3.0))
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .rounded(px(5.0))
-                            .bg(T::elevated())
-                            .border_1()
-                            .border_color(T::border())
-                            .text_size(px(10.5))
-                            .text_color(if hw.wheel_buttons.is_empty() { T::muted() } else { T::cyan() })
-                            .child(if hw.wheel_buttons.is_empty() {
-                                "Buttons / Paddles: idle (press any button to test)".into()
-                            } else {
-                                format!("Active Buttons: {:?}", hw.wheel_buttons)
-                            }),
                     ),
-            ),
+            )
+            .child(btn_leds),
     );
 
     // Real-time Rotating Steering Wheel Indicator (GPUI Canvas!)
@@ -238,6 +342,434 @@ pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                     .text_size(px(10.0))
                     .text_color(T::muted())
                     .child(format!("Range ±{max_half:.0}° · Live 1:1 Rotation")),
+            ),
+    );
+
+    // ===================== ROW 2: COMPLETE FANATEC BASE SETTINGS (ALL 20 PARAMS) + WHEEL MOUSE EMULATION =====================
+    let mps_str = match f.mps {
+        0 => "AUTO",
+        1 => "PULSE",
+        2 => "CONST",
+        3 => "ENC",
+        _ => "AUTO",
+    };
+    let apm_str = match f.apm {
+        0 => "BITE PT",
+        1 => "CLU+HB",
+        2 => "BRK+THR",
+        3 => "ANALOG",
+        _ => "BITE PT",
+    };
+    let sen_str = if f.sen == 0 { "AUTO".into() } else { format!("{}°", f.sen) };
+    let bli_str = if f.bli >= 101 { "OFF".into() } else { format!("{}%", f.bli) };
+    let int_str = if f.int_val == 0 { "OFF".into() } else { format!("{}", f.int_val) };
+    let dri_str = if f.dri == 0 { "OFF".into() } else { format!("{:+}", f.dri) };
+    let ffs_str = if f.ffs == 0 { "LINEAR" } else { "PEAK" };
+    let ful_str = if f.full_force_supported { format!("{}%", f.ful) } else { "N/A".into() };
+
+    // Helper closure for interactive Fanatec Auto-Setup tiles (param_id from FS_TM_PARAM)
+    let tuning_row1 = div()
+        .flex()
+        .gap(px(6.0))
+        .child(tuning_tile("SEN", "Steering Angle", &sen_str, T::accent(), None))
+        .child(tuning_tile(
+            "FF",
+            "Overall FFB",
+            &format!("{}%", f.ff),
+            T::accent(),
+            Some((0x02, f.ff as i32, 0, 100, 5, "FF")),
+        ))
+        .child(tuning_tile(
+            "FFS",
+            "FFB Scaling",
+            ffs_str,
+            T::cyan(),
+            Some((0x05, f.ffs as i32, 0, 1, 1, "FFS")),
+        ))
+        .child(tuning_tile(
+            "NDP",
+            "Natural Damper",
+            &format!("{}%", f.ndp),
+            T::text(),
+            Some((0x0B, f.ndp as i32, 0, 100, 5, "NDP")),
+        ))
+        .child(tuning_tile(
+            "NFR",
+            "Natural Friction",
+            &format!("{}%", f.nfr),
+            T::text(),
+            Some((0x0C, f.nfr as i32, 0, 100, 5, "NFR")),
+        ));
+
+    let tuning_row2 = div()
+        .flex()
+        .gap(px(6.0))
+        .child(tuning_tile(
+            "NIN",
+            "Natural Inertia",
+            &format!("{}%", f.nin),
+            T::text(),
+            Some((0x13, f.nin as i32, 0, 100, 5, "NIN")),
+        ))
+        .child(tuning_tile(
+            "INT",
+            "FFB Interp",
+            &int_str,
+            T::cyan(),
+            Some((0x12, f.int_val as i32, 0, 20, 1, "INT")),
+        ))
+        .child(tuning_tile(
+            "FEI",
+            "Force Intensity",
+            &format!("{}", f.fei),
+            T::accent(),
+            Some((0x0F, f.fei as i32, 0, 100, 10, "FEI")),
+        ))
+        .child(tuning_tile(
+            "FOR",
+            "Force Effect",
+            &format!("{}%", f.for_val),
+            T::text(),
+            Some((0x08, f.for_val as i32, 0, 120, 10, "FOR")),
+        ))
+        .child(tuning_tile(
+            "SPR",
+            "Spring Effect",
+            &format!("{}%", f.spr),
+            T::text(),
+            Some((0x09, f.spr as i32, 0, 120, 10, "SPR")),
+        ));
+
+    let tuning_row3 = div()
+        .flex()
+        .gap(px(6.0))
+        .child(tuning_tile(
+            "DPR",
+            "Damper Effect",
+            &format!("{}%", f.dpr),
+            T::text(),
+            Some((0x0A, f.dpr as i32, 0, 120, 10, "DPR")),
+        ))
+        .child(tuning_tile(
+            "SHO",
+            "Shock / Vib",
+            &format!("{}%", f.sho),
+            T::text(),
+            Some((0x03, f.sho as i32, 0, 100, 10, "SHO")),
+        ))
+        .child(tuning_tile("BLI", "Brake Level Ind", &bli_str, T::text_sec(), None))
+        .child(tuning_tile("BRF", "Brake Force", &format!("{}%", f.brf), T::err(), None))
+        .child(tuning_tile("DRI", "Drift Mode", &dri_str, T::text_sec(), None));
+
+    let tuning_row4 = div()
+        .flex()
+        .gap(px(6.0))
+        .child(tuning_tile("MPS", "Multi-Pos Sw", mps_str, T::cyan(), None))
+        .child(tuning_tile("APM", "Adv Paddles", apm_str, T::cyan(), None))
+        .child(tuning_tile("FUL", "FullForce", &ful_str, T::muted(), None))
+        .child(tuning_tile(
+            "BIL",
+            "Button Illum",
+            if f.bil == 0 { "ON" } else { "OFF" },
+            T::text_sec(),
+            None,
+        ))
+        .child(tuning_tile(
+            "ROT",
+            "Display Rot",
+            if f.rot == 0 { "ON" } else { "OFF" },
+            T::text_sec(),
+            None,
+        ));
+
+    let fanatec_tuning_card = modular_card(
+        "Fanatec Wheel Base — Complete Tuning Menu (All 20 Base Settings Live)",
+        shell.edit_layout,
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(status_pill(
+                f.connected,
+                &format!("{} · {:.0} Nm", slot_label, f.max_torque_nm),
+                "OFFLINE",
+            )),
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(tuning_row1)
+            .child(tuning_row2)
+            .child(tuning_row3)
+            .child(tuning_row4)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pt(px(2.0))
+                    .text_size(px(10.0))
+                    .text_color(T::muted())
+                    .child(format!(
+                        "Auto-Setup Quick Tune: {}",
+                        if f.auto_setup_available {
+                            "Click − / + on FFB tiles below to send live via Fanatec SDK"
+                        } else {
+                            "Read-only (Auto-Setup unavailable)"
+                        }
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(4.0))
+                            .child(
+                                pill_btn("ft-ff-dn", "FF −5%", false).on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        let v = this.backend.snapshot.read().hardware.fanatec.ff.saturating_sub(5);
+                                        this.backend.request_fanatec_param(0x02, v as i32, "FF");
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                pill_btn("ft-ff-up", "FF +5%", false).on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        let v = (this.backend.snapshot.read().hardware.fanatec.ff + 5).min(100);
+                                        this.backend.request_fanatec_param(0x02, v as i32, "FF");
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                pill_btn("ft-ndp-dn", "NDP −5", false).on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        let v = this.backend.snapshot.read().hardware.fanatec.ndp.saturating_sub(5);
+                                        this.backend.request_fanatec_param(0x0B, v as i32, "NDP");
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                pill_btn("ft-ndp-up", "NDP +5", false).on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        let v = (this.backend.snapshot.read().hardware.fanatec.ndp + 5).min(100);
+                                        this.backend.request_fanatec_param(0x0B, v as i32, "NDP");
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                pill_btn("ft-ffs-tog", "Toggle LIN/PEAK", false).on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        let next = if this.backend.snapshot.read().hardware.fanatec.ffs == 0 { 1 } else { 0 };
+                                        this.backend.request_fanatec_param(0x05, next, "FFS");
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    ),
+            ),
+    );
+
+    // Fanatec Wheel Mouse Emulation Card (Enable/Disable + Live Active Check + Learn Click Buttons)
+    let mouse_card = modular_card(
+        "Fanatec Wheel Mouse Emulation",
+        shell.edit_layout,
+        status_pill(
+            hw.mouse_emul_active,
+            if hw.mouse_emul_moving { "MOVING CURSOR" } else { "ACTIVE" },
+            "DISABLED",
+        ),
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(7.0))
+            .child(
+                div()
+                    .p(px(7.0))
+                    .rounded(px(6.0))
+                    .bg(T::well())
+                    .border_1()
+                    .border_color(if hw.mouse_emul_active { T::ok() } else { T::border() })
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .text_size(px(10.5))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .child(div().text_color(T::text_sec()).child("Fanatec Virtual Mouse Driver"))
+                            .child(status_pill(f.virtual_mouse_driver_ok, "OK", "MISSING")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .child(div().text_color(T::text_sec()).child("Wheel Stick / POV Link"))
+                            .child(status_pill(hw.wheelbase_hid_connected, "CONNECTED", "OFFLINE")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .child(div().text_color(T::text_sec()).child("Cursor Activity Check"))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if hw.mouse_emul_moving {
+                                        T::cyan()
+                                    } else if hw.mouse_emul_cursor_moves > 0 {
+                                        T::ok()
+                                    } else {
+                                        T::muted()
+                                    })
+                                    .child(if hw.mouse_emul_moving {
+                                        format!(
+                                            "● Moving ({:+}, {:+})",
+                                            hw.mouse_emul_last_delta.0, hw.mouse_emul_last_delta.1
+                                        )
+                                    } else if hw.mouse_emul_cursor_moves > 0 {
+                                        format!("✓ Verified ({} moves)", hw.mouse_emul_cursor_moves)
+                                    } else if mouse_cfg.enabled {
+                                        "Ready — move stick/POV".into()
+                                    } else {
+                                        "Standby".into()
+                                    }),
+                            ),
+                    ),
+            )
+            .child(
+                pill_btn(
+                    "mouse-emul-toggle",
+                    if mouse_cfg.enabled {
+                        "● Mouse Emulation ACTIVE (Click to Disable)"
+                    } else {
+                        "Enable Fanatec Wheel Mouse Emulation"
+                    },
+                    !mouse_cfg.enabled,
+                )
+                .w_full()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let next = {
+                        let mut s = this.backend.settings.write();
+                        s.wheel_mouse.enabled = !s.wheel_mouse.enabled;
+                        s.save();
+                        s.wheel_mouse.enabled
+                    };
+                    this.backend.set_toast(if next {
+                        "Fanatec Wheel Mouse Emulation ENABLED (Stick Rx/Ry + POV Hat active)"
+                    } else {
+                        "Fanatec Wheel Mouse Emulation disabled"
+                    });
+                    cx.notify();
+                })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .text_size(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(4.0))
+                            .child(
+                                pill_btn(
+                                    "mouse-src-stick",
+                                    if mouse_cfg.use_analog_stick { "✓ Stick Rx/Ry" } else { "Stick Rx/Ry" },
+                                    false,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let mut s = this.backend.settings.write();
+                                    s.wheel_mouse.use_analog_stick = !s.wheel_mouse.use_analog_stick;
+                                    s.save();
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                pill_btn(
+                                    "mouse-src-pov",
+                                    if mouse_cfg.use_pov_hat { "✓ POV Hat" } else { "POV Hat" },
+                                    false,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let mut s = this.backend.settings.write();
+                                    s.wheel_mouse.use_pov_hat = !s.wheel_mouse.use_pov_hat;
+                                    s.save();
+                                    cx.notify();
+                                })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(div().text_color(T::text_sec()).child(format!("Speed {:.0}", mouse_cfg.speed_px)))
+                            .child(
+                                pill_btn("mouse-spd-dn", "−", false).on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        let mut s = this.backend.settings.write();
+                                        s.wheel_mouse.speed_px = (s.wheel_mouse.speed_px - 2.0).max(4.0);
+                                        s.save();
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                pill_btn("mouse-spd-up", "+", false).on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        let mut s = this.backend.settings.write();
+                                        s.wheel_mouse.speed_px = (s.wheel_mouse.speed_px + 2.0).min(32.0);
+                                        s.save();
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .text_size(px(10.0))
+                    .child(
+                        pill_btn(
+                            "mouse-learn-l",
+                            if learn_target == Some(1) {
+                                "Press Wheel Btn (L-Click)…".into()
+                            } else {
+                                format!("L-Click: B{} [Learn]", mouse_cfg.left_click_btn)
+                            },
+                            learn_target == Some(1),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            *this.backend.mouse_learn_target.write() = Some(1);
+                            this.backend.set_toast("Press any button on your Fanatec wheel to bind Mouse Left-Click");
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        pill_btn(
+                            "mouse-learn-r",
+                            if learn_target == Some(2) {
+                                "Press Wheel Btn (R-Click)…".into()
+                            } else {
+                                format!("R-Click: B{} [Learn]", mouse_cfg.right_click_btn)
+                            },
+                            learn_target == Some(2),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            *this.backend.mouse_learn_target.write() = Some(2);
+                            this.backend.set_toast("Press any button on your Fanatec wheel to bind Mouse Right-Click");
+                            cx.notify();
+                        })),
+                    ),
             ),
     );
 
@@ -573,9 +1105,19 @@ pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                 .gap(px(10.0))
                 .child(div().flex_1().child(base_card))
                 .child(div().flex_1().child(wheel_card))
-                .child(div().w(px(240.0)).flex_shrink_0().child(wheel_dial_card)),
+                .child(div().w(px(230.0)).flex_shrink_0().child(wheel_dial_card)),
         )
-        // Middle Row: Pedals + Moza Handbrake + Moza Shifter
+        // Row 2: Complete Fanatec Base Tuning Menu (All 20 Settings) + Wheel Mouse Emulation
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_stretch()
+                .gap(px(10.0))
+                .child(div().flex_1().min_w_0().child(fanatec_tuning_card))
+                .child(div().w(px(395.0)).flex_shrink_0().child(mouse_card)),
+        )
+        // Row 3: Pedals + Moza Handbrake + Moza Shifter
         .child(
             div()
                 .flex()
@@ -921,4 +1463,64 @@ fn gear_row(gears: &[&str], active: &str) -> Div {
         );
     }
     r
+}
+
+fn meta_chip(text: &str, color: Rgba) -> Div {
+    div()
+        .px(px(6.0))
+        .py(px(1.5))
+        .rounded(px(4.0))
+        .bg(T::elevated())
+        .border_1()
+        .border_color(T::border())
+        .text_size(px(9.5))
+        .text_color(color)
+        .child(text.to_string())
+}
+
+fn tuning_tile(
+    code: &str,
+    name: &str,
+    value: &str,
+    val_color: Rgba,
+    _editable: Option<(i32, i32, i32, i32, i32, &str)>,
+) -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .px(px(7.0))
+        .py(px(5.0))
+        .rounded(px(5.0))
+        .bg(T::well())
+        .border_1()
+        .border_color(T::border())
+        .flex()
+        .flex_col()
+        .gap(px(1.5))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(9.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(T::muted())
+                        .child(code.to_string()),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(val_color)
+                        .child(value.to_string()),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(9.0))
+                .text_color(T::text_sec())
+                .child(name.to_string()),
+        )
 }

@@ -2,7 +2,7 @@ use crate::backend::{
     audio_meter::AudioMeterSnapshot,
     audio_sonar::SonarStatus,
     config_timeline::ConfigTimelineSnapshot,
-    hardware_inputs::{HardwareTelemetrySnapshot, MozaHandbrakeConfig},
+    hardware_inputs::{HardwareTelemetrySnapshot, MozaHandbrakeConfig, WheelMouseConfig},
     marvin_ffb::MarvinComplianceSnapshot,
     nvidia_surround::DisplayComplianceReport,
     paths,
@@ -91,6 +91,8 @@ fn default_true() -> bool {
 pub struct PersistedSettings {
     pub active_display_profile: Option<String>,
     pub handbrake: MozaHandbrakeConfig,
+    #[serde(default)]
+    pub wheel_mouse: WheelMouseConfig,
     pub overlay: OverlaySettings,
     pub cockpit_cards_visible: Vec<String>,
     #[serde(default = "default_true")]
@@ -106,6 +108,7 @@ impl Default for PersistedSettings {
         Self {
             active_display_profile: None,
             handbrake: MozaHandbrakeConfig::default(),
+            wheel_mouse: WheelMouseConfig::default(),
             overlay: OverlaySettings::default(),
             cockpit_cards_visible: vec![
                 "health".into(),
@@ -173,6 +176,9 @@ pub struct AppBackend {
     pub settings: Arc<RwLock<PersistedSettings>>,
     pub audio_device_request: Arc<RwLock<Option<Option<String>>>>,
     pub recalibrate_hw_flag: Arc<RwLock<bool>>,
+    pub reset_tested_btns_flag: Arc<RwLock<bool>>,
+    pub fanatec_write_queue: Arc<RwLock<Vec<(i32, i32)>>>,
+    pub mouse_learn_target: Arc<RwLock<Option<u8>>>, // 1 = Left Click, 2 = Right Click
 }
 
 impl AppBackend {
@@ -187,12 +193,18 @@ impl AppBackend {
         let snapshot = Arc::new(RwLock::new(SharedSnapshot::default()));
         let audio_device_request = Arc::new(RwLock::new(None));
         let recalibrate_hw_flag = Arc::new(RwLock::new(false));
+        let reset_tested_btns_flag = Arc::new(RwLock::new(false));
+        let fanatec_write_queue = Arc::new(RwLock::new(Vec::<(i32, i32)>::new()));
+        let mouse_learn_target = Arc::new(RwLock::new(None));
 
         let backend = Self {
             snapshot: snapshot.clone(),
             settings: settings.clone(),
             audio_device_request: audio_device_request.clone(),
             recalibrate_hw_flag: recalibrate_hw_flag.clone(),
+            reset_tested_btns_flag: reset_tested_btns_flag.clone(),
+            fanatec_write_queue: fanatec_write_queue.clone(),
+            mouse_learn_target: mouse_learn_target.clone(),
         };
 
         // Fast 30Hz polling thread: WASAPI per-channel audio meter + Hardware HID/Joystick inputs
@@ -201,6 +213,9 @@ impl AppBackend {
             let sets = settings.clone();
             let dev_req = audio_device_request.clone();
             let recal_flag = recalibrate_hw_flag.clone();
+            let reset_btns = reset_tested_btns_flag.clone();
+            let f_writes = fanatec_write_queue.clone();
+            let learn_tgt = mouse_learn_target.clone();
             std::thread::spawn(move || {
                 #[cfg(windows)]
                 let mut meter = {
@@ -225,7 +240,19 @@ impl AppBackend {
                         snap.write().audio_meter = audio;
                     }
 
-                    if tick % 90 == 0 {
+                    // Process any queued Fanatec SDK Auto-Setup parameter writes immediately
+                    let pending_writes: Vec<(i32, i32)> = {
+                        let mut q = f_writes.write();
+                        std::mem::take(&mut *q)
+                    };
+                    if !pending_writes.is_empty() {
+                        if let Some(b) = &fanatec_bridge {
+                            for (pid, val) in pending_writes {
+                                let _ = b.set_param(pid, val);
+                            }
+                            cached_fanatec = b.snapshot();
+                        }
+                    } else if tick % 60 == 0 {
                         if let Some(b) = &fanatec_bridge {
                             cached_fanatec = b.snapshot();
                         }
@@ -235,8 +262,37 @@ impl AppBackend {
                         *recal_flag.write() = false;
                         hw_poller.recalibrate_rest();
                     }
-                    let hb_cfg = sets.read().handbrake.clone();
-                    let hw = hw_poller.poll(&hb_cfg, cached_fanatec.clone());
+                    if *reset_btns.read() {
+                        *reset_btns.write() = false;
+                        hw_poller.reset_tested_buttons();
+                    }
+
+                    let (hb_cfg, mouse_cfg) = {
+                        let s = sets.read();
+                        (s.handbrake.clone(), s.wheel_mouse.clone())
+                    };
+                    let hw = hw_poller.poll(&hb_cfg, &mouse_cfg, cached_fanatec.clone());
+
+                    // If user clicked "Learn" for mouse Left/Right click, capture first pressed wheel button
+                    if let Some(target) = *learn_tgt.read() {
+                        if let Some(&btn) = hw.wheel_buttons.first() {
+                            *learn_tgt.write() = None;
+                            {
+                                let mut s = sets.write();
+                                if target == 1 {
+                                    s.wheel_mouse.left_click_btn = btn;
+                                } else {
+                                    s.wheel_mouse.right_click_btn = btn;
+                                }
+                                s.save();
+                            }
+                            snap.write().last_toast = Some(format!(
+                                "Bound Fanatec Wheel Button B{btn} to Mouse {}",
+                                if target == 1 { "Left Click" } else { "Right Click" }
+                            ));
+                        }
+                    }
+
                     snap.write().hardware = hw;
 
                     tick = tick.wrapping_add(1);
@@ -306,6 +362,16 @@ impl AppBackend {
     pub fn request_recalibrate_hw(&self) {
         *self.recalibrate_hw_flag.write() = true;
         self.set_toast("Re-zeroed resting axis baselines for wheel, pedals & handbrake");
+    }
+
+    pub fn request_reset_tested_buttons(&self) {
+        *self.reset_tested_btns_flag.write() = true;
+        self.set_toast("Cleared wheel button press test latches");
+    }
+
+    pub fn request_fanatec_param(&self, param_id: i32, value: i32, label: &str) {
+        self.fanatec_write_queue.write().push((param_id, value));
+        self.set_toast(format!("Sent Fanatec tuning update: {label} → {value}"));
     }
 
     pub fn request_audio_device(&self, dev: Option<String>) {

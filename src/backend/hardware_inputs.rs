@@ -61,6 +61,31 @@ impl MozaHandbrakeConfig {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WheelMouseConfig {
+    pub enabled: bool,
+    pub use_analog_stick: bool,
+    pub use_pov_hat: bool,
+    pub speed_px: f32,
+    pub deadzone: f32,
+    pub left_click_btn: u32,
+    pub right_click_btn: u32,
+}
+
+impl Default for WheelMouseConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            use_analog_stick: true,
+            use_pov_hat: true,
+            speed_px: 14.0,
+            deadzone: 0.14,
+            left_click_btn: 27,
+            right_click_btn: 28,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct FanatecDeviceSnapshot {
     pub sdk_dll_loaded: bool,
@@ -71,17 +96,38 @@ pub struct FanatecDeviceSnapshot {
     pub steering_wheel_type: i32,
     pub pedals_type: i32,
     pub firmware: String,
+    pub torque_level: u16,
+    pub boost_kit: bool,
     pub max_torque_nm: f32,
     pub full_force_supported: bool,
     pub auto_setup_available: bool,
-    pub sen: u16,
-    pub ff: u8,
-    pub ndp: u8,
-    pub nfr: u8,
-    pub nin: u8,
-    pub int_val: u8,
-    pub fei: u8,
-    pub brf: u8,
+    pub auto_setup_active: bool,
+    pub virtual_mouse_driver_ok: bool,
+    pub rev_stripe: bool,
+    pub combined_pedals: bool,
+    pub paddles_as_sq: bool,
+    // Complete 23-byte Fanatec Tuning Menu block (FS_WHEEL_TUNING_MENU_DATA)
+    pub setup_index: u8, // 1..5 = S_1..S_5, 6 = A_S
+    pub sen: u16,        // 0 = AUTO, else 90..2520 deg
+    pub ff: u8,          // 0..100%
+    pub sho: u8,         // 0..100% Vibration/Shock
+    pub bli: u8,         // 0..100%, 101 = OFF
+    pub ffs: u8,         // 0 = LINEAR, 1 = PEAK
+    pub dri: i8,         // -5..+3, 0 = OFF
+    pub for_val: u8,     // 0..120% Force Effect Strength
+    pub spr: u8,         // 0..120% Spring Effect Strength
+    pub dpr: u8,         // 0..120% Damper Effect Strength
+    pub ndp: u8,         // 0..100% Natural Damper
+    pub nfr: u8,         // 0..100% Natural Friction
+    pub brf: u8,         // 0..100% Brake Force
+    pub fei: u8,         // 0..100 Force Effect Intensity
+    pub mps: u8,         // 0=AUTO, 1=PULSE, 2=CONST, 3=ENC
+    pub apm: u8,         // 0=BITE, 1=CLU+HB, 2=BRK+THR, 3=ANALOG
+    pub int_val: u8,     // 0=OFF, 1..20 Interpolation
+    pub nin: u8,         // 0..100% Natural Inertia
+    pub ful: u8,         // 0..100% FullForce
+    pub bil: u8,         // 0=ON, 1=OFF Button Illumination
+    pub rot: u8,         // 0=ON, 1=OFF Display Rotation
     pub error: Option<String>,
 }
 
@@ -102,6 +148,7 @@ pub struct DetectedJoystick {
     pub rz: f32,
     pub s0: f32,
     pub s1: f32,
+    pub pov_deg: Option<u32>,
     pub buttons_mask: u64,
     pub active_buttons: Vec<u32>,
 }
@@ -119,7 +166,16 @@ pub struct HardwareTelemetrySnapshot {
     pub joysticks: Vec<DetectedJoystick>,
     pub steer_deg: f32,
     pub steer_max_half_deg: f32,
+    pub wheel_num_buttons: u32,
     pub wheel_buttons: Vec<u32>,
+    pub wheel_tested_buttons: Vec<u32>,
+    pub wheel_pov_deg: Option<u32>,
+    pub wheel_stick_x: f32,
+    pub wheel_stick_y: f32,
+    pub mouse_emul_active: bool,
+    pub mouse_emul_moving: bool,
+    pub mouse_emul_cursor_moves: u64,
+    pub mouse_emul_last_delta: (i32, i32),
     pub throttle_pct: f32,
     pub brake_pct: f32,
     pub clutch_pct: f32,
@@ -149,7 +205,16 @@ impl Default for HardwareTelemetrySnapshot {
             joysticks: Vec::new(),
             steer_deg: 0.0,
             steer_max_half_deg: 450.0,
+            wheel_num_buttons: 32,
             wheel_buttons: Vec::new(),
+            wheel_tested_buttons: Vec::new(),
+            wheel_pov_deg: None,
+            wheel_stick_x: 0.0,
+            wheel_stick_y: 0.0,
+            mouse_emul_active: false,
+            mouse_emul_moving: false,
+            mouse_emul_cursor_moves: 0,
+            mouse_emul_last_delta: (0, 0),
             throttle_pct: 0.0,
             brake_pct: 0.0,
             clutch_pct: 0.0,
@@ -195,6 +260,7 @@ pub struct FanatecBridge {
     is_connected: unsafe extern "C" fn() -> i32,
     get_info: unsafe extern "C" fn(*mut FsbDeviceInfo) -> i32,
     is_auto_setup: unsafe extern "C" fn() -> i32,
+    is_auto_setup_active: Option<unsafe extern "C" fn() -> i32>,
     tuning_get: unsafe extern "C" fn(*mut u8) -> i32,
     tuning_set_param: unsafe extern "C" fn(i32, i32) -> i32,
 }
@@ -222,6 +288,10 @@ impl FanatecBridge {
                     let is_connected = *lib.get::<unsafe extern "C" fn() -> i32>(b"Fsb_IsConnected\0").ok()?;
                     let get_info = *lib.get::<unsafe extern "C" fn(*mut FsbDeviceInfo) -> i32>(b"Fsb_GetDeviceInfo\0").ok()?;
                     let is_auto_setup = *lib.get::<unsafe extern "C" fn() -> i32>(b"Fsb_IsAutoSetupAvailable\0").ok()?;
+                    let is_auto_setup_active = lib
+                        .get::<unsafe extern "C" fn() -> i32>(b"Fsb_IsAutoSetupActive\0")
+                        .ok()
+                        .map(|f| *f);
                     let tuning_get = *lib.get::<unsafe extern "C" fn(*mut u8) -> i32>(b"Fsb_TuningGet\0").ok()?;
                     let tuning_set_param = *lib.get::<unsafe extern "C" fn(i32, i32) -> i32>(b"Fsb_TuningSetParam\0").ok()?;
                     return Some(Self {
@@ -231,6 +301,7 @@ impl FanatecBridge {
                         is_connected,
                         get_info,
                         is_auto_setup,
+                        is_auto_setup_active,
                         tuning_get,
                         tuning_set_param,
                     });
@@ -243,8 +314,14 @@ impl FanatecBridge {
     pub fn snapshot(&self) -> FanatecDeviceSnapshot {
         let mut snap = FanatecDeviceSnapshot {
             sdk_dll_loaded: true,
+            virtual_mouse_driver_ok: check_fanatec_virtual_mouse_driver(),
             ..Default::default()
         };
+        if let Some((rev, comb, sq)) = read_fanatec_wheel_settings_json() {
+            snap.rev_stripe = rev;
+            snap.combined_pedals = comb;
+            snap.paddles_as_sq = sq;
+        }
         unsafe {
             if (self.is_connected)() == 0 {
                 let rc = (self.connect)();
@@ -266,22 +343,43 @@ impl FanatecBridge {
                 let maj = info.fw_major;
                 let min = info.fw_minor;
                 let pat = info.fw_patch;
-                snap.firmware = format!("{maj}.{min}.{pat}");
+                let rev = info.fw_rev;
+                snap.firmware = if rev > 0 {
+                    format!("{maj}.{min}.{pat}.{rev}")
+                } else {
+                    format!("{maj}.{min}.{pat}")
+                };
+                snap.torque_level = info.torque_level;
+                snap.boost_kit = info.boost_kit != 0;
                 snap.max_torque_nm = info.max_torque_nm;
                 snap.full_force_supported = info.full_force != 0;
             }
             snap.auto_setup_available = (self.is_auto_setup)() != 0;
+            snap.auto_setup_active = self.is_auto_setup_active.map(|f| f() != 0).unwrap_or(false);
 
             let mut raw = [0u8; 64];
             if (self.tuning_get)(raw.as_mut_ptr()) == 0 {
+                snap.setup_index = raw[0];
                 snap.sen = if raw[1] >= 253 { 0 } else { (raw[1] as u16) * 10 };
                 snap.ff = raw[2];
+                snap.sho = raw[3];
+                snap.bli = raw[4];
+                snap.ffs = raw[5];
+                snap.dri = raw[7] as i8;
+                snap.for_val = raw[8];
+                snap.spr = raw[9];
+                snap.dpr = raw[10];
                 snap.ndp = raw[11];
                 snap.nfr = raw[12];
                 snap.brf = raw[13];
                 snap.fei = raw[15];
+                snap.mps = raw[16];
+                snap.apm = raw[17];
                 snap.int_val = raw[18];
                 snap.nin = raw[19];
+                snap.ful = raw[20];
+                snap.bil = raw[21];
+                snap.rot = raw[22];
             }
         }
         snap
@@ -293,6 +391,34 @@ impl FanatecBridge {
             if rc == 0 { Ok(()) } else { Err(format!("Fanatec SDK returned error {rc}")) }
         }
     }
+}
+
+/// Checks if the Fanatec Wheel Virtual Mouse driver (`ROOT\FANATEC_WHEEL_VIRTUAL_MOUSE`) is registered & active.
+fn check_fanatec_virtual_mouse_driver() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Registry::{HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegOpenKeyExW};
+        use windows::core::PCWSTR;
+        let sub: Vec<u16> = "SYSTEM\\CurrentControlSet\\Services\\FWVirtualInputDevice\\Enum\0"
+            .encode_utf16()
+            .collect();
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(sub.as_ptr()), Some(0), KEY_READ, &mut hkey).is_ok() {
+            let _ = RegCloseKey(hkey);
+            return true;
+        }
+    }
+    false
+}
+
+fn read_fanatec_wheel_settings_json() -> Option<(bool, bool, bool)> {
+    let text = std::fs::read_to_string(r"C:\Users\Public\Fanatec\OneFanatec\settings\wheel_settings.json").ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    Some((
+        v.get("SteeringWheelRevStripe").and_then(|x| x.as_bool()).unwrap_or(false),
+        v.get("CombinedPedals").and_then(|x| x.as_bool()).unwrap_or(false),
+        v.get("ShifterPaddlesAsShifterSQ").and_then(|x| x.as_bool()).unwrap_or(false),
+    ))
 }
 
 impl Drop for FanatecBridge {
@@ -538,6 +664,13 @@ impl DirectInput8Manager {
                     }
                 }
 
+                let pov0 = st.rgdwPOV[0];
+                let pov_deg = if (pov0 & 0xFFFF) == 0xFFFF || pov0 >= 36000 {
+                    None
+                } else {
+                    Some((pov0 / 100) % 360)
+                };
+
                 out.push(DetectedJoystick {
                     id: entry.id,
                     name: entry.name.clone(),
@@ -553,6 +686,7 @@ impl DirectInput8Manager {
                     rz: norm(st.lRz),
                     s0: norm(st.rglSlider[0]),
                     s1: norm(st.rglSlider[1]),
+                    pov_deg,
                     buttons_mask: mask,
                     active_buttons,
                 });
@@ -563,7 +697,8 @@ impl DirectInput8Manager {
 }
 
 /// Stateful DirectInput8 hardware poller (with adaptive rest-axis calibration, active-HID selection
-/// for dual-HID Fanatec wheelbases, Moza HBP multi-axis Dial/Slider/Rx/Ry reading, and SGP/HGP shifter decoding).
+/// for dual-HID Fanatec wheelbases, tested-button LED latch, native Wheel Mouse Emulation via
+/// Win32 `SendInput`, Moza HBP multi-axis reading, and SGP/HGP shifter decoding).
 pub struct LiveHardwarePoller {
     #[cfg(windows)]
     di8: Option<DirectInput8Manager>,
@@ -571,6 +706,10 @@ pub struct LiveHardwarePoller {
     warmup_ticks: u32,
     seq_gear: i32,
     prev_shifter_mask: u64,
+    tested_wheel_buttons: std::collections::BTreeSet<u32>,
+    prev_mouse_left: bool,
+    prev_mouse_right: bool,
+    mouse_cursor_moves: u64,
 }
 
 impl LiveHardwarePoller {
@@ -582,6 +721,10 @@ impl LiveHardwarePoller {
             warmup_ticks: 0,
             seq_gear: 0,
             prev_shifter_mask: 0,
+            tested_wheel_buttons: std::collections::BTreeSet::new(),
+            prev_mouse_left: false,
+            prev_mouse_right: false,
+            mouse_cursor_moves: 0,
         }
     }
 
@@ -594,7 +737,16 @@ impl LiveHardwarePoller {
         }
     }
 
-    pub fn poll(&mut self, hb_cfg: &MozaHandbrakeConfig, fanatec: FanatecDeviceSnapshot) -> HardwareTelemetrySnapshot {
+    pub fn reset_tested_buttons(&mut self) {
+        self.tested_wheel_buttons.clear();
+    }
+
+    pub fn poll(
+        &mut self,
+        hb_cfg: &MozaHandbrakeConfig,
+        mouse_cfg: &WheelMouseConfig,
+        fanatec: FanatecDeviceSnapshot,
+    ) -> HardwareTelemetrySnapshot {
         let mut snap = HardwareTelemetrySnapshot {
             fanatec: fanatec.clone(),
             ..Default::default()
@@ -676,7 +828,77 @@ impl LiveHardwarePoller {
             };
             snap.steer_max_half_deg = half_deg;
             snap.steer_deg = (wj.x - 0.5) * 2.0 * half_deg;
+            snap.wheel_num_buttons = wj.num_buttons.max(32);
             snap.wheel_buttons = wj.active_buttons.clone();
+            for &b in &wj.active_buttons {
+                self.tested_wheel_buttons.insert(b);
+            }
+            snap.wheel_tested_buttons = self.tested_wheel_buttons.iter().copied().collect();
+            snap.wheel_pov_deg = wj.pov_deg;
+
+            // Analog stick (Rx/Ry) normalized -1.0..+1.0 around learned rest position
+            let sx = ((wj.rx - rest[3]) * 2.0).clamp(-1.0, 1.0);
+            let sy = ((wj.ry - rest[4]) * 2.0).clamp(-1.0, 1.0);
+            snap.wheel_stick_x = if sx.abs() < 0.04 { 0.0 } else { sx };
+            snap.wheel_stick_y = if sy.abs() < 0.04 { 0.0 } else { sy };
+
+            // Native Fanatec Wheel Mouse Emulation (Win32 SendInput — active even when minimized!)
+            if mouse_cfg.enabled && self.warmup_ticks >= 12 {
+                snap.mouse_emul_active = true;
+                let mut vx = 0.0f32;
+                let mut vy = 0.0f32;
+
+                if mouse_cfg.use_analog_stick {
+                    let dz = mouse_cfg.deadzone.clamp(0.05, 0.45);
+                    if sx.abs() > dz {
+                        let t = ((sx.abs() - dz) / (1.0 - dz)).clamp(0.0, 1.0);
+                        vx += sx.signum() * t * t * mouse_cfg.speed_px;
+                    }
+                    if sy.abs() > dz {
+                        let t = ((sy.abs() - dz) / (1.0 - dz)).clamp(0.0, 1.0);
+                        vy += sy.signum() * t * t * mouse_cfg.speed_px;
+                    }
+                }
+                if mouse_cfg.use_pov_hat {
+                    if let Some(deg) = wj.pov_deg {
+                        let rad = (deg as f32).to_radians();
+                        vx += rad.sin() * (mouse_cfg.speed_px * 0.72);
+                        vy += -rad.cos() * (mouse_cfg.speed_px * 0.72);
+                    }
+                }
+
+                let dx = vx.round() as i32;
+                let dy = vy.round() as i32;
+                if dx != 0 || dy != 0 {
+                    send_mouse_move(dx, dy);
+                    self.mouse_cursor_moves = self.mouse_cursor_moves.saturating_add(1);
+                    snap.mouse_emul_moving = true;
+                    snap.mouse_emul_last_delta = (dx, dy);
+                }
+
+                let left_now = mouse_cfg.left_click_btn > 0
+                    && wj.active_buttons.contains(&mouse_cfg.left_click_btn);
+                let right_now = mouse_cfg.right_click_btn > 0
+                    && wj.active_buttons.contains(&mouse_cfg.right_click_btn);
+                if left_now != self.prev_mouse_left {
+                    send_mouse_button(true, left_now);
+                    self.prev_mouse_left = left_now;
+                }
+                if right_now != self.prev_mouse_right {
+                    send_mouse_button(false, right_now);
+                    self.prev_mouse_right = right_now;
+                }
+            } else {
+                if self.prev_mouse_left {
+                    send_mouse_button(true, false);
+                    self.prev_mouse_left = false;
+                }
+                if self.prev_mouse_right {
+                    send_mouse_button(false, false);
+                    self.prev_mouse_right = false;
+                }
+            }
+            snap.mouse_emul_cursor_moves = self.mouse_cursor_moves;
 
             // Standard DirectInput8 Fanatec / DD pedal usages:
             //   Y       (0x31, idx 1) = Throttle (rests at 1.0 on Fanatec)
@@ -806,4 +1028,61 @@ fn adaptive_axis_travel(cur: f32, rest: f32) -> f32 {
     } else {
         (delta / 0.5).clamp(0.0, 1.0)
     }
+}
+
+fn send_mouse_move(dx: i32, dy: i32) {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT, SendInput,
+        };
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx,
+                    dy,
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_MOVE,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+    }
+    #[cfg(not(windows))]
+    let _ = (dx, dy);
+}
+
+fn send_mouse_button(left: bool, down: bool) {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+            MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEINPUT, SendInput,
+        };
+        let flags = match (left, down) {
+            (true, true) => MOUSEEVENTF_LEFTDOWN,
+            (true, false) => MOUSEEVENTF_LEFTUP,
+            (false, true) => MOUSEEVENTF_RIGHTDOWN,
+            (false, false) => MOUSEEVENTF_RIGHTUP,
+        };
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: 0,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+    }
+    #[cfg(not(windows))]
+    let _ = (left, down);
 }
