@@ -482,6 +482,7 @@ impl Render for RigmasterShell {
                     .child(format!("Steer {:+.1}°", hw.steer_deg))
                     .child(div().text_color(T::ok()).child(format!("T {:.0}%", hw.throttle_pct)))
                     .child(div().text_color(T::err()).child(format!("B {:.0}%", hw.brake_pct)))
+                    .child(div().text_color(T::cyan()).child(format!("C {:.0}%", hw.clutch_pct)))
                     .child(div().text_color(T::warn()).child(format!("HB {:.0}%", hw.moza_hb_out * 100.0)))
                     .child(
                         div()

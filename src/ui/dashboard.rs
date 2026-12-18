@@ -470,6 +470,7 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
                     .gap(px(6.0))
                     .child(metric_well("THR", &format!("{:.0}%", hw.throttle_pct), T::ok()))
                     .child(metric_well("BRK", &format!("{:.0}%", hw.brake_pct), T::err()))
+                    .child(metric_well("CLU", &format!("{:.0}%", hw.clutch_pct), T::cyan()))
                     .child(metric_well(
                         "MOZA HB",
                         &format!("{:.0}%", hw.moza_hb_out * 100.0),

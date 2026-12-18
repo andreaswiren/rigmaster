@@ -652,8 +652,16 @@ impl LiveHardwarePoller {
                         + (j.y - rest[1]).abs() * 2.0
                         + (j.rz - rest[5]).abs() * 2.0
                         + (j.z - rest[2]).abs() * 2.0
+                        + (j.s0 - rest[6]).abs() * 2.0
+                        + (j.s1 - rest[7]).abs() * 2.0
                         + if j.buttons_mask != 0 { 1.0 } else { 0.0 };
-                    motion * 100.0 - (j.id as f32) * 0.01
+                    // Prefer primary Fanatec driving collection (has inverted pedal axes resting near 1.0)
+                    let pedal_bonus = if rest[1] > 0.85 || rest[5] > 0.85 || rest[6] > 0.85 || rest[7] > 0.85 {
+                        5.0
+                    } else {
+                        0.0
+                    };
+                    motion * 100.0 + pedal_bonus - (j.id as f32) * 0.01
                 };
                 score(a).partial_cmp(&score(b)).unwrap_or(std::cmp::Ordering::Equal)
             });
@@ -671,14 +679,16 @@ impl LiveHardwarePoller {
             snap.wheel_buttons = wj.active_buttons.clone();
 
             // Standard DirectInput8 Fanatec / DD pedal usages:
-            //   Y  (0x31, idx 1) = Throttle
-            //   Rz (0x35, idx 5) = Brake (primary)
-            //   Z  (0x32, idx 2) = Clutch (or Brake on 2-pedal sets)
-            //   Slider0 (idx 6)  = Analog handbrake/clutch fallback
+            //   Y       (0x31, idx 1) = Throttle (rests at 1.0 on Fanatec)
+            //   Rz      (0x35, idx 5) = Brake    (rests at 1.0 on Fanatec)
+            //   Slider0 (0x36, idx 6) = Clutch / Fanatec Handbrake (rests at 1.0 on Fanatec)
+            //   Slider1 (0x37, idx 7) = Clutch   (ClubSport V3 Clutch on Fanatec DD1/DD2!)
+            //   Z       (0x32, idx 2) = Clutch / PAPM analog clutch paddles
             snap.throttle_pct = adaptive_axis_travel(wj.y, rest[1]) * 100.0;
             snap.brake_pct = adaptive_axis_travel(wj.rz, rest[5]) * 100.0;
             snap.clutch_pct = adaptive_axis_travel(wj.z, rest[2])
                 .max(adaptive_axis_travel(wj.s0, rest[6]))
+                .max(adaptive_axis_travel(wj.s1, rest[7]))
                 * 100.0;
         }
 
