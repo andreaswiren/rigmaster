@@ -214,7 +214,7 @@ impl Default for HardwareTelemetrySnapshot {
             },
             joysticks: Vec::new(),
             steer_deg: 0.0,
-            steer_max_half_deg: 450.0,
+            steer_max_half_deg: 540.0,
             wheel_num_buttons: 32,
             wheel_buttons: Vec::new(),
             wheel_tested_buttons: Vec::new(),
@@ -948,7 +948,8 @@ impl LiveHardwarePoller {
             let half_deg = if fanatec.sen >= 90 {
                 (fanatec.sen as f32) / 2.0
             } else {
-                450.0
+                // Fanatec DD bases (and modern DD bases on PC) map SEN=AUTO to 1080° lock-to-lock (±540°).
+                540.0
             };
             snap.steer_max_half_deg = half_deg;
             snap.steer_deg = (wj.x - 0.5) * 2.0 * half_deg;
