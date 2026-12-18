@@ -1,5 +1,5 @@
 use crate::backend::hardware_catalog::{self, Brand};
-use crate::backend::hardware_inputs::CurvePreset;
+use crate::backend::hardware_inputs::{CurvePreset, FanatecMouseEmulDetect};
 use crate::theme::PitwallTheme as T;
 use crate::ui::app_shell::RigmasterShell;
 use crate::ui::hardware_assets::hardware_image;
@@ -571,15 +571,23 @@ pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
             ),
     );
 
-    // Fanatec Wheel Mouse Emulation Card (Enable/Disable + Live Active Check + Learn Click Buttons)
+    // Fanatec Wheel Mouse Emulation Card (Live Native Driver Detection + Rigmaster Fallback + Non-Blocking Learn)
+    let native_mouse_on = hw.fanatec_native_mouse_state == FanatecMouseEmulDetect::ActiveNative;
+    let any_mouse_on = hw.mouse_emul_active || native_mouse_on;
+    let mouse_badge_text = if hw.mouse_emul_active {
+        if hw.mouse_emul_moving { "RIGMASTER MOVING" } else { "RIGMASTER ON" }
+    } else if native_mouse_on {
+        if hw.mouse_emul_moving { "FANATEC MOVING" } else { "FANATEC ON" }
+    } else if hw.fanatec_native_mouse_state == FanatecMouseEmulDetect::InactiveNative {
+        "OFF (DETECTED)"
+    } else {
+        "NUDGE STICK"
+    };
+
     let mouse_card = modular_card(
         "Fanatec Wheel Mouse Emulation",
         shell.edit_layout,
-        status_pill(
-            hw.mouse_emul_active,
-            if hw.mouse_emul_moving { "MOVING CURSOR" } else { "ACTIVE" },
-            "DISABLED",
-        ),
+        status_pill(any_mouse_on, mouse_badge_text, mouse_badge_text),
         div()
             .flex()
             .flex_col()
@@ -590,7 +598,7 @@ pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                     .rounded(px(6.0))
                     .bg(T::well())
                     .border_1()
-                    .border_color(if hw.mouse_emul_active { T::ok() } else { T::border() })
+                    .border_color(if any_mouse_on { T::ok() } else { T::border() })
                     .flex()
                     .flex_col()
                     .gap(px(4.0))
@@ -606,8 +614,27 @@ pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                         div()
                             .flex()
                             .justify_between()
-                            .child(div().text_color(T::text_sec()).child("Wheel Stick / POV Link"))
-                            .child(status_pill(hw.wheelbase_hid_connected, "CONNECTED", "OFFLINE")),
+                            .child(div().text_color(T::text_sec()).child("Fanatec Native Emulation"))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(match hw.fanatec_native_mouse_state {
+                                        FanatecMouseEmulDetect::ActiveNative => T::ok(),
+                                        FanatecMouseEmulDetect::InactiveNative => T::warn(),
+                                        FanatecMouseEmulDetect::Untested => T::muted(),
+                                    })
+                                    .child(match hw.fanatec_native_mouse_state {
+                                        FanatecMouseEmulDetect::ActiveNative => {
+                                            format!("● ON ({} moves)", hw.fanatec_native_mouse_moves)
+                                        }
+                                        FanatecMouseEmulDetect::InactiveNative => {
+                                            "○ OFF (stick did not move cursor)".into()
+                                        }
+                                        FanatecMouseEmulDetect::Untested => {
+                                            "Nudge wheel stick to verify".into()
+                                        }
+                                    }),
+                            ),
                     )
                     .child(
                         div()
@@ -619,7 +646,7 @@ pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(if hw.mouse_emul_moving {
                                         T::cyan()
-                                    } else if hw.mouse_emul_cursor_moves > 0 {
+                                    } else if hw.mouse_emul_cursor_moves > 0 || native_mouse_on {
                                         T::ok()
                                     } else {
                                         T::muted()
@@ -630,7 +657,9 @@ pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                                             hw.mouse_emul_last_delta.0, hw.mouse_emul_last_delta.1
                                         )
                                     } else if hw.mouse_emul_cursor_moves > 0 {
-                                        format!("✓ Verified ({} moves)", hw.mouse_emul_cursor_moves)
+                                        format!("✓ Rigmaster ({} moves)", hw.mouse_emul_cursor_moves)
+                                    } else if native_mouse_on {
+                                        "✓ Fanatec driver active".into()
                                     } else if mouse_cfg.enabled {
                                         "Ready — move stick/POV".into()
                                     } else {
@@ -643,11 +672,13 @@ pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                 pill_btn(
                     "mouse-emul-toggle",
                     if mouse_cfg.enabled {
-                        "● Mouse Emulation ACTIVE (Click to Disable)"
+                        "● Rigmaster Mouse Emulation ON (Disable)"
+                    } else if native_mouse_on {
+                        "Fanatec Native ON — Click to Override"
                     } else {
-                        "Enable Fanatec Wheel Mouse Emulation"
+                        "Enable Rigmaster Wheel Mouse Emulation"
                     },
-                    !mouse_cfg.enabled,
+                    !mouse_cfg.enabled && !native_mouse_on,
                 )
                 .w_full()
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -658,9 +689,9 @@ pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                         s.wheel_mouse.enabled
                     };
                     this.backend.set_toast(if next {
-                        "Fanatec Wheel Mouse Emulation ENABLED (Stick Rx/Ry + POV Hat active)"
+                        "Rigmaster Wheel Mouse Emulation ENABLED (Stick Rx/Ry + POV Hat)"
                     } else {
-                        "Fanatec Wheel Mouse Emulation disabled"
+                        "Rigmaster Wheel Mouse Emulation disabled"
                     });
                     cx.notify();
                 })),
@@ -742,15 +773,21 @@ pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                         pill_btn(
                             "mouse-learn-l",
                             if learn_target == Some(1) {
-                                "Press Wheel Btn (L-Click)…".into()
+                                "Press Btn… (Cancel)".into()
                             } else {
                                 format!("L-Click: B{} [Learn]", mouse_cfg.left_click_btn)
                             },
                             learn_target == Some(1),
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
-                            *this.backend.mouse_learn_target.write() = Some(1);
-                            this.backend.set_toast("Press any button on your Fanatec wheel to bind Mouse Left-Click");
+                            let cur = *this.backend.mouse_learn_target.read();
+                            if cur == Some(1) {
+                                *this.backend.mouse_learn_target.write() = None;
+                                this.backend.set_toast("Cancelled Left-Click button learn");
+                            } else {
+                                *this.backend.mouse_learn_target.write() = Some(1);
+                                this.backend.set_toast("Press any button on your Fanatec wheel to bind Mouse Left-Click");
+                            }
                             cx.notify();
                         })),
                     )
@@ -758,15 +795,21 @@ pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                         pill_btn(
                             "mouse-learn-r",
                             if learn_target == Some(2) {
-                                "Press Wheel Btn (R-Click)…".into()
+                                "Press Btn… (Cancel)".into()
                             } else {
                                 format!("R-Click: B{} [Learn]", mouse_cfg.right_click_btn)
                             },
                             learn_target == Some(2),
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
-                            *this.backend.mouse_learn_target.write() = Some(2);
-                            this.backend.set_toast("Press any button on your Fanatec wheel to bind Mouse Right-Click");
+                            let cur = *this.backend.mouse_learn_target.read();
+                            if cur == Some(2) {
+                                *this.backend.mouse_learn_target.write() = None;
+                                this.backend.set_toast("Cancelled Right-Click button learn");
+                            } else {
+                                *this.backend.mouse_learn_target.write() = Some(2);
+                                this.backend.set_toast("Press any button on your Fanatec wheel to bind Mouse Right-Click");
+                            }
                             cx.notify();
                         })),
                     ),

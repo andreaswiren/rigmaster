@@ -159,6 +159,14 @@ impl DetectedJoystick {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum FanatecMouseEmulDetect {
+    #[default]
+    Untested,
+    ActiveNative,
+    InactiveNative,
+}
+
 #[derive(Clone, Debug)]
 pub struct HardwareTelemetrySnapshot {
     pub fanatec: FanatecDeviceSnapshot,
@@ -172,6 +180,8 @@ pub struct HardwareTelemetrySnapshot {
     pub wheel_pov_deg: Option<u32>,
     pub wheel_stick_x: f32,
     pub wheel_stick_y: f32,
+    pub fanatec_native_mouse_state: FanatecMouseEmulDetect,
+    pub fanatec_native_mouse_moves: u64,
     pub mouse_emul_active: bool,
     pub mouse_emul_moving: bool,
     pub mouse_emul_cursor_moves: u64,
@@ -211,6 +221,8 @@ impl Default for HardwareTelemetrySnapshot {
             wheel_pov_deg: None,
             wheel_stick_x: 0.0,
             wheel_stick_y: 0.0,
+            fanatec_native_mouse_state: FanatecMouseEmulDetect::Untested,
+            fanatec_native_mouse_moves: 0,
             mouse_emul_active: false,
             mouse_emul_moving: false,
             mouse_emul_cursor_moves: 0,
@@ -710,6 +722,10 @@ pub struct LiveHardwarePoller {
     prev_mouse_left: bool,
     prev_mouse_right: bool,
     mouse_cursor_moves: u64,
+    prev_cursor_pos: Option<(i32, i32)>,
+    native_mouse_state: FanatecMouseEmulDetect,
+    native_mouse_moves: u64,
+    stick_deflect_static_ticks: u32,
 }
 
 impl LiveHardwarePoller {
@@ -725,12 +741,19 @@ impl LiveHardwarePoller {
             prev_mouse_left: false,
             prev_mouse_right: false,
             mouse_cursor_moves: 0,
+            prev_cursor_pos: get_cursor_pos(),
+            native_mouse_state: FanatecMouseEmulDetect::Untested,
+            native_mouse_moves: 0,
+            stick_deflect_static_ticks: 0,
         }
     }
 
     pub fn recalibrate_rest(&mut self) {
         self.rest_axes.clear();
         self.warmup_ticks = 0;
+        self.native_mouse_state = FanatecMouseEmulDetect::Untested;
+        self.native_mouse_moves = 0;
+        self.stick_deflect_static_ticks = 0;
         #[cfg(windows)]
         {
             self.di8 = DirectInput8Manager::try_new();
@@ -841,6 +864,35 @@ impl LiveHardwarePoller {
             let sy = ((wj.ry - rest[4]) * 2.0).clamp(-1.0, 1.0);
             snap.wheel_stick_x = if sx.abs() < 0.04 { 0.0 } else { sx };
             snap.wheel_stick_y = if sy.abs() < 0.04 { 0.0 } else { sy };
+
+            // Live Fanatec Native Mouse Emulation detection: correlate OS cursor movement with
+            // wheel stick/POV deflection when Rigmaster's own SendInput emulation is OFF.
+            let cur_cursor = get_cursor_pos();
+            if !mouse_cfg.enabled && self.warmup_ticks >= 12 {
+                let stick_or_pov_active = sx.abs() > 0.16 || sy.abs() > 0.16 || wj.pov_deg.is_some();
+                if stick_or_pov_active {
+                    if let (Some((px, py)), Some((cx, cy))) = (self.prev_cursor_pos, cur_cursor) {
+                        let moved = (cx - px).abs() + (cy - py).abs();
+                        if moved >= 1 {
+                            self.native_mouse_moves = self.native_mouse_moves.saturating_add(1);
+                            self.stick_deflect_static_ticks = 0;
+                            self.native_mouse_state = FanatecMouseEmulDetect::ActiveNative;
+                            snap.mouse_emul_moving = true;
+                            snap.mouse_emul_last_delta = (cx - px, cy - py);
+                        } else {
+                            self.stick_deflect_static_ticks = self.stick_deflect_static_ticks.saturating_add(1);
+                            if self.stick_deflect_static_ticks >= 6 {
+                                self.native_mouse_state = FanatecMouseEmulDetect::InactiveNative;
+                            }
+                        }
+                    }
+                } else {
+                    self.stick_deflect_static_ticks = 0;
+                }
+            }
+            self.prev_cursor_pos = cur_cursor;
+            snap.fanatec_native_mouse_state = self.native_mouse_state;
+            snap.fanatec_native_mouse_moves = self.native_mouse_moves;
 
             // Native Fanatec Wheel Mouse Emulation (Win32 SendInput — active even when minimized!)
             if mouse_cfg.enabled && self.warmup_ticks >= 12 {
@@ -1028,6 +1080,19 @@ fn adaptive_axis_travel(cur: f32, rest: f32) -> f32 {
     } else {
         (delta / 0.5).clamp(0.0, 1.0)
     }
+}
+
+fn get_cursor_pos() -> Option<(i32, i32)> {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_ok() {
+            return Some((pt.x, pt.y));
+        }
+    }
+    None
 }
 
 fn send_mouse_move(dx: i32, dy: i32) {

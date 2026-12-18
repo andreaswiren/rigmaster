@@ -258,11 +258,13 @@ impl AppBackend {
                         }
                     }
 
-                    if *recal_flag.read() {
+                    let do_recal = *recal_flag.read();
+                    if do_recal {
                         *recal_flag.write() = false;
                         hw_poller.recalibrate_rest();
                     }
-                    if *reset_btns.read() {
+                    let do_reset_btns = *reset_btns.read();
+                    if do_reset_btns {
                         *reset_btns.write() = false;
                         hw_poller.reset_tested_buttons();
                     }
@@ -273,8 +275,9 @@ impl AppBackend {
                     };
                     let hw = hw_poller.poll(&hb_cfg, &mouse_cfg, cached_fanatec.clone());
 
-                    // If user clicked "Learn" for mouse Left/Right click, capture first pressed wheel button
-                    if let Some(target) = *learn_tgt.read() {
+                    // Extract learn_target BEFORE if-let so RwLockReadGuard is dropped before write()!
+                    let learn_opt: Option<u8> = *learn_tgt.read();
+                    if let Some(target) = learn_opt {
                         if let Some(&btn) = hw.wheel_buttons.first() {
                             *learn_tgt.write() = None;
                             {
