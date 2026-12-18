@@ -74,6 +74,7 @@ pub fn spawn_tray_icon(tx: mpsc::Sender<TrayCommand>) {
     #[cfg(windows)]
     std::thread::spawn(move || {
         use std::sync::OnceLock;
+        use std::sync::atomic::AtomicU32;
         use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
         use windows::Win32::UI::Shell::{
@@ -81,11 +82,12 @@ pub fn spawn_tray_icon(tx: mpsc::Sender<TrayCommand>) {
         };
         use windows::Win32::UI::WindowsAndMessaging::{
             AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-            DispatchMessageW, GetCursorPos, GetMessageW, HICON, IMAGE_ICON, LR_DEFAULTSIZE,
-            LR_SHARED, LoadImageW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
-            RegisterClassW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-            TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP, WM_LBUTTONDBLCLK,
-            WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
+            DispatchMessageW, GetCursorPos, GetMessageW, HICON, IDI_APPLICATION, IMAGE_ICON,
+            LR_DEFAULTSIZE, LR_SHARED, LoadIconW, LoadImageW, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+            MF_UNCHECKED, MSG, PostMessageW, RegisterClassW, RegisterWindowMessageW,
+            SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu,
+            TranslateMessage, WM_APP, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
+            WNDCLASSW,
         };
         use windows::core::PCWSTR;
 
@@ -97,7 +99,27 @@ pub fn spawn_tray_icon(tx: mpsc::Sender<TrayCommand>) {
         const ID_QUIT: u32 = 1099;
 
         static TRAY_TX: OnceLock<mpsc::Sender<TrayCommand>> = OnceLock::new();
+        static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+        static TRAY_ICON_RAW: AtomicIsize = AtomicIsize::new(0);
         let _ = TRAY_TX.set(tx);
+
+        unsafe fn add_tray_icon(hwnd: HWND, icon: HICON) {
+            let mut nid = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uID: 1,
+                uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+                uCallbackMessage: WM_TRAY,
+                hIcon: icon,
+                ..Default::default()
+            };
+            let tip: Vec<u16> = "Rigmaster v2 — Click to Show / Hide".encode_utf16().collect();
+            let n = tip.len().min(nid.szTip.len() - 1);
+            nid.szTip[..n].copy_from_slice(&tip[..n]);
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+            }
+        }
 
         unsafe extern "system" fn wnd_proc(
             hwnd: HWND,
@@ -105,6 +127,12 @@ pub fn spawn_tray_icon(tx: mpsc::Sender<TrayCommand>) {
             wparam: WPARAM,
             lparam: LPARAM,
         ) -> LRESULT {
+            let tb_msg = WM_TASKBAR_CREATED.load(Ordering::Relaxed);
+            if tb_msg != 0 && msg == tb_msg {
+                let icon_ptr = TRAY_ICON_RAW.load(Ordering::Relaxed) as *mut core::ffi::c_void;
+                unsafe { add_tray_icon(hwnd, HICON(icon_ptr)) };
+                return LRESULT(0);
+            }
             if msg == WM_TRAY {
                 let ev = (lparam.0 as u32) & 0xFFFF;
                 if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
@@ -150,6 +178,7 @@ pub fn spawn_tray_icon(tx: mpsc::Sender<TrayCommand>) {
                             None,
                         );
                         let _ = DestroyMenu(menu);
+                        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
 
                         if let Some(sender) = TRAY_TX.get() {
                             match cmd.0 as u32 {
@@ -215,6 +244,12 @@ pub fn spawn_tray_icon(tx: mpsc::Sender<TrayCommand>) {
                 return;
             };
 
+            let tb_name: Vec<u16> = "TaskbarCreated\0".encode_utf16().collect();
+            WM_TASKBAR_CREATED.store(
+                RegisterWindowMessageW(PCWSTR(tb_name.as_ptr())),
+                Ordering::Relaxed,
+            );
+
             let icon = LoadImageW(
                 Some(hinst),
                 PCWSTR(1 as *const u16),
@@ -224,28 +259,25 @@ pub fn spawn_tray_icon(tx: mpsc::Sender<TrayCommand>) {
                 LR_SHARED | LR_DEFAULTSIZE,
             )
             .map(|h| HICON(h.0))
+            .ok()
+            .filter(|h| !h.is_invalid())
+            .or_else(|| LoadIconW(None, IDI_APPLICATION).ok())
             .unwrap_or_default();
+            TRAY_ICON_RAW.store(icon.0 as isize, Ordering::Relaxed);
 
-            let mut nid = NOTIFYICONDATAW {
-                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-                hWnd: hwnd,
-                uID: 1,
-                uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
-                uCallbackMessage: WM_TRAY,
-                hIcon: icon,
-                ..Default::default()
-            };
-            let tip: Vec<u16> = "Rigmaster v2 — Click to Show / Hide".encode_utf16().collect();
-            let n = tip.len().min(nid.szTip.len() - 1);
-            nid.szTip[..n].copy_from_slice(&tip[..n]);
-
-            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+            add_tray_icon(hwnd, icon);
 
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+            let nid = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uID: 1,
+                ..Default::default()
+            };
             let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
         }
     });
