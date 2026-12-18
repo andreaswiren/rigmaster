@@ -18,6 +18,8 @@ pub struct RigmasterShell {
     pub workspace: ActiveWorkspace,
     pub edit_layout: bool,
     pub timeline_filter: String,
+    pub selected_diff_target: Option<String>,
+    pub selected_diff_event: Option<u64>,
     pub selected_marvin_idx: usize,
     pub hardware_tab: u8, // 0 = Live Inputs & HID, 1 = 5-Brand Catalog & Profiles
     pub catalog_brand_idx: usize,
@@ -72,6 +74,8 @@ impl RigmasterShell {
             workspace: ActiveWorkspace::Cockpit,
             edit_layout: false,
             timeline_filter: "ALL".into(),
+            selected_diff_target: None,
+            selected_diff_event: None,
             selected_marvin_idx: 0,
             hardware_tab: 0,
             catalog_brand_idx: 0,
@@ -197,7 +201,7 @@ impl Render for RigmasterShell {
                             .bg(T::elevated())
                             .text_size(px(10.0))
                             .text_color(T::text_sec())
-                            .child("v2.3 · Rust GPUI"),
+                            .child("v2.4 · Rust GPUI"),
                     ),
             )
             .child(

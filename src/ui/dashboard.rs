@@ -514,6 +514,8 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
             format!("{} · {}", ev.file_label, ev.origin)
         };
         let path_clone = ev.full_path.clone();
+        let path_acc = ev.full_path.clone();
+        let ev_id = ev.id;
         let is_drifted = snap
             .timeline
             .targets
@@ -522,13 +524,20 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
 
         tl_list = tl_list.child(
             div()
+                .id(SharedString::from(format!("cockpit-tl-row-{ev_id}")))
                 .p(px(7.0))
                 .rounded(px(6.0))
                 .bg(T::elevated())
                 .border_1()
-                .border_color(T::border())
+                .border_color(if is_drifted { T::warn() } else { T::border() })
                 .border_l_2()
                 .border_color(rgb(T::sim_color(&ev.sim)))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.selected_diff_event = Some(ev_id);
+                    this.workspace = ActiveWorkspace::Timeline;
+                    cx.notify();
+                }))
                 .flex()
                 .items_center()
                 .justify_between()
@@ -560,15 +569,32 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
                         ),
                 )
                 .child(if is_drifted {
-                    pill_btn(SharedString::from(format!("cockpit-rev-{}", ev.id)), "↺", true)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            match config_timeline::revert_to_baseline(&path_clone) {
-                                Ok(m) => this.backend.set_toast(m),
-                                Err(e) => this.backend.set_toast(e),
-                            }
-                            this.backend.force_refresh_slow();
-                            cx.notify();
-                        }))
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            pill_btn(SharedString::from(format!("cockpit-acc-{ev_id}")), "✓", false)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    match config_timeline::pin_current_as_baseline(&path_acc) {
+                                        Ok(m) => this.backend.set_toast(m),
+                                        Err(e) => this.backend.set_toast(e),
+                                    }
+                                    this.backend.force_refresh_slow();
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            pill_btn(SharedString::from(format!("cockpit-rev-{ev_id}")), "↺", true)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    match config_timeline::revert_to_baseline(&path_clone) {
+                                        Ok(m) => this.backend.set_toast(m),
+                                        Err(e) => this.backend.set_toast(e),
+                                    }
+                                    this.backend.force_refresh_slow();
+                                    cx.notify();
+                                })),
+                        )
                         .into_any_element()
                 } else {
                     div().text_color(T::ok()).text_size(px(11.0)).child("✓").into_any_element()
