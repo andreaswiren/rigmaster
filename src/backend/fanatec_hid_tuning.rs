@@ -231,11 +231,12 @@ impl FanatecHidTuning {
         Ok(active)
     }
 
-    /// Writes a tuning parameter directly to the currently active hardware slot via HID
-    /// (`[0xFF, 0x03, 0x00, rx[2..63]]` with patched byte). Works on ALL user slots `S_1..S_5`
-    /// including `BRF`, `BLI`, `APM`, `FF`, `NDP`, `SEN`, `FFS`, etc.
-    pub fn write_param_by_sdk_offset(
+    /// Writes a tuning parameter directly to a specific hardware slot (`1..=5` = S_1..S_5, `6` = A_S)
+    /// via HID (`[0xFF, 0x03, 0x00, rx[2..63]]` with patched byte). Automatically selects `slot_index`
+    /// if not already active on the wheel base, writes, and verifies read-back!
+    pub fn write_slot_param(
         &mut self,
+        slot_index: u8,
         sdk_offset: usize,
         value: i32,
         label: &str,
@@ -243,6 +244,7 @@ impl FanatecHidTuning {
         let path = self
             .ensure_path()
             .ok_or_else(|| "Fanatec HID tuning interface not detected".to_string())?;
+        let target_hid_slot = slot_index_to_hid_byte(slot_index);
 
         // Map SDK FS_WHEEL_TUNING_MENU_DATA offset -> (HID rx index, encoded byte value)
         // Note: in write packet `tx`, `tx[rx_idx + 1]` corresponds to `rx[rx_idx]`.
@@ -258,7 +260,7 @@ impl FanatecHidTuning {
             10 => (12, (value.clamp(0, 120) / 10) as u8),                                  // DPR (/10)
             11 => (13, value.clamp(0, 100) as u8),                                         // NDP
             12 => (14, value.clamp(0, 100) as u8),                                         // NFR
-            13 => (16, value.clamp(0, 100) as u8),                                         // BRF
+            13 => (16, value.clamp(0, 100) as u8),                                         // BRF (rx[16], NOT rx[15]=BRG!)
             15 => (17, value.clamp(0, 100) as u8),                                         // FEI
             16 => (18, value.clamp(0, 3) as u8),                                           // MPS
             17 => (19, value.clamp(0, 3) as u8),                                           // APM
@@ -271,7 +273,10 @@ impl FanatecHidTuning {
         };
 
         let updated = hid_with_handle(&path, |h| {
-            let rx = read_current_rx(h)?;
+            let mut rx = read_current_rx(h)?;
+            if rx[2] != target_hid_slot {
+                rx = select_and_read_rx(h, target_hid_slot)?;
+            }
             let mut tx = [0u8; 64];
             tx[0] = 0xFF;
             tx[1] = 0x03;
@@ -279,13 +284,9 @@ impl FanatecHidTuning {
             tx[3..64].copy_from_slice(&rx[2..63]);
             if rx_idx + 1 < 64 {
                 tx[rx_idx + 1] = encoded;
-                // Keep BRF mirror byte [15] synced if updating BRF [16]
-                if rx_idx == 16 {
-                    tx[16] = encoded;
-                }
             }
             send_report(h, &tx);
-            std::thread::sleep(std::time::Duration::from_millis(45));
+            std::thread::sleep(std::time::Duration::from_millis(65));
             let verify = read_current_rx(h).unwrap_or(rx);
             Some(decode_hid_rx(&verify))
         })
@@ -293,6 +294,46 @@ impl FanatecHidTuning {
 
         self.update_cache(&updated);
         Ok(updated)
+    }
+
+    /// Copies all 20 hardware tuning settings from `from_slot` (`1..=6`) into `to_slot` (`1..=5`),
+    /// verifies read-back on the wheel base, and leaves `to_slot` active for immediate testing/tweaking.
+    pub fn copy_slot(&mut self, from_slot: u8, to_slot: u8) -> Result<FanatecSlotTuning, String> {
+        if !(1..=5).contains(&to_slot) {
+            return Err("Target slot must be S_1 through S_5".into());
+        }
+        let path = self
+            .ensure_path()
+            .ok_or_else(|| "Fanatec HID tuning interface not detected".to_string())?;
+        let src_hid = slot_index_to_hid_byte(from_slot);
+        let dst_hid = slot_index_to_hid_byte(to_slot);
+
+        let copied = hid_with_handle(&path, |h| {
+            let src_rx = select_and_read_rx(h, src_hid)?;
+            let dst_rx = select_and_read_rx(h, dst_hid)?;
+            let mut tx = [0u8; 64];
+            tx[0] = 0xFF;
+            tx[1] = 0x03;
+            tx[2] = 0x00;
+            tx[3..64].copy_from_slice(&dst_rx[2..63]);
+            // Preserve target slot byte at tx[3] = dst_hid; copy tuning bytes rx[3..25] -> tx[4..26]
+            tx[3] = dst_hid;
+            tx[4..26].copy_from_slice(&src_rx[3..25]);
+            send_report(h, &tx);
+            std::thread::sleep(std::time::Duration::from_millis(75));
+            let verify = read_current_rx(h).unwrap_or(dst_rx);
+            Some(decode_hid_rx(&verify))
+        })
+        .ok_or_else(|| {
+            format!(
+                "Failed to copy {} → {}",
+                slot_index_to_label(from_slot),
+                slot_index_to_label(to_slot)
+            )
+        })?;
+
+        self.update_cache(&copied);
+        Ok(copied)
     }
 
     fn update_cache(&mut self, slot: &FanatecSlotTuning) {

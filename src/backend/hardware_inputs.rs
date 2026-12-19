@@ -310,6 +310,17 @@ pub enum FanatecWriteCmd {
         value: u8,
         label: String,
     },
+    SetSlotParam {
+        slot_index: u8, // 1..=5 = S_1..S_5, 6 = A_S
+        param_id: Option<i32>,
+        offset: usize,
+        value: i32,
+        label: String,
+    },
+    CopySlot {
+        from_slot: u8,
+        to_slot: u8,
+    },
     SelectSlot {
         slot_index: u8, // 1..=5 = S_1..S_5, 6 = A_S
     },
@@ -544,6 +555,25 @@ impl FanatecBridge {
                         ));
                     }
                     Ok(format!("Fanatec {label} → {value} ✓"))
+                }
+                FanatecWriteCmd::SetSlotParam { param_id, offset, value, label, .. } => {
+                    if let Some(pid) = param_id {
+                        self.apply_write(&FanatecWriteCmd::SetParam {
+                            param_id: *pid,
+                            offset: *offset,
+                            value: *value,
+                            label: label.clone(),
+                        })
+                    } else {
+                        self.apply_write(&FanatecWriteCmd::SetRawByte {
+                            offset: *offset,
+                            value: *value as u8,
+                            label: label.clone(),
+                        })
+                    }
+                }
+                FanatecWriteCmd::CopySlot { from_slot, to_slot } => {
+                    Err(format!("Copy S_{from_slot} → S_{to_slot} requires Fanatec HID interface"))
                 }
                 FanatecWriteCmd::SelectSlot { slot_index } => {
                     Err(format!("Slot switch S_{slot_index} requires Fanatec HID interface"))

@@ -470,10 +470,59 @@ impl AppBackend {
                                         Err(e) => last_msg = Some(e),
                                     }
                                 }
+                                FanatecWriteCmd::SetSlotParam { slot_index, offset, value, label, .. } => {
+                                    #[cfg(windows)]
+                                    let hid_res = if fanatec_hid.is_available() {
+                                        Some(fanatec_hid.write_slot_param(*slot_index, *offset, *value, label))
+                                    } else {
+                                        None
+                                    };
+                                    #[cfg(not(windows))]
+                                    let hid_res: Option<Result<crate::backend::fanatec_hid_tuning::FanatecSlotTuning, String>> = None;
+
+                                    match hid_res {
+                                        Some(Ok(slot)) => {
+                                            cached_fanatec.apply_hid_slot(&slot, fanatec_hid.slots_cache.clone());
+                                            last_msg = Some(format!("Fanatec {} · {label} saved ✓", slot.label));
+                                            fanatec_updated = true;
+                                        }
+                                        _ => {
+                                            if let Some(b) = &fanatec_bridge {
+                                                match b.apply_write(&cmd) {
+                                                    Ok(m) => last_msg = Some(m),
+                                                    Err(e) => last_msg = Some(e),
+                                                }
+                                                let saved_slots = cached_fanatec.slots.clone();
+                                                cached_fanatec = b.snapshot();
+                                                cached_fanatec.slots = saved_slots;
+                                                fanatec_updated = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                FanatecWriteCmd::CopySlot { from_slot, to_slot } => {
+                                    #[cfg(windows)]
+                                    match fanatec_hid.copy_slot(*from_slot, *to_slot) {
+                                        Ok(slot) => {
+                                            cached_fanatec.apply_hid_slot(&slot, fanatec_hid.slots_cache.clone());
+                                            last_msg = Some(format!(
+                                                "Copied {} → {} (FF {}% · BRF {}% · NDP {}%) ✓",
+                                                crate::backend::fanatec_hid_tuning::slot_index_to_label(*from_slot),
+                                                slot.label,
+                                                slot.ff,
+                                                slot.brf,
+                                                slot.ndp
+                                            ));
+                                            fanatec_updated = true;
+                                        }
+                                        Err(e) => last_msg = Some(e),
+                                    }
+                                }
                                 FanatecWriteCmd::SetParam { offset, value, label, .. } => {
                                     #[cfg(windows)]
                                     let hid_res = if fanatec_hid.is_available() {
-                                        Some(fanatec_hid.write_param_by_sdk_offset(*offset, *value, label))
+                                        let cur_idx = cached_fanatec.setup_index.clamp(1, 6);
+                                        Some(fanatec_hid.write_slot_param(cur_idx, *offset, *value, label))
                                     } else {
                                         None
                                     };
@@ -503,7 +552,8 @@ impl AppBackend {
                                 FanatecWriteCmd::SetRawByte { offset, value, label } => {
                                     #[cfg(windows)]
                                     let hid_res = if fanatec_hid.is_available() {
-                                        Some(fanatec_hid.write_param_by_sdk_offset(*offset, *value as i32, label))
+                                        let cur_idx = cached_fanatec.setup_index.clamp(1, 6);
+                                        Some(fanatec_hid.write_slot_param(cur_idx, *offset, *value as i32, label))
                                     } else {
                                         None
                                     };
@@ -820,6 +870,31 @@ impl AppBackend {
         self.fanatec_write_queue
             .write()
             .push(FanatecWriteCmd::ScanAllSlots);
+    }
+
+    pub fn request_fanatec_slot_param(
+        &self,
+        slot_index: u8,
+        param_id: Option<i32>,
+        offset: usize,
+        value: i32,
+        label: &str,
+    ) {
+        self.fanatec_write_queue
+            .write()
+            .push(FanatecWriteCmd::SetSlotParam {
+                slot_index,
+                param_id,
+                offset,
+                value,
+                label: label.to_string(),
+            });
+    }
+
+    pub fn request_fanatec_copy_slot(&self, from_slot: u8, to_slot: u8) {
+        self.fanatec_write_queue
+            .write()
+            .push(FanatecWriteCmd::CopySlot { from_slot, to_slot });
     }
 
     pub fn request_audio_device(&self, dev: Option<String>) {

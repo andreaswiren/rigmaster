@@ -520,14 +520,13 @@ pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
             .cursor_pointer()
             .child("−")
             .on_click(cx.listener(move |this, _, _, cx| {
-                if !viewing_active {
-                    this.backend.request_fanatec_select_slot(viewed_slot_idx);
-                }
-                if let Some(pid) = param_id {
-                    this.backend.request_fanatec_param(pid, offset, dec_val, code);
-                } else {
-                    this.backend.request_fanatec_raw(offset, dec_val as u8, code);
-                }
+                this.backend.request_fanatec_slot_param(
+                    viewed_slot_idx,
+                    param_id,
+                    offset,
+                    dec_val,
+                    code,
+                );
                 cx.notify();
             }));
 
@@ -549,14 +548,13 @@ pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
             .cursor_pointer()
             .child("+")
             .on_click(cx.listener(move |this, _, _, cx| {
-                if !viewing_active {
-                    this.backend.request_fanatec_select_slot(viewed_slot_idx);
-                }
-                if let Some(pid) = param_id {
-                    this.backend.request_fanatec_param(pid, offset, inc_val, code);
-                } else {
-                    this.backend.request_fanatec_raw(offset, inc_val as u8, code);
-                }
+                this.backend.request_fanatec_slot_param(
+                    viewed_slot_idx,
+                    param_id,
+                    offset,
+                    inc_val,
+                    code,
+                );
                 cx.notify();
             }));
 
@@ -653,6 +651,65 @@ pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
         .child(param_tile("bil", "BIL", "Btn Illum", if v_bil == 0 { "ON".into() } else { "OFF".into() }, T::text_sec(), Some(0x15), 21, 1, 0, cx))
         .child(param_tile("rot", "ROT", "Disp Rot", if v_rot == 0 { "ON".into() } else { "OFF".into() }, T::text_sec(), Some(0x16), 22, 1, 0, cx));
 
+    // Quick Copy-Slot Action Bar: copy viewed slot's 20 settings into any target slot S_1..S_5
+    let mut copy_bar = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .px(px(7.0))
+        .py(px(4.0))
+        .rounded(px(5.0))
+        .bg(T::elevated())
+        .border_1()
+        .border_color(T::border())
+        .child(
+            div()
+                .text_size(px(9.5))
+                .text_color(T::text_sec())
+                .child(format!(
+                    "Editing {viewed_label} directly via HID · Use − / + on any setting to write to base"
+                )),
+        );
+    let mut copy_btns = div()
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .child(
+            div()
+                .text_size(px(9.5))
+                .text_color(T::muted())
+                .child(format!("Copy {viewed_label} →")),
+        );
+    for dst_idx in 1u8..=5 {
+        if dst_idx == viewed_slot_idx {
+            continue;
+        }
+        let dst_lbl = crate::backend::fanatec_hid_tuning::slot_index_to_label(dst_idx);
+        copy_btns = copy_btns.child(
+            div()
+                .id(SharedString::from(format!("ft-copy-{viewed_slot_idx}-to-{dst_idx}")))
+                .px(px(6.0))
+                .py(px(1.5))
+                .rounded(px(3.5))
+                .bg(T::surface())
+                .border_1()
+                .border_color(T::border())
+                .hover(|s| s.bg(T::accent_bg()).border_color(T::accent()))
+                .text_size(px(9.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(T::text())
+                .cursor_pointer()
+                .child(dst_lbl)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.selected_fanatec_slot = Some(dst_idx);
+                    this.backend.request_fanatec_copy_slot(viewed_slot_idx, dst_idx);
+                    cx.notify();
+                })),
+        );
+    }
+    copy_bar = copy_bar.child(copy_btns);
+
     let fanatec_tuning_card = modular_card(
         &format!(
             "Fanatec Wheel Base — All 6 Setup Slots & 20 Settings (Viewing {viewed_label}{})",
@@ -700,8 +757,9 @@ pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
         div()
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(5.5))
             .child(slots_bar)
+            .child(copy_bar)
             .child(tuning_row1)
             .child(tuning_row2)
             .child(tuning_row3)
