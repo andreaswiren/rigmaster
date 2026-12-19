@@ -399,30 +399,50 @@ impl FanatecBridge {
 
             let mut raw = [0u8; 64];
             if (self.tuning_get)(raw.as_mut_ptr()) == 0 {
-                snap.setup_index = raw[0];
-                snap.sen = if raw[1] >= 253 { 0 } else { (raw[1] as u16) * 10 };
-                snap.ff = raw[2];
-                snap.sho = raw[3];
-                snap.bli = raw[4];
-                snap.ffs = raw[5];
-                snap.dri = raw[7] as i8;
-                snap.for_val = raw[8];
-                snap.spr = raw[9];
-                snap.dpr = raw[10];
-                snap.ndp = raw[11];
-                snap.nfr = raw[12];
-                snap.brf = raw[13];
-                snap.fei = raw[15];
-                snap.mps = raw[16];
-                snap.apm = raw[17];
-                snap.int_val = raw[18];
-                snap.nin = raw[19];
-                snap.ful = raw[20];
-                snap.bil = raw[21];
-                snap.rot = raw[22];
+                Self::apply_raw_tuning(&mut snap, &raw);
             }
         }
         snap
+    }
+
+    /// Lightweight ~6Hz tuning-only poll (zero registry/file I/O) for instant OSD feedback
+    /// when adjusting settings directly on the Fanatec steering wheel tuning menu.
+    pub fn poll_tuning_into(&self, snap: &mut FanatecDeviceSnapshot) -> bool {
+        if !snap.connected {
+            return false;
+        }
+        unsafe {
+            let mut raw = [0u8; 64];
+            if (self.tuning_get)(raw.as_mut_ptr()) == 0 {
+                Self::apply_raw_tuning(snap, &raw);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn apply_raw_tuning(snap: &mut FanatecDeviceSnapshot, raw: &[u8; 64]) {
+        snap.setup_index = raw[0];
+        snap.sen = if raw[1] >= 253 { 0 } else { (raw[1] as u16) * 10 };
+        snap.ff = raw[2];
+        snap.sho = raw[3];
+        snap.bli = raw[4];
+        snap.ffs = raw[5];
+        snap.dri = raw[7] as i8;
+        snap.for_val = raw[8];
+        snap.spr = raw[9];
+        snap.dpr = raw[10];
+        snap.ndp = raw[11];
+        snap.nfr = raw[12];
+        snap.brf = raw[13];
+        snap.fei = raw[15];
+        snap.mps = raw[16];
+        snap.apm = raw[17];
+        snap.int_val = raw[18];
+        snap.nin = raw[19];
+        snap.ful = raw[20];
+        snap.bil = raw[21];
+        snap.rot = raw[22];
     }
 
     pub fn set_param(&self, param_id: i32, value: i32) -> Result<(), String> {

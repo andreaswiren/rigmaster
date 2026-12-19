@@ -6,6 +6,7 @@ use crate::backend::{
     headset_battery::HeadsetBatterySnapshot,
     marvin_ffb::MarvinComplianceSnapshot,
     nvidia_surround::DisplayComplianceReport,
+    osd_watcher::OsdNotification,
     paths,
     simhub::SimHubComplianceSnapshot,
     system_health::SystemHealthSnapshot,
@@ -122,6 +123,78 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OsdPosition {
+    TopCenter,
+    TopRight,
+    BottomCenter,
+}
+
+impl OsdPosition {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::TopCenter => "Top Center",
+            Self::TopRight => "Top Right",
+            Self::BottomCenter => "Bottom Center",
+        }
+    }
+
+    pub fn next(&self) -> Self {
+        match self {
+            Self::TopCenter => Self::TopRight,
+            Self::TopRight => Self::BottomCenter,
+            Self::BottomCenter => Self::TopCenter,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OsdSettings {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub show_fanatec: bool,
+    #[serde(default = "default_true")]
+    pub show_volume: bool,
+    #[serde(default = "default_osd_pos")]
+    pub position: OsdPosition,
+    #[serde(default = "default_osd_duration")]
+    pub duration_ms: u64,
+    #[serde(default = "default_osd_opacity")]
+    pub opacity: f32,
+}
+
+fn default_osd_pos() -> OsdPosition {
+    OsdPosition::TopCenter
+}
+
+fn default_osd_duration() -> u64 {
+    2400
+}
+
+fn default_osd_opacity() -> f32 {
+    0.86
+}
+
+impl Default for OsdSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            show_fanatec: true,
+            show_volume: true,
+            position: OsdPosition::TopCenter,
+            duration_ms: 2400,
+            opacity: 0.86,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct OsdState {
+    pub seq: u64,
+    pub current: Option<OsdNotification>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PersistedSettings {
     pub active_display_profile: Option<String>,
@@ -129,6 +202,8 @@ pub struct PersistedSettings {
     #[serde(default)]
     pub wheel_mouse: WheelMouseConfig,
     pub overlay: OverlaySettings,
+    #[serde(default)]
+    pub osd: OsdSettings,
     pub cockpit_cards_visible: Vec<String>,
     #[serde(default = "default_true")]
     pub start_minimized: bool,
@@ -145,6 +220,7 @@ impl Default for PersistedSettings {
             handbrake: MozaHandbrakeConfig::default(),
             wheel_mouse: WheelMouseConfig::default(),
             overlay: OverlaySettings::default(),
+            osd: OsdSettings::default(),
             cockpit_cards_visible: vec![
                 "health".into(),
                 "surround".into(),
@@ -210,6 +286,7 @@ impl SharedSnapshot {
 pub struct AppBackend {
     pub snapshot: Arc<RwLock<SharedSnapshot>>,
     pub settings: Arc<RwLock<PersistedSettings>>,
+    pub osd_state: Arc<RwLock<OsdState>>,
     pub audio_device_request: Arc<RwLock<Option<Option<String>>>>,
     pub recalibrate_hw_flag: Arc<RwLock<bool>>,
     pub reset_tested_btns_flag: Arc<RwLock<bool>>,
@@ -227,6 +304,7 @@ impl AppBackend {
         }
         let settings = Arc::new(RwLock::new(loaded));
         let snapshot = Arc::new(RwLock::new(SharedSnapshot::default()));
+        let osd_state = Arc::new(RwLock::new(OsdState::default()));
         let audio_device_request = Arc::new(RwLock::new(None));
         let recalibrate_hw_flag = Arc::new(RwLock::new(false));
         let reset_tested_btns_flag = Arc::new(RwLock::new(false));
@@ -236,6 +314,7 @@ impl AppBackend {
         let backend = Self {
             snapshot: snapshot.clone(),
             settings: settings.clone(),
+            osd_state: osd_state.clone(),
             audio_device_request: audio_device_request.clone(),
             recalibrate_hw_flag: recalibrate_hw_flag.clone(),
             reset_tested_btns_flag: reset_tested_btns_flag.clone(),
@@ -247,6 +326,7 @@ impl AppBackend {
         {
             let snap = snapshot.clone();
             let sets = settings.clone();
+            let osd_st = osd_state.clone();
             let dev_req = audio_device_request.clone();
             let recal_flag = recalibrate_hw_flag.clone();
             let reset_btns = reset_tested_btns_flag.clone();
@@ -281,6 +361,8 @@ impl AppBackend {
                         let mut q = f_writes.write();
                         std::mem::take(&mut *q)
                     };
+                    let prev_fanatec = cached_fanatec.clone();
+                    let mut fanatec_updated = false;
                     if !pending_writes.is_empty() {
                         if let Some(b) = &fanatec_bridge {
                             let mut last_msg: Option<String> = None;
@@ -291,6 +373,7 @@ impl AppBackend {
                                 }
                             }
                             cached_fanatec = b.snapshot();
+                            fanatec_updated = true;
                             if let Some(msg) = last_msg {
                                 snap.write().last_toast = Some(msg);
                             }
@@ -300,6 +383,29 @@ impl AppBackend {
                     } else if tick % 60 == 0 {
                         if let Some(b) = &fanatec_bridge {
                             cached_fanatec = b.snapshot();
+                            fanatec_updated = true;
+                        }
+                    } else if tick % 5 == 0 {
+                        if let Some(b) = &fanatec_bridge {
+                            if b.poll_tuning_into(&mut cached_fanatec) {
+                                fanatec_updated = true;
+                            }
+                        }
+                    }
+
+                    if fanatec_updated {
+                        let osd_cfg = sets.read().osd.clone();
+                        if osd_cfg.enabled && osd_cfg.show_fanatec {
+                            if let Some(mut notif) = crate::backend::osd_watcher::diff_fanatec_tuning(
+                                &prev_fanatec,
+                                &cached_fanatec,
+                                osd_cfg.duration_ms,
+                            ) {
+                                let mut st = osd_st.write();
+                                st.seq = st.seq.wrapping_add(1);
+                                notif.id = st.seq;
+                                st.current = Some(notif);
+                            }
                         }
                     }
 
@@ -405,7 +511,64 @@ impl AppBackend {
             });
         }
 
+        // Dedicated 100ms Windows Core Audio volume & device switch OSD watcher
+        #[cfg(windows)]
+        {
+            let sets = settings.clone();
+            let osd_st = osd_state.clone();
+            std::thread::spawn(move || {
+                let mut watcher = crate::backend::osd_watcher::VolumeDeviceWatcher::new();
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    let osd_cfg = sets.read().osd.clone();
+                    if let Some(mut notif) = watcher.poll(osd_cfg.duration_ms) {
+                        if osd_cfg.enabled && osd_cfg.show_volume {
+                            let mut st = osd_st.write();
+                            st.seq = st.seq.wrapping_add(1);
+                            notif.id = st.seq;
+                            st.current = Some(notif);
+                        }
+                    }
+                }
+            });
+        }
+
         backend
+    }
+
+    pub fn push_osd(&self, mut notif: OsdNotification) {
+        let mut st = self.osd_state.write();
+        st.seq = st.seq.wrapping_add(1);
+        notif.id = st.seq;
+        st.current = Some(notif);
+    }
+
+    /// Returns `(notification, fade_alpha_0_to_1)` while the OSD should remain visible,
+    /// or `None` once its duration + 350ms fade-out has elapsed.
+    pub fn active_osd(&self) -> Option<(OsdNotification, f32)> {
+        let notif = self.osd_state.read().current.clone()?;
+        let elapsed_ms = notif.created_at.elapsed().as_millis() as u64;
+        let hold_ms = notif.duration_ms.max(800);
+        let fade_ms = 350u64;
+        if elapsed_ms <= hold_ms {
+            Some((notif, 1.0))
+        } else if elapsed_ms < hold_ms + fade_ms {
+            let rem = (hold_ms + fade_ms - elapsed_ms) as f32 / fade_ms as f32;
+            Some((notif, rem.clamp(0.0, 1.0)))
+        } else {
+            None
+        }
+    }
+
+    pub fn trigger_test_fanatec_osd(&self) {
+        let dur = self.settings.read().osd.duration_ms;
+        self.push_osd(OsdNotification::sample_fanatec(dur));
+    }
+
+    pub fn trigger_test_volume_osd(&self) {
+        let dur = self.settings.read().osd.duration_ms;
+        let dev = self.snapshot.read().audio_meter.device_name.clone();
+        self.push_osd(OsdNotification::sample_volume(&dev, dur));
     }
 
     pub fn set_toast(&self, msg: impl Into<String>) {

@@ -5,6 +5,7 @@ pub mod dashboard;
 pub mod displays_view;
 pub mod hardware_assets;
 pub mod hardware_view;
+pub mod osd_popup;
 pub mod settings_view;
 pub mod sound_overlay;
 pub mod timeline_view;

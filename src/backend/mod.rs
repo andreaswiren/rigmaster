@@ -7,6 +7,7 @@ pub mod hardware_inputs;
 pub mod headset_battery;
 pub mod marvin_ffb;
 pub mod nvidia_surround;
+pub mod osd_watcher;
 pub mod paths;
 pub mod simhub;
 pub mod system_health;

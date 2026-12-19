@@ -1,6 +1,7 @@
 use crate::backend::{autostart, config_timeline, marvin_ffb, nvidia_surround, system_health, tray};
 use crate::state::{ActiveWorkspace, AppBackend};
 use crate::theme::PitwallTheme as T;
+use crate::ui::osd_popup::OsdPopupView;
 use crate::ui::sound_overlay::SoundOverlayView;
 use crate::ui::{
     audio_view, compliance_view, dashboard, displays_view, hardware_view, pill_btn,
@@ -29,6 +30,8 @@ pub struct RigmasterShell {
     pub hardware_tab: u8, // 0 = Live Inputs & HID, 1 = 5-Brand Catalog & Profiles
     pub catalog_brand_idx: usize,
     overlay_window: Option<AnyWindowHandle>,
+    osd_window: Option<AnyWindowHandle>,
+    osd_opening: bool,
 }
 
 impl RigmasterShell {
@@ -95,6 +98,7 @@ impl RigmasterShell {
                             tray::TrayCommand::Quit => std::process::exit(0),
                         }
                     }
+                    shell.sync_osd_popup(cx);
                     cx.notify();
                 })
                 .is_ok();
@@ -119,6 +123,40 @@ impl RigmasterShell {
             hardware_tab: 0,
             catalog_brand_idx: 0,
             overlay_window: None,
+            osd_window: None,
+            osd_opening: false,
+        }
+    }
+
+    pub fn sync_osd_popup(&mut self, cx: &mut Context<Self>) {
+        let active = self.backend.active_osd().is_some();
+        if active {
+            if self.osd_window.is_none() && !self.osd_opening {
+                self.osd_opening = true;
+                let backend = self.backend.clone();
+                let task = OsdPopupView::open_window(backend, cx);
+                cx.spawn(async move |this, cx| {
+                    let res = task.await;
+                    let _ = this.update(cx, |shell, cx| {
+                        shell.osd_opening = false;
+                        if let Ok(handle) = res {
+                            // If it already expired while opening, close immediately
+                            if shell.backend.active_osd().is_some() {
+                                shell.osd_window = Some(handle);
+                            } else {
+                                let _ = handle.update(cx, |_, window, _| {
+                                    window.remove_window();
+                                });
+                            }
+                        }
+                    });
+                })
+                .detach();
+            }
+        } else if let Some(handle) = self.osd_window.take() {
+            let _ = handle.update(cx, |_, window, _| {
+                window.remove_window();
+            });
         }
     }
 
@@ -240,7 +278,7 @@ impl Render for RigmasterShell {
                             .bg(T::elevated())
                             .text_size(px(10.0))
                             .text_color(T::text_sec())
-                            .child("v2.8 · Rust GPUI"),
+                            .child("v2.9 · Rust GPUI"),
                     ),
             )
             .child(

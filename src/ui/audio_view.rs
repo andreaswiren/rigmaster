@@ -7,7 +7,10 @@ use gpui_kit::*;
 
 pub fn render_audio(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) -> Div {
     let snap = shell.backend.snapshot.read().clone();
-    let overlay = shell.backend.settings.read().overlay.clone();
+    let (overlay, osd) = {
+        let s = shell.backend.settings.read();
+        (s.overlay.clone(), s.osd.clone())
+    };
     let sonar = &snap.sonar;
     let meter = &snap.audio_meter;
     let simhub = &snap.simhub;
@@ -400,6 +403,22 @@ pub fn render_audio(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) ->
                                     let mut s = this.backend.settings.write();
                                     s.overlay.show_health = !s.overlay.show_health;
                                     s.save();
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            pill_btn("aud-osd-toggle", if osd.enabled { "✓ Live OSD Popups" } else { "Live OSD Popups" }, osd.enabled)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let mut s = this.backend.settings.write();
+                                    s.osd.enabled = !s.osd.enabled;
+                                    s.save();
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            pill_btn("aud-osd-test", "🔔 Test Volume OSD", false)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.backend.trigger_test_volume_osd();
                                     cx.notify();
                                 })),
                         ),

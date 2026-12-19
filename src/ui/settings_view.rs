@@ -177,6 +177,121 @@ pub fn render_settings(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
             ),
     );
 
+    let osd_card = modular_card(
+        "Live Change Notification Popup (OSD Overlay)",
+        shell.edit_layout,
+        status_pill(sets.osd.enabled, "OSD ACTIVE", "DISABLED"),
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(setting_toggle_row(
+                "set-osd-enabled",
+                "Show compact transparent OSD popup on changes",
+                "Click-through & non-focus-stealing popup above borderless games (works even when minimized to tray)",
+                sets.osd.enabled,
+                cx.listener(|this, _, _, cx| {
+                    let mut s = this.backend.settings.write();
+                    s.osd.enabled = !s.osd.enabled;
+                    s.save();
+                    cx.notify();
+                }),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.0))
+                    .child(div().flex_1().child(setting_toggle_row(
+                        "set-osd-fanatec",
+                        "Fanatec Tuning Changes",
+                        "Pop up when FF, BRF, NDP, SEN, preset slot, etc. change",
+                        sets.osd.show_fanatec,
+                        cx.listener(|this, _, _, cx| {
+                            let mut s = this.backend.settings.write();
+                            s.osd.show_fanatec = !s.osd.show_fanatec;
+                            s.save();
+                            cx.notify();
+                        }),
+                    )))
+                    .child(div().flex_1().child(setting_toggle_row(
+                        "set-osd-volume",
+                        "Volume & Audio Device Changes",
+                        "Shows exact changed Windows / Sonar device, % level & mute state",
+                        sets.osd.show_volume,
+                        cx.listener(|this, _, _, cx| {
+                            let mut s = this.backend.settings.write();
+                            s.osd.show_volume = !s.osd.show_volume;
+                            s.save();
+                            cx.notify();
+                        }),
+                    ))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                pill_btn(
+                                    "set-osd-pos",
+                                    format!("Position: {}", sets.osd.position.label()),
+                                    false,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let mut s = this.backend.settings.write();
+                                    s.osd.position = s.osd.position.next();
+                                    s.save();
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                pill_btn(
+                                    "set-osd-dur",
+                                    format!("Hold: {:.1}s", sets.osd.duration_ms as f32 / 1000.0),
+                                    false,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let mut s = this.backend.settings.write();
+                                    s.osd.duration_ms = match s.osd.duration_ms {
+                                        d if d < 2000 => 2400,
+                                        d if d < 3500 => 4000,
+                                        _ => 1500,
+                                    };
+                                    s.save();
+                                    cx.notify();
+                                })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                pill_btn("set-osd-test-fan", "◎ Test Fanatec Popup", false)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.backend.trigger_test_fanatec_osd();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                pill_btn("set-osd-test-vol", "♪ Test Volume Popup", true)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.backend.trigger_test_volume_osd();
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            ),
+    );
+
     let data_dir = paths::app_data_dir().to_string_lossy().to_string();
     let marvin_path = snap
         .marvin
@@ -193,7 +308,7 @@ pub fn render_settings(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
     let paths_card = modular_card(
         "Detected Paths, Storage & Diagnostics",
         shell.edit_layout,
-        div().text_size(px(10.5)).text_color(T::muted()).child("v2.3.0 · Rust GPUI"),
+        div().text_size(px(10.5)).text_color(T::muted()).child("v2.9.0 · Rust GPUI"),
         div()
             .flex()
             .flex_col()
@@ -248,6 +363,7 @@ pub fn render_settings(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                 .child(div().flex_1().child(startup_card))
                 .child(div().flex_1().child(overlay_card)),
         )
+        .child(osd_card)
         .child(paths_card)
 }
 

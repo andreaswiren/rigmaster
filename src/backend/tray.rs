@@ -18,6 +18,10 @@ pub fn register_main_hwnd(hwnd_raw: isize) {
     }
 }
 
+pub fn main_hwnd() -> isize {
+    MAIN_HWND.load(Ordering::Relaxed)
+}
+
 pub fn hide_main_window() {
     #[cfg(windows)]
     {
