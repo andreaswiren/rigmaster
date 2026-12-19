@@ -42,13 +42,17 @@ impl SoundOverlayView {
             ..Default::default()
         };
 
-        let task = gpui_kit::open_window(options, cx, move |_, cx| {
+        // Open directly via `cx.open_window` (skipping `gpui_base::Root` whose theme plugin
+        // paints an opaque `tokens.background` behind translucent views) so DirectComposition
+        // renders genuine per-pixel transparency over your sim/desktop!
+        let win = cx.open_window(options, move |window, cx| {
+            window.set_background_appearance(WindowBackgroundAppearance::Transparent);
             cx.new(|cx| SoundOverlayView::new(backend.clone(), cx))
         });
 
         cx.spawn(async move |_| {
-            let (handle, _) = task.await?;
-            Ok(handle)
+            let handle = win.await?;
+            Ok(handle.into())
         })
     }
 }
@@ -63,9 +67,14 @@ impl Render for SoundOverlayView {
         let sys = snap.system;
         let overlay = self.backend.settings.read().overlay.clone();
 
-        let alpha_byte = ((overlay.opacity.clamp(0.35, 1.0) * 255.0) as u32) & 0xFF;
-        let bg = rgba((0x11100Fu32 << 8) | alpha_byte);
-        let card_bg = rgba((0x191817u32 << 8) | alpha_byte.saturating_add(14).min(250));
+        let op = overlay.opacity.clamp(0.15, 1.0);
+        let alpha_bg = ((op * 235.0) as u32) & 0xFF;
+        let alpha_card = ((op * 210.0) as u32) & 0xFF;
+        let alpha_bar = ((op * 245.0).min(255.0) as u32) & 0xFF;
+        let bg = rgba((0x0E0D0Cu32 << 8) | alpha_bg);
+        let card_bg = rgba((0x181716u32 << 8) | alpha_card);
+        let header_bg = rgba((0x161514u32 << 8) | alpha_bar);
+        let sub_bg = rgba((0x121110u32 << 8) | alpha_card);
 
         let devices = meter.devices.clone();
         let cur_idx = devices
@@ -145,7 +154,7 @@ impl Render for SoundOverlayView {
         let mod_bar = div()
             .px(px(8.0))
             .py(px(5.0))
-            .bg(rgba(0x161513CC))
+            .bg(sub_bg)
             .border_b_1()
             .border_color(rgba(0xFFF8EB14))
             .flex()
@@ -698,7 +707,7 @@ impl Render for SoundOverlayView {
                 div()
                     .h(px(30.0))
                     .px(px(8.0))
-                    .bg(rgba(0x1C1B19DD))
+                    .bg(header_bg)
                     .border_b_1()
                     .border_color(rgba(0xFFF8EB1A))
                     .flex()
@@ -780,7 +789,7 @@ impl Render for SoundOverlayView {
                 div()
                     .h(px(26.0))
                     .px(px(10.0))
-                    .bg(rgba(0x161513CC))
+                    .bg(sub_bg)
                     .border_t_1()
                     .border_color(rgba(0xFFF8EB14))
                     .flex()
@@ -810,7 +819,7 @@ impl Render for SoundOverlayView {
                                     .child("−")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let mut s = this.backend.settings.write();
-                                        s.overlay.opacity = (s.overlay.opacity - 0.1).max(0.35);
+                                        s.overlay.opacity = (s.overlay.opacity - 0.1).max(0.15);
                                         s.save();
                                         cx.notify();
                                     })),
