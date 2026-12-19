@@ -2,11 +2,12 @@ use crate::backend::fanatec_hid_tuning::slot_index_to_label;
 use crate::backend::iracing_quickrace::scan_iracing_ai_presets;
 use crate::state::AppBackend;
 use crate::theme::PitwallTheme as T;
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::time::Duration;
 
-const OVERLAY_W: f32 = 368.0;
-const OVERLAY_H: f32 = 144.0;
+const OVERLAY_W: f32 = 432.0;
+const OVERLAY_H: f32 = 212.0;
 
 /// Compact, always-on-top, translucent floating "Game Launcher Overlay" that appears automatically
 /// when `iRacingUI.exe` (or another configured game launcher) is open — offering a 1-click / bound-button
@@ -115,7 +116,7 @@ fn apply_topmost_toolwindow() {
                         if GetWindowRect(hwnd, &mut r).is_ok() {
                             let w = r.right - r.left;
                             let h = r.bottom - r.top;
-                            if (300..=760).contains(&w) && (110..=300).contains(&h) {
+                            if (300..=780).contains(&w) && (110..=360).contains(&h) {
                                 let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
                                 let want = ex
                                     | (WS_EX_TOOLWINDOW.0 as isize)
@@ -172,6 +173,8 @@ impl Render for GameLauncherOverlayView {
             (p, s.brand.brand_name.clone())
         };
         let qr_status = self.backend.quick_race_status.read().clone();
+        let qr_rec = self.backend.quick_race_record.read().clone();
+        let is_rec = qr_rec.recording;
         let slot_lbl = slot_index_to_label(profile.default_dd2_slot);
         let preset_name = if profile.ai_preset_name.trim().is_empty() {
             "Single AI Race".to_string()
@@ -182,28 +185,148 @@ impl Render for GameLauncherOverlayView {
         let sim_id_prev = self.sim_id.clone();
         let sim_id_next = self.sim_id.clone();
         let sim_id_go = self.sim_id.clone();
+        let sim_id_rec = self.sim_id.clone();
+        let sim_id_add = self.sim_id.clone();
+        let sim_id_clr = self.sim_id.clone();
         let presets_prev = self.presets.clone();
         let presets_next = self.presets.clone();
+        let step_count = profile.custom_click_steps.len();
 
-        let status_line = if !qr_status.message.is_empty() {
+        let status_line = if qr_status.running {
+            qr_status.message.clone()
+        } else if is_rec {
+            qr_rec
+                .last_registered
+                .clone()
+                .unwrap_or_else(|| "Listening… Click buttons in iRacing UI (Esc to stop)".into())
+        } else if let Some(reg) = &qr_rec.last_registered {
+            reg.clone()
+        } else if !qr_status.message.is_empty() {
             qr_status.message.clone()
         } else if let Some(b) = &bind_badge {
             format!("Press {b} or click Quick AI Race to launch")
         } else {
-            "Click Quick AI Race (bind a wheel button in Settings → Game Profiles)".into()
+            "Click ● Record to capture clicks in one go, or ⚡ Quick AI Race".into()
         };
+
+        // Build visible horizontal row of recorded Quick Race steps right inside the overlay dialog
+        let mut steps_strip = div().flex().flex_wrap().items_center().gap(px(4.0));
+        if profile.custom_click_steps.is_empty() {
+            steps_strip = steps_strip.child(
+                div()
+                    .font_family("Consolas")
+                    .text_size(px(9.5))
+                    .text_color(if is_rec { T::warn() } else { T::muted() })
+                    .child(if is_rec {
+                        "● Waiting for 1st click inside iRacing UI…"
+                    } else {
+                        "Auto UI mode · Click ● Record to capture your iRacing clicks in one row"
+                    }),
+            );
+        } else {
+            for (idx, step) in profile.custom_click_steps.iter().enumerate() {
+                if idx > 0 {
+                    steps_strip = steps_strip.child(
+                        div()
+                            .text_size(px(9.0))
+                            .text_color(T::muted())
+                            .child("→"),
+                    );
+                }
+                let is_newest = is_rec && idx + 1 == step_count;
+                let sid_del = self.sim_id.clone();
+                let short_lbl = if step.label.chars().count() > 16 {
+                    let s: String = step.label.chars().take(15).collect();
+                    format!("{s}…")
+                } else {
+                    step.label.clone()
+                };
+                steps_strip = steps_strip.child(
+                    div()
+                        .px(px(5.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .bg(if is_newest {
+                            T::accent_bg()
+                        } else {
+                            T::surface()
+                        })
+                        .border_1()
+                        .border_color(if is_newest {
+                            T::accent()
+                        } else {
+                            T::border()
+                        })
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .font_family("Consolas")
+                                .text_size(px(9.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(if is_newest { T::accent() } else { T::cyan() })
+                                .child(format!("#{}", idx + 1)),
+                        )
+                        .child(
+                            div()
+                                .font_family("Consolas")
+                                .text_size(px(9.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(T::text())
+                                .child(short_lbl),
+                        )
+                        .child(
+                            div()
+                                .font_family("Consolas")
+                                .text_size(px(8.5))
+                                .text_color(T::muted())
+                                .child(format!(
+                                    "({:.0}%,{:.0}%)",
+                                    step.rel_x * 100.0,
+                                    step.rel_y * 100.0
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("glo-step-del-{idx}")))
+                                .px(px(2.0))
+                                .rounded(px(2.0))
+                                .hover(|s| s.bg(rgba(0xEF4444AA)).text_color(rgb(0xFFFFFF)))
+                                .text_size(px(9.0))
+                                .text_color(T::muted())
+                                .cursor_pointer()
+                                .child("×")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let mut s = this.backend.settings.write();
+                                    if let Some(p) = s.game_profiles.get_mut(&sid_del) {
+                                        if idx < p.custom_click_steps.len() {
+                                            p.custom_click_steps.remove(idx);
+                                        }
+                                    }
+                                    s.save();
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
+        }
 
         div()
             .id("game-launcher-overlay-root")
             .size_full()
             .bg(bg)
             .border_1()
-            .border_color(T::accent_border())
+            .border_color(if is_rec {
+                rgb(0xEF4444)
+            } else {
+                T::accent_border()
+            })
             .rounded(px(11.0))
             .overflow_hidden()
             .flex()
             .flex_col()
-            // Draggable micro-header separated from Close button
+            // Draggable micro-header separated from Record + Close buttons
             .child(
                 div()
                     .h(px(30.0))
@@ -225,13 +348,21 @@ impl Render for GameLauncherOverlayView {
                             .items_center()
                             .gap(px(6.0))
                             .window_control_area(WindowControlArea::Drag)
-                            .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(T::accent()))
+                            .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(if is_rec {
+                                rgb(0xEF4444)
+                            } else {
+                                T::accent()
+                            }))
                             .child(
                                 div()
                                     .text_size(px(10.5))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(T::text())
-                                    .child(format!("{brand_name} · iRACING LAUNCHER")),
+                                    .child(if is_rec {
+                                        "● RECORDING QUICK RACE STEPS".into()
+                                    } else {
+                                        format!("{brand_name} · iRACING LAUNCHER")
+                                    }),
                             )
                             .child(
                                 div()
@@ -248,31 +379,80 @@ impl Render for GameLauncherOverlayView {
                     )
                     .child(
                         div()
-                            .id("glo-close-btn")
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .hover(|s| s.bg(rgba(0xEF4444AA)).text_color(rgb(0xFFFFFF)))
-                            .text_size(px(11.5))
-                            .text_color(T::text())
-                            .cursor_pointer()
-                            .child("✕")
-                            .on_click(cx.listener(|this, _, window, _| {
-                                this.backend.dismiss_launcher_overlay();
-                                window.remove_window();
-                            })),
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .id("glo-rec-btn")
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(if is_rec {
+                                        rgb(0xDC2626)
+                                    } else {
+                                        T::surface()
+                                    })
+                                    .border_1()
+                                    .border_color(if is_rec {
+                                        rgb(0xEF4444)
+                                    } else {
+                                        T::border_strong()
+                                    })
+                                    .hover(|s| {
+                                        s.bg(if is_rec {
+                                            rgb(0xEF4444)
+                                        } else {
+                                            T::hover()
+                                        })
+                                    })
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(if is_rec {
+                                        rgb(0xFFFFFF)
+                                    } else {
+                                        T::text()
+                                    })
+                                    .cursor_pointer()
+                                    .child(if is_rec { "■ Stop" } else { "● Record" })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.backend.quick_race_record.read().recording {
+                                            this.backend.stop_quick_race_recording();
+                                        } else {
+                                            this.backend
+                                                .start_quick_race_recording(&sim_id_rec, true);
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("glo-close-btn")
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .hover(|s| s.bg(rgba(0xEF4444AA)).text_color(rgb(0xFFFFFF)))
+                                    .text_size(px(11.5))
+                                    .text_color(T::text())
+                                    .cursor_pointer()
+                                    .child("✕")
+                                    .on_click(cx.listener(|this, _, window, _| {
+                                        this.backend.dismiss_launcher_overlay();
+                                        window.remove_window();
+                                    })),
+                            ),
                     ),
             )
-            // Body: AI Preset Switcher + Big Quick AI Race CTA + Live Status
+            // Body: AI Preset Switcher + Quick AI Race CTA + Visible Recorded Steps Strip + Live Feedback
             .child(
                 div()
                     .flex_1()
                     .px(px(10.0))
-                    .py(px(8.0))
+                    .py(px(7.0))
                     .flex()
                     .flex_col()
                     .justify_between()
-                    .gap(px(6.0))
+                    .gap(px(5.0))
                     // Row 1: AI Preset selector + Quick Race Trigger Button
                     .child(
                         div()
@@ -319,7 +499,7 @@ impl Render for GameLauncherOverlayView {
                                     )
                                     .child(
                                         div()
-                                            .max_w(px(142.0))
+                                            .max_w(px(152.0))
                                             .overflow_hidden()
                                             .whitespace_nowrap()
                                             .text_size(px(10.5))
@@ -359,7 +539,7 @@ impl Render for GameLauncherOverlayView {
                                     .id("glo-quick-race-btn")
                                     .flex_1()
                                     .px(px(10.0))
-                                    .py(px(6.5))
+                                    .py(px(6.0))
                                     .rounded(px(7.0))
                                     .bg(if qr_status.running {
                                         T::warn()
@@ -383,6 +563,9 @@ impl Render for GameLauncherOverlayView {
                                         "⚡ Quick AI Race".into()
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.backend.quick_race_record.read().recording {
+                                            this.backend.stop_quick_race_recording();
+                                        }
                                         if this.backend.quick_race_status.read().running {
                                             this.backend.cancel_quick_ai_race();
                                         } else {
@@ -392,7 +575,121 @@ impl Render for GameLauncherOverlayView {
                                     })),
                             ),
                     )
-                    // Row 2: Live status + macro mode pill
+                    // Row 2: Visible Recorded Quick Race Steps Sequence Box
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h(px(54.0))
+                            .px(px(7.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .bg(T::well())
+                            .border_1()
+                            .border_color(if is_rec {
+                                T::warn()
+                            } else {
+                                T::border()
+                            })
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .font_family("Consolas")
+                                            .text_size(px(9.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(if is_rec {
+                                                T::warn()
+                                            } else {
+                                                T::text_sec()
+                                            })
+                                            .child(if is_rec {
+                                                format!(
+                                                    "● CLICK iRACING UI IN ORDER ({step_count} captured · Esc stops)"
+                                                )
+                                            } else {
+                                                format!("QUICK RACE STEPS ({step_count})")
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .when(!is_rec && step_count > 0, |d| {
+                                                d.child(
+                                                    div()
+                                                        .id("glo-steps-add")
+                                                        .px(px(5.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(3.0))
+                                                        .bg(T::surface())
+                                                        .border_1()
+                                                        .border_color(T::border())
+                                                        .hover(|s| s.bg(T::hover()))
+                                                        .text_size(px(8.5))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(T::text_sec())
+                                                        .cursor_pointer()
+                                                        .child("+ Add")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.backend
+                                                                    .start_quick_race_recording(
+                                                                        &sim_id_add,
+                                                                        false,
+                                                                    );
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("glo-steps-clr")
+                                                        .px(px(5.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(3.0))
+                                                        .bg(T::surface())
+                                                        .border_1()
+                                                        .border_color(T::border())
+                                                        .hover(|s| s.bg(rgba(0xEF444466)))
+                                                        .text_size(px(8.5))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(T::muted())
+                                                        .cursor_pointer()
+                                                        .child("Clear")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                let mut s =
+                                                                    this.backend.settings.write();
+                                                                if let Some(p) = s
+                                                                    .game_profiles
+                                                                    .get_mut(&sim_id_clr)
+                                                                {
+                                                                    p.custom_click_steps.clear();
+                                                                }
+                                                                s.save();
+                                                                this.backend
+                                                                    .quick_race_record
+                                                                    .write()
+                                                                    .last_registered = None;
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .child(steps_strip),
+                    )
+                    // Row 3: Live click registration confirmation / status + mode pill
                     .child(
                         div()
                             .flex()
@@ -407,8 +704,17 @@ impl Render for GameLauncherOverlayView {
                                     .whitespace_nowrap()
                                     .font_family("Consolas")
                                     .text_size(px(9.5))
-                                    .text_color(if qr_status.running {
+                                    .font_weight(if is_rec || qr_rec.last_registered.is_some() {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if is_rec {
+                                        T::ok()
+                                    } else if qr_status.running {
                                         T::accent()
+                                    } else if qr_rec.last_registered.is_some() {
+                                        T::cyan()
                                     } else {
                                         T::muted()
                                     })
@@ -416,13 +722,28 @@ impl Render for GameLauncherOverlayView {
                             )
                             .child(
                                 div()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(if is_rec {
+                                        rgba(0xDC262644)
+                                    } else {
+                                        T::surface()
+                                    })
                                     .font_family("Consolas")
                                     .text_size(px(9.0))
-                                    .text_color(T::text_sec())
-                                    .child(if profile.custom_click_steps.is_empty() {
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(if is_rec {
+                                        rgb(0xFCA5A5)
+                                    } else {
+                                        T::text_sec()
+                                    })
+                                    .child(if is_rec {
+                                        "● REC".into()
+                                    } else if step_count == 0 {
                                         "Auto UI".into()
                                     } else {
-                                        format!("{} steps", profile.custom_click_steps.len())
+                                        format!("{step_count} steps")
                                     }),
                             ),
                     ),

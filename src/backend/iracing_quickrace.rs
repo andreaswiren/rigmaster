@@ -290,6 +290,270 @@ pub struct QuickRaceStatus {
     pub message: String,
 }
 
+/// Live state of continuous one-go Quick Race click sequence recording.
+#[derive(Clone, Debug, Default)]
+pub struct QuickRaceRecordState {
+    pub recording: bool,
+    pub sim_id: String,
+    pub last_registered: Option<String>,
+    pub recorded_count: usize,
+}
+
+/// Starts continuous one-go recording of left-clicks inside the `iRacingUI` window.
+/// Every click inside iRacing UI (excluding Rigmaster's own windows) is immediately:
+/// 1. Converted to resolution-independent `(rel_x, rel_y)` coordinates
+/// 2. Inspected via Windows UI Automation (`FromPoint`) to identify the clicked button/text label
+/// 3. Saved live into `settings.game_profiles[sim_id].custom_click_steps` so both the
+///    floating Game Launcher Overlay and Settings display each registered click instantaneously!
+/// Pressing `Esc` or calling `stop_flag.store(true)` ends recording cleanly.
+pub fn start_continuous_click_recording(
+    sim_id: String,
+    clear_existing: bool,
+    settings: Arc<RwLock<crate::state::PersistedSettings>>,
+    record_state: Arc<RwLock<QuickRaceRecordState>>,
+    stop_flag: Arc<AtomicBool>,
+    toast_snap: Arc<RwLock<crate::state::SharedSnapshot>>,
+) {
+    stop_flag.store(false, Ordering::Relaxed);
+    if clear_existing {
+        let mut s = settings.write();
+        if let Some(p) = s.game_profiles.get_mut(&sim_id) {
+            p.custom_click_steps.clear();
+        }
+        s.save();
+    }
+    let start_count = settings
+        .read()
+        .game_profiles
+        .get(&sim_id)
+        .map(|p| p.custom_click_steps.len())
+        .unwrap_or(0);
+    {
+        let mut rs = record_state.write();
+        rs.recording = true;
+        rs.sim_id = sim_id.clone();
+        rs.recorded_count = start_count;
+        rs.last_registered = Some("Listening… Click buttons inside iRacing UI (Esc to finish)".into());
+    }
+
+    std::thread::spawn(move || {
+        run_continuous_recorder_worker(
+            &sim_id,
+            &settings,
+            &record_state,
+            &stop_flag,
+            &toast_snap,
+        );
+        let final_cnt = settings
+            .read()
+            .game_profiles
+            .get(&sim_id)
+            .map(|p| p.custom_click_steps.len())
+            .unwrap_or(0);
+        {
+            let mut rs = record_state.write();
+            rs.recording = false;
+            rs.recorded_count = final_cnt;
+            if final_cnt > 0 {
+                rs.last_registered = Some(format!("Saved {final_cnt} Quick Race step(s) ✓"));
+            }
+        }
+        toast_snap.write().last_toast = Some(format!(
+            "Quick Race recording finished ({final_cnt} step(s) saved)"
+        ));
+    });
+}
+
+#[cfg(windows)]
+fn run_continuous_recorder_worker(
+    sim_id: &str,
+    settings: &Arc<RwLock<crate::state::PersistedSettings>>,
+    record_state: &Arc<RwLock<QuickRaceRecordState>>,
+    stop_flag: &Arc<AtomicBool>,
+    toast_snap: &Arc<RwLock<crate::state::SharedSnapshot>>,
+) {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::System::Threading::GetCurrentProcessId;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetCursorPos, GetWindowThreadProcessId, WindowFromPoint,
+    };
+
+    let my_pid = unsafe { GetCurrentProcessId() };
+    let mut prev_lbtn = unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 };
+    let mut last_click_at: Option<Instant> = None;
+    let started_at = Instant::now();
+
+    // Small 250ms grace so the initial click on "● Record Sequence" never registers
+    std::thread::sleep(std::time::Duration::from_millis(250));
+
+    while !stop_flag.load(Ordering::Relaxed) && started_at.elapsed().as_secs() < 120 {
+        // Esc stops recording cleanly
+        let esc_down = unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0 };
+        if esc_down {
+            break;
+        }
+
+        let lbtn_down = unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 };
+        let rising = lbtn_down && !prev_lbtn;
+        prev_lbtn = lbtn_down;
+
+        if rising {
+            let mut pt = POINT::default();
+            let got_pt = unsafe { GetCursorPos(&mut pt).is_ok() };
+            if got_pt {
+                // Ignore clicks on any Rigmaster window (main app or Game Launcher Overlay!)
+                let under_hwnd = unsafe { WindowFromPoint(pt) };
+                let mut hit_pid = 0u32;
+                if !under_hwnd.0.is_null() {
+                    unsafe {
+                        GetWindowThreadProcessId(under_hwnd, Some(&mut hit_pid));
+                    }
+                }
+                if hit_pid != my_pid {
+                    if let Some((left, top, w, h, _)) = find_iracing_ui_window_rect() {
+                        if pt.x >= left && pt.x <= left + w && pt.y >= top && pt.y <= top + h {
+                            let rx = ((pt.x - left) as f32 / w.max(1) as f32).clamp(0.0, 1.0);
+                            let ry = ((pt.y - top) as f32 / h.max(1) as f32).clamp(0.0, 1.0);
+
+                            // Measure actual timing from previous click to update previous step's wait delay
+                            let now = Instant::now();
+                            let measured_ms = last_click_at
+                                .map(|prev| (now.duration_since(prev).as_millis() as u64).clamp(450, 4500));
+                            last_click_at = Some(now);
+
+                            // 1. Register the click INSTANTLY (0ms latency — never misses rapid sequential clicks!)
+                            let step_num = {
+                                let mut s = settings.write();
+                                if let Some(p) = s.game_profiles.get_mut(sim_id) {
+                                    if let (Some(prev_step), Some(ms)) =
+                                        (p.custom_click_steps.last_mut(), measured_ms)
+                                    {
+                                        prev_step.delay_ms = ms;
+                                    }
+                                    let idx = p.custom_click_steps.len() + 1;
+                                    let fallback_lbl = format!("Step #{idx}");
+                                    p.custom_click_steps.push(QuickRaceClickStep {
+                                        label: fallback_lbl,
+                                        rel_x: rx,
+                                        rel_y: ry,
+                                        delay_ms: 900,
+                                    });
+                                    s.save();
+                                    idx
+                                } else {
+                                    0
+                                }
+                            };
+
+                            if step_num > 0 {
+                                let reg_msg = format!(
+                                    "✓ Registered #{step_num} ({:.0}%, {:.0}%)…",
+                                    rx * 100.0,
+                                    ry * 100.0
+                                );
+                                {
+                                    let mut rs = record_state.write();
+                                    rs.recorded_count = step_num;
+                                    rs.last_registered = Some(reg_msg.clone());
+                                }
+                                toast_snap.write().last_toast = Some(reg_msg);
+
+                                // 2. Enrich step label asynchronously via UI Automation FromPoint
+                                let sets_bg = settings.clone();
+                                let rs_bg = record_state.clone();
+                                let toast_bg = toast_snap.clone();
+                                let sid_bg = sim_id.to_string();
+                                let (px_x, px_y) = (pt.x, pt.y);
+                                std::thread::spawn(move || {
+                                    if let Some(el_name) = detect_clicked_element_name(px_x, px_y) {
+                                        let nice = truncate_step_label(&el_name);
+                                        let mut updated = false;
+                                        {
+                                            let mut s = sets_bg.write();
+                                            if let Some(p) = s.game_profiles.get_mut(&sid_bg) {
+                                                if let Some(st) = p.custom_click_steps.get_mut(step_num - 1) {
+                                                    if (st.rel_x - rx).abs() < 0.001 && (st.rel_y - ry).abs() < 0.001 {
+                                                        st.label = nice.clone();
+                                                        updated = true;
+                                                    }
+                                                }
+                                            }
+                                            if updated {
+                                                s.save();
+                                            }
+                                        }
+                                        if updated {
+                                            let nice_msg = format!(
+                                                "✓ #{step_num}: \"{nice}\" ({:.0}%, {:.0}%)",
+                                                rx * 100.0,
+                                                ry * 100.0
+                                            );
+                                            rs_bg.write().last_registered = Some(nice_msg.clone());
+                                            toast_bg.write().last_toast = Some(nice_msg);
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[cfg(not(windows))]
+fn run_continuous_recorder_worker(
+    _sim_id: &str,
+    _settings: &Arc<RwLock<crate::state::PersistedSettings>>,
+    _record_state: &Arc<RwLock<QuickRaceRecordState>>,
+    _stop_flag: &Arc<AtomicBool>,
+    _toast_snap: &Arc<RwLock<crate::state::AppSnapshot>>,
+) {
+}
+
+fn truncate_step_label(raw: &str) -> String {
+    let cleaned: String = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cleaned.chars().count() > 22 {
+        let mut s: String = cleaned.chars().take(21).collect();
+        s.push('…');
+        s
+    } else {
+        cleaned
+    }
+}
+
+/// Queries Windows UI Automation `AutomationElement.FromPoint` to discover the visible name
+/// of the clicked iRacing UI button/control so the overlay confirms exactly what was clicked.
+#[cfg(windows)]
+fn detect_clicked_element_name(x: i32, y: i32) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+    let cmd = format!(
+        "Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes; \
+         $el = [System.Windows.Automation.AutomationElement]::FromPoint((New-Object System.Windows.Point({x},{y}))); \
+         if ($el) {{ $n = $el.Current.Name; if (-not $n) {{ $p = [System.Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($el); if ($p) {{ $n = $p.Current.Name }} }}; if ($n) {{ Write-Output $n }} }}"
+    );
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &cmd])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if txt.is_empty() || txt.eq_ignore_ascii_case("iracing ui") || txt.eq_ignore_ascii_case("iracing") {
+        None
+    } else {
+        Some(txt)
+    }
+}
+
 /// Executes an iRacing Quick AI Race inside the running `iRacingUI.exe` window on a background
 /// worker thread (NEVER blocking GPUI!):
 /// - If the user recorded `custom_click_steps`, replays those exact resolution-independent `(rel_x, rel_y)` clicks.

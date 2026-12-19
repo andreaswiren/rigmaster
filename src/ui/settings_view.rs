@@ -1,8 +1,7 @@
 use crate::backend::autostart::{self, StartupMode};
 use crate::backend::fanatec_hid_tuning::slot_index_to_label;
 use crate::backend::iracing_quickrace::{
-    GameProfileConfig, QuickRaceClickStep, capture_cursor_relative_to_iracing,
-    detect_iracing_ui_exe, scan_iracing_ai_presets,
+    GameProfileConfig, detect_iracing_ui_exe, scan_iracing_ai_presets,
 };
 use crate::backend::rig_controller::{BigScreenMinimizeAction, RigControllerConfig, vk_name};
 use crate::backend::social_status::{DiscordStatus, SteamStatus};
@@ -14,6 +13,7 @@ use crate::ui::osd_popup;
 use crate::ui::{modular_card, pill_btn, status_pill};
 use gpui_kit::component::Sizable;
 use gpui_kit::component::input::Input;
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 pub fn render_settings(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) -> Div {
@@ -903,9 +903,132 @@ pub fn render_settings(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
         let sid_bind_key = sel_sim.clone();
         let sid_clr_key = sel_sim.clone();
         let sid_rec_step = sel_sim.clone();
+        let sid_add_step = sel_sim.clone();
+        let sid_test_step = sel_sim.clone();
         let sid_clr_step = sel_sim.clone();
         let sid_launch = sel_sim.clone();
         let step_count = prof.custom_click_steps.len();
+        let qr_rec = shell.backend.quick_race_record.read().clone();
+        let is_rec_this = qr_rec.recording && qr_rec.sim_id == sel_sim;
+
+        let mut recorded_steps_row = div().flex().flex_wrap().items_center().gap(px(5.0));
+        if prof.custom_click_steps.is_empty() {
+            recorded_steps_row = recorded_steps_row.child(
+                div()
+                    .font_family("Consolas")
+                    .text_size(px(10.0))
+                    .text_color(if is_rec_this { T::warn() } else { T::muted() })
+                    .child(if is_rec_this {
+                        "● Waiting for your 1st click inside iRacing UI… (click buttons in order, press Esc or ■ Stop when done)"
+                    } else {
+                        "No custom click steps recorded yet — currently using Auto UI Automation. Click ● Record Sequence to capture all clicks in one go."
+                    }),
+            );
+        } else {
+            for (idx, step) in prof.custom_click_steps.iter().enumerate() {
+                if idx > 0 {
+                    recorded_steps_row = recorded_steps_row.child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(T::muted())
+                            .child("→"),
+                    );
+                }
+                let sid_del = sel_sim.clone();
+                let is_newest = is_rec_this && idx + 1 == step_count;
+                let delay_s = step.delay_ms as f32 / 1000.0;
+                recorded_steps_row = recorded_steps_row.child(
+                    div()
+                        .px(px(7.0))
+                        .py(px(4.0))
+                        .rounded(px(6.0))
+                        .bg(if is_newest {
+                            T::accent_bg()
+                        } else {
+                            T::surface()
+                        })
+                        .border_1()
+                        .border_color(if is_newest {
+                            T::accent()
+                        } else {
+                            T::border_strong()
+                        })
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(999.0))
+                                .bg(if is_newest {
+                                    T::accent_cta()
+                                } else {
+                                    T::elevated()
+                                })
+                                .font_family("Consolas")
+                                .text_size(px(9.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(if is_newest {
+                                    T::cta_text()
+                                } else {
+                                    T::cyan()
+                                })
+                                .child(format!("#{}", idx + 1)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .font_family("Consolas")
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(T::text())
+                                        .child(step.label.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .font_family("Consolas")
+                                        .text_size(px(9.0))
+                                        .text_color(T::muted())
+                                        .child(format!(
+                                            "({:.0}%, {:.0}%) · wait {:.1}s",
+                                            step.rel_x * 100.0,
+                                            step.rel_y * 100.0,
+                                            delay_s
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("gp-step-del-{idx}")))
+                                .px(px(4.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .hover(|s| s.bg(rgba(0xEF4444AA)).text_color(rgb(0xFFFFFF)))
+                                .text_size(px(10.5))
+                                .text_color(T::muted())
+                                .cursor_pointer()
+                                .child("×")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let mut s = this.backend.settings.write();
+                                    if let Some(p) = s.game_profiles.get_mut(&sid_del) {
+                                        if idx < p.custom_click_steps.len() {
+                                            p.custom_click_steps.remove(idx);
+                                        }
+                                    }
+                                    s.save();
+                                    this.backend
+                                        .set_toast(format!("Removed Quick Race step #{}", idx + 1));
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
+        }
 
         modular_card(
             "Game Profiles, Native iRacing Launcher & Quick AI Race Bindings",
@@ -1279,100 +1402,159 @@ pub fn render_settings(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                                 )),
                         ),
                 )
-                // Optional Custom Click Macro Steps (for 100% deterministic iRacing UI clicks)
+                // Continuous One-Go Recorded Quick Race Click Sequence (visible in Settings + Launcher Overlay)
                 .child(
                     div()
                         .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .px(px(8.0))
-                        .py(px(6.0))
-                        .rounded(px(6.0))
+                        .flex_col()
+                        .gap(px(7.0))
+                        .p(px(9.0))
+                        .rounded(px(7.0))
                         .bg(T::well())
                         .border_1()
-                        .border_color(T::border())
-                        .child(
-                            div()
-                                .font_family("Consolas")
-                                .text_size(px(10.0))
-                                .text_color(T::text_sec())
-                                .child(if step_count == 0 {
-                                    "Quick AI Race Mode: Auto UI Automation (optional: record custom click steps on iRacing UI)".into()
-                                } else {
-                                    format!(
-                                        "Quick AI Race Mode: Custom Click Macro ({step_count} step(s) saved)"
-                                    )
-                                }),
-                        )
+                        .border_color(if is_rec_this {
+                            rgb(0xEF4444)
+                        } else {
+                            T::border()
+                        })
                         .child(
                             div()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
-                                .gap(px(5.0))
+                                .justify_between()
+                                .gap(px(8.0))
                                 .child(
-                                    pill_btn("gp-rec-step", "📍 Add Cursor Step (3s)", false)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let sets = this.backend.settings.clone();
-                                            let snap = this.backend.snapshot.clone();
-                                            let sid = sid_rec_step.clone();
-                                            this.backend.set_toast(
-                                                "Hover mouse over target button in iRacing UI — capturing in 3s…",
-                                            );
-                                            std::thread::spawn(move || {
-                                                std::thread::sleep(std::time::Duration::from_secs(3));
-                                                match capture_cursor_relative_to_iracing() {
-                                                    Ok((rx, ry)) => {
-                                                        let mut s = sets.write();
-                                                        let n = if let Some(p) =
-                                                            s.game_profiles.get_mut(&sid)
-                                                        {
-                                                            let idx = p.custom_click_steps.len() + 1;
-                                                            p.custom_click_steps.push(
-                                                                QuickRaceClickStep {
-                                                                    label: format!("Click #{idx}"),
-                                                                    rel_x: rx,
-                                                                    rel_y: ry,
-                                                                    delay_ms: 900,
-                                                                },
-                                                            );
-                                                            idx
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.0))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(if is_rec_this {
+                                                            rgb(0xFCA5A5)
                                                         } else {
-                                                            0
-                                                        };
-                                                        s.save();
-                                                        snap.write().last_toast = Some(format!(
-                                                            "Saved Quick Race click #{n} ({:.0}%, {:.0}%) ✓",
-                                                            rx * 100.0,
-                                                            ry * 100.0
-                                                        ));
+                                                            T::text()
+                                                        })
+                                                        .child(if is_rec_this {
+                                                            format!(
+                                                                "● RECORDING QUICK RACE SEQUENCE ({step_count} step(s) captured)"
+                                                            )
+                                                        } else if step_count == 0 {
+                                                            "Quick AI Race Click Sequence (Auto UI Automation)".into()
+                                                        } else {
+                                                            format!(
+                                                                "Quick AI Race Click Sequence ({step_count} recorded step(s))"
+                                                            )
+                                                        }),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family("Consolas")
+                                                .text_size(px(9.5))
+                                                .text_color(if is_rec_this {
+                                                    T::ok()
+                                                } else {
+                                                    T::text_sec()
+                                                })
+                                                .child(if let Some(reg) = &qr_rec.last_registered {
+                                                    if is_rec_this || qr_rec.sim_id == sel_sim {
+                                                        reg.clone()
+                                                    } else {
+                                                        "Click ● Record Sequence, then click each button in iRacing UI in order — every press shows up live here & in the Launcher Overlay.".into()
                                                     }
-                                                    Err(e) => {
-                                                        snap.write().last_toast = Some(e);
-                                                    }
-                                                }
-                                            });
-                                            cx.notify();
-                                        })),
+                                                } else {
+                                                    "Click ● Record Sequence, then click each button in iRacing UI in order — every press shows up live here & in the Launcher Overlay.".into()
+                                                }),
+                                        ),
                                 )
                                 .child(
-                                    pill_btn("gp-clear-steps", "Use Auto UI", false).on_click(
-                                        cx.listener(move |this, _, _, cx| {
-                                            let mut s = this.backend.settings.write();
-                                            if let Some(p) = s.game_profiles.get_mut(&sid_clr_step)
-                                            {
-                                                p.custom_click_steps.clear();
-                                            }
-                                            s.save();
-                                            this.backend.set_toast(
-                                                "Cleared custom click steps (using Auto UI Automation)",
-                                            );
-                                            cx.notify();
-                                        }),
-                                    ),
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(
+                                            pill_btn(
+                                                "gp-rec-step",
+                                                if is_rec_this {
+                                                    "■ Stop Recording (Esc)"
+                                                } else {
+                                                    "● Record Sequence"
+                                                },
+                                                true,
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if this.backend.quick_race_record.read().recording {
+                                                    this.backend.stop_quick_race_recording();
+                                                } else {
+                                                    this.backend.start_quick_race_recording(
+                                                        &sid_rec_step,
+                                                        true,
+                                                    );
+                                                }
+                                                cx.notify();
+                                            })),
+                                        )
+                                        .when(!is_rec_this && step_count > 0, |d| {
+                                            d.child(
+                                                pill_btn("gp-add-step", "+ Append Clicks", false)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.backend
+                                                                .start_quick_race_recording(
+                                                                    &sid_add_step,
+                                                                    false,
+                                                                );
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                pill_btn("gp-test-steps", "▶ Test Steps", false)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.backend.trigger_quick_ai_race(
+                                                                &sid_test_step,
+                                                                Some("Settings Test"),
+                                                            );
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            )
+                                        })
+                                        .child(
+                                            pill_btn("gp-clear-steps", "Clear (Auto UI)", false)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.backend.stop_quick_race_recording();
+                                                    let mut s = this.backend.settings.write();
+                                                    if let Some(p) =
+                                                        s.game_profiles.get_mut(&sid_clr_step)
+                                                    {
+                                                        p.custom_click_steps.clear();
+                                                    }
+                                                    s.save();
+                                                    this.backend
+                                                        .quick_race_record
+                                                        .write()
+                                                        .last_registered = None;
+                                                    this.backend.set_toast(
+                                                        "Cleared custom click steps (using Auto UI Automation)",
+                                                    );
+                                                    cx.notify();
+                                                })),
+                                        ),
                                 ),
-                        ),
+                        )
+                        .child(recorded_steps_row),
                 ),
         )
     };

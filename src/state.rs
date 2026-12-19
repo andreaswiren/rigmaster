@@ -8,7 +8,7 @@ use crate::backend::{
     game_watchdog::{GameWatchdogSnapshot, SimGameEntry},
     hardware_inputs::{FanatecWriteCmd, HardwareTelemetrySnapshot, MozaHandbrakeConfig, WheelMouseConfig},
     headset_battery::HeadsetBatterySnapshot,
-    iracing_quickrace::{GameProfilesConfig, QuickRaceStatus},
+    iracing_quickrace::{GameProfilesConfig, QuickRaceRecordState, QuickRaceStatus},
     marvin_ffb::MarvinComplianceSnapshot,
     nvidia_surround::DisplayComplianceReport,
     osd_watcher::OsdNotification,
@@ -431,6 +431,9 @@ pub struct AppBackend {
     /// Live Quick AI Race worker status & cancel flag
     pub quick_race_status: Arc<RwLock<QuickRaceStatus>>,
     pub quick_race_cancel: Arc<AtomicBool>,
+    /// Live continuous one-go Quick Race click sequence recorder state & stop flag
+    pub quick_race_record: Arc<RwLock<QuickRaceRecordState>>,
+    pub quick_race_record_stop: Arc<AtomicBool>,
     /// User-dismissed flag for current launcher session (clears automatically when launcher closes)
     pub launcher_overlay_dismissed: Arc<AtomicBool>,
 }
@@ -464,6 +467,8 @@ impl AppBackend {
         let sonar_override_state: Arc<RwLock<Option<bool>>> = Arc::new(RwLock::new(None));
         let quick_race_status = Arc::new(RwLock::new(QuickRaceStatus::default()));
         let quick_race_cancel = Arc::new(AtomicBool::new(false));
+        let quick_race_record = Arc::new(RwLock::new(QuickRaceRecordState::default()));
+        let quick_race_record_stop = Arc::new(AtomicBool::new(false));
         let launcher_overlay_dismissed = Arc::new(AtomicBool::new(false));
 
         let backend = Self {
@@ -482,6 +487,8 @@ impl AppBackend {
             sonar_override_state: sonar_override_state.clone(),
             quick_race_status: quick_race_status.clone(),
             quick_race_cancel: quick_race_cancel.clone(),
+            quick_race_record: quick_race_record.clone(),
+            quick_race_record_stop: quick_race_record_stop.clone(),
             launcher_overlay_dismissed: launcher_overlay_dismissed.clone(),
         };
 
@@ -1293,7 +1300,23 @@ impl AppBackend {
     }
 
     pub fn dismiss_launcher_overlay(&self) {
+        self.quick_race_record_stop.store(true, Ordering::Relaxed);
         self.launcher_overlay_dismissed.store(true, Ordering::Relaxed);
+    }
+
+    pub fn start_quick_race_recording(&self, sim_id: &str, clear_existing: bool) {
+        crate::backend::iracing_quickrace::start_continuous_click_recording(
+            sim_id.to_string(),
+            clear_existing,
+            self.settings.clone(),
+            self.quick_race_record.clone(),
+            self.quick_race_record_stop.clone(),
+            self.snapshot.clone(),
+        );
+    }
+
+    pub fn stop_quick_race_recording(&self) {
+        self.quick_race_record_stop.store(true, Ordering::Relaxed);
     }
 
     pub fn set_toast(&self, msg: impl Into<String>) {
