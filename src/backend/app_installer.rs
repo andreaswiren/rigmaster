@@ -519,27 +519,34 @@ pub fn scan_catalog(prev: Option<&InstallerSnapshot>) -> InstallerSnapshot {
 pub fn open_download_url(url: &str) -> Result<String, String> {
     #[cfg(windows)]
     {
-        use windows::Win32::UI::Shell::ShellExecuteW;
-        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-        use windows::core::PCWSTR;
+        let url_bg = url.to_string();
+        std::thread::spawn(move || {
+            use windows::Win32::System::Com::{
+                COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+            };
+            use windows::Win32::UI::Shell::ShellExecuteW;
+            use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+            use windows::core::PCWSTR;
 
-        let op: Vec<u16> = "open\0".encode_utf16().collect();
-        let target: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
-        let rc = unsafe {
-            ShellExecuteW(
-                None,
-                PCWSTR(op.as_ptr()),
-                PCWSTR(target.as_ptr()),
-                PCWSTR::null(),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            )
-        };
-        if (rc.0 as isize) > 32 {
-            Ok(format!("Opened {url}"))
-        } else {
-            Err(format!("Failed to open browser for {url}"))
-        }
+            let op: Vec<u16> = "open\0".encode_utf16().collect();
+            let target: Vec<u16> = url_bg.encode_utf16().chain(std::iter::once(0)).collect();
+            unsafe {
+                let com_ok =
+                    CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
+                let _ = ShellExecuteW(
+                    None,
+                    PCWSTR(op.as_ptr()),
+                    PCWSTR(target.as_ptr()),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    SW_SHOWNORMAL,
+                );
+                if com_ok {
+                    CoUninitialize();
+                }
+            }
+        });
+        Ok(format!("Opened {url}"))
     }
     #[cfg(not(windows))]
     {

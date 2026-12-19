@@ -206,27 +206,34 @@ pub fn launch_sim_game(sim: &SimGameEntry) -> Result<String, String> {
 
     #[cfg(windows)]
     {
-        use windows::Win32::UI::Shell::ShellExecuteW;
-        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-        use windows::core::PCWSTR;
+        let target_bg = target.clone();
+        std::thread::spawn(move || {
+            use windows::Win32::System::Com::{
+                COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+            };
+            use windows::Win32::UI::Shell::ShellExecuteW;
+            use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+            use windows::core::PCWSTR;
 
-        let op: Vec<u16> = "open\0".encode_utf16().collect();
-        let wtarget: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
-        let rc = unsafe {
-            ShellExecuteW(
-                None,
-                PCWSTR(op.as_ptr()),
-                PCWSTR(wtarget.as_ptr()),
-                PCWSTR::null(),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            )
-        };
-        if (rc.0 as isize) > 32 {
-            Ok(format!("Launching {} ({target})…", sim.name))
-        } else {
-            Err(format!("Failed to launch {} via {target}", sim.name))
-        }
+            let op: Vec<u16> = "open\0".encode_utf16().collect();
+            let wtarget: Vec<u16> = target_bg.encode_utf16().chain(std::iter::once(0)).collect();
+            unsafe {
+                let com_ok =
+                    CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
+                let _ = ShellExecuteW(
+                    None,
+                    PCWSTR(op.as_ptr()),
+                    PCWSTR(wtarget.as_ptr()),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    SW_SHOWNORMAL,
+                );
+                if com_ok {
+                    CoUninitialize();
+                }
+            }
+        });
+        Ok(format!("Launching {} ({target})…", sim.name))
     }
     #[cfg(not(windows))]
     {

@@ -100,32 +100,40 @@ pub fn detect_steam_status_hint() -> Option<SteamStatus> {
 }
 
 /// Switches Steam Friends & Chat status using Steam's official native `steam://friends/status/<mode>` URI
-/// without stealing window focus.
+/// without stealing window focus. Always executes `ShellExecuteW` on a dedicated STA worker thread so it
+/// NEVER pumps nested Win32 messages inside GPUI's `WndProc` callback.
 pub fn set_steam_status(status: SteamStatus) -> Result<String, String> {
     let uri = format!("steam://friends/status/{}", status.uri_slug());
     #[cfg(windows)]
     {
-        use windows::Win32::UI::Shell::ShellExecuteW;
-        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWMINNOACTIVE;
-        use windows::core::PCWSTR;
+        let uri_bg = uri.clone();
+        std::thread::spawn(move || {
+            use windows::Win32::System::Com::{
+                COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+            };
+            use windows::Win32::UI::Shell::ShellExecuteW;
+            use windows::Win32::UI::WindowsAndMessaging::SW_SHOWMINNOACTIVE;
+            use windows::core::PCWSTR;
 
-        let op: Vec<u16> = "open\0".encode_utf16().collect();
-        let target: Vec<u16> = uri.encode_utf16().chain(std::iter::once(0)).collect();
-        let rc = unsafe {
-            ShellExecuteW(
-                None,
-                PCWSTR(op.as_ptr()),
-                PCWSTR(target.as_ptr()),
-                PCWSTR::null(),
-                PCWSTR::null(),
-                SW_SHOWMINNOACTIVE,
-            )
-        };
-        if (rc.0 as isize) > 32 {
-            Ok(format!("Steam status → {}", status.label()))
-        } else {
-            Err(format!("Failed to invoke Steam URI ({uri})"))
-        }
+            let op: Vec<u16> = "open\0".encode_utf16().collect();
+            let target: Vec<u16> = uri_bg.encode_utf16().chain(std::iter::once(0)).collect();
+            unsafe {
+                let com_ok =
+                    CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
+                let _ = ShellExecuteW(
+                    None,
+                    PCWSTR(op.as_ptr()),
+                    PCWSTR(target.as_ptr()),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    SW_SHOWMINNOACTIVE,
+                );
+                if com_ok {
+                    CoUninitialize();
+                }
+            }
+        });
+        Ok(format!("Steam status → {}", status.label()))
     }
     #[cfg(not(windows))]
     {
@@ -134,7 +142,7 @@ pub fn set_steam_status(status: SteamStatus) -> Result<String, String> {
 }
 
 /// Controls Discord presence/availability:
-/// - `Offline`: cleanly stops Discord so you are guaranteed Offline with zero popups/CPU while racing.
+/// - `Offline`: cleanly stops Discord in a background thread so you are guaranteed Offline with zero popups/CPU.
 /// - `Online`: relaunches Discord minimized in background.
 /// - `MutedOrDnd`: sends global Discord mute hotkey (`Ctrl+Shift+M`) via Win32 `SendInput`.
 pub fn set_discord_status(status: DiscordStatus) -> Result<String, String> {
@@ -142,14 +150,16 @@ pub fn set_discord_status(status: DiscordStatus) -> Result<String, String> {
         DiscordStatus::Offline => {
             #[cfg(windows)]
             {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NO_WINDOW: u32 = 0x08000000;
-                let _ = std::process::Command::new("taskkill")
-                    .args(["/IM", "Discord.exe", "/F"])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output();
+                std::thread::spawn(|| {
+                    use std::os::windows::process::CommandExt;
+                    const CREATE_NO_WINDOW: u32 = 0x08000000;
+                    let _ = std::process::Command::new("taskkill")
+                        .args(["/IM", "Discord.exe", "/F"])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .output();
+                });
             }
-            Ok("Discord → Offline (closed cleanly)".into())
+            Ok("Discord → Offline (closing cleanly)".into())
         }
         DiscordStatus::Online => {
             let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
@@ -159,10 +169,13 @@ pub fn set_discord_status(status: DiscordStatus) -> Result<String, String> {
                 "--processStart Discord.exe --process-start-args --start-minimized",
                 "discord",
             )?;
-            Ok("Discord → Online (launched minimized)".into())
+            Ok("Discord → Online (launching minimized)".into())
         }
         DiscordStatus::MutedOrDnd => {
-            trigger_discord_mute_shortcut();
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                trigger_discord_mute_shortcut();
+            });
             Ok("Discord → Sent Mute/Quiet hotkey (Ctrl+Shift+M)".into())
         }
     }

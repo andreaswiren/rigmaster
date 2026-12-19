@@ -285,49 +285,57 @@ pub fn launch_app_minimized(path: &str, args: &str, process_hint: &str) -> Resul
 
     #[cfg(windows)]
     {
-        use windows::Win32::UI::Shell::ShellExecuteW;
-        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWMINNOACTIVE;
-        use windows::core::PCWSTR;
-
-        let op_w: Vec<u16> = "open\0".encode_utf16().collect();
-        let file_w: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
-        let args_w: Vec<u16> = args.encode_utf16().chain(Some(0)).collect();
+        let path_owned = path.to_string();
+        let args_owned = args.to_string();
         let dir = Path::new(path)
             .parent()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default();
-        let dir_w: Vec<u16> = dir.encode_utf16().chain(Some(0)).collect();
-
-        let rc = unsafe {
-            ShellExecuteW(
-                None,
-                PCWSTR(op_w.as_ptr()),
-                PCWSTR(file_w.as_ptr()),
-                if args.is_empty() {
-                    PCWSTR::null()
-                } else {
-                    PCWSTR(args_w.as_ptr())
-                },
-                if dir.is_empty() {
-                    PCWSTR::null()
-                } else {
-                    PCWSTR(dir_w.as_ptr())
-                },
-                SW_SHOWMINNOACTIVE,
-            )
-        };
-        if (rc.0 as isize) <= 32 {
-            return Err(format!("Failed to launch {label} (ShellExecute rc={})", rc.0 as isize));
-        }
-
-        // Background anti-focus-steal watchdog: gently minimize any visible window created by the
-        // launched process during its first 4 seconds (handles Electron/WPF/Flutter apps that ignore STARTUPINFO).
         let needle = if !process_hint.is_empty() {
             process_hint.to_lowercase()
         } else {
             label.to_lowercase()
         };
+
+        // Run ShellExecuteW + anti-focus-steal watchdog on a dedicated STA worker thread
+        // so ShellExecuteW never pumps nested Win32 messages inside GPUI's WndProc.
         std::thread::spawn(move || {
+            use windows::Win32::System::Com::{
+                COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+            };
+            use windows::Win32::UI::Shell::ShellExecuteW;
+            use windows::Win32::UI::WindowsAndMessaging::SW_SHOWMINNOACTIVE;
+            use windows::core::PCWSTR;
+
+            let op_w: Vec<u16> = "open\0".encode_utf16().collect();
+            let file_w: Vec<u16> = path_owned.encode_utf16().chain(Some(0)).collect();
+            let args_w: Vec<u16> = args_owned.encode_utf16().chain(Some(0)).collect();
+            let dir_w: Vec<u16> = dir.encode_utf16().chain(Some(0)).collect();
+
+            unsafe {
+                let com_ok =
+                    CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
+                let _ = ShellExecuteW(
+                    None,
+                    PCWSTR(op_w.as_ptr()),
+                    PCWSTR(file_w.as_ptr()),
+                    if args_owned.is_empty() {
+                        PCWSTR::null()
+                    } else {
+                        PCWSTR(args_w.as_ptr())
+                    },
+                    if dir.is_empty() {
+                        PCWSTR::null()
+                    } else {
+                        PCWSTR(dir_w.as_ptr())
+                    },
+                    SW_SHOWMINNOACTIVE,
+                );
+                if com_ok {
+                    CoUninitialize();
+                }
+            }
+
             for _ in 0..16 {
                 std::thread::sleep(Duration::from_millis(250));
                 minimize_windows_for_process(&needle);
