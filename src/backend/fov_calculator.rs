@@ -80,6 +80,12 @@ pub fn format_aspect_label(w: u32, h: u32) -> String {
     if h == 0 {
         return "16:9".into();
     }
+    if w == 5120 && h == 2160 {
+        return "21:9 5K2K Ultrawide".into();
+    }
+    if w == 7680 && h == 2160 {
+        return "32:9 Dual-4K Ultrawide".into();
+    }
     let r = w as f32 / h as f32;
     if (r - 16.0 / 9.0).abs() < 0.04 {
         "16:9".into()

@@ -218,11 +218,13 @@ pub fn render_displays(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
         );
     }
 
-    let res_presets: [(u32, u32, &str); 4] = [
+    let res_presets: [(u32, u32, &str); 6] = [
         (2560, 1440, "16:9 (2560×1440)"),
         (3440, 1440, "21:9 (3440×1440)"),
+        (5120, 2160, "21:9 5K2K (5120×2160)"),
         (5120, 1440, "32:9 (5120×1440)"),
         (3840, 2160, "16:9 4K (3840×2160)"),
+        (7680, 2160, "32:9 DUHD (7680×2160)"),
     ];
     let mut res_pills = div().flex().flex_wrap().items_center().gap(px(4.0));
     for (idx, &(rw, rh, lbl)) in res_presets.iter().enumerate() {
