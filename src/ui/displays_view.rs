@@ -8,7 +8,10 @@ use gpui_kit::*;
 
 pub fn render_displays(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) -> Div {
     let report = shell.backend.snapshot.read().displays.clone();
-    let fov_cfg = shell.backend.settings.read().fov.clone();
+    let (fov_cfg, displays_locked) = {
+        let s = shell.backend.settings.read();
+        (s.fov.clone(), s.displays_locked)
+    };
     let fov = fov_calculator::calculate_fov(&fov_cfg);
     let active_profile = report
         .active_profile_name
@@ -17,134 +20,835 @@ pub fn render_displays(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
         .or_else(|| report.saved_profiles.first())
         .cloned();
 
-    // ===================== 1. AUTO-SCALING MONITOR SETUP VISUALIZATION =====================
-    let disp_count = report.live_displays.len().max(1);
-    let mut topology_row = div()
-        .w_full()
-        .flex()
-        .items_stretch()
-        .justify_center()
-        .gap(px(14.0));
+    // ===================== 1. TRUE-ASPECT-RATIO INTERACTIVE MONITOR STAGE =====================
+    let displays: &[nvidia_surround::DisplayInfo] = if !shell.display_draft.is_empty() {
+        &shell.display_draft
+    } else {
+        &report.live_displays
+    };
+    let disp_count = displays.len().max(1);
+    let sel_idx = shell.selected_display_idx.min(displays.len().saturating_sub(1));
+    let step_px = shell.display_move_step_px.max(1);
 
-    for (idx, d) in report.live_displays.iter().enumerate() {
+    // Compute exact virtual desktop bounding box so EVERY monitor keeps its true pixel aspect ratio!
+    let (min_x, min_y, max_x, max_y) = displays.iter().fold(
+        (i32::MAX, i32::MAX, i32::MIN, i32::MIN),
+        |(mnx, mny, mxx, mxy), d| {
+            (
+                mnx.min(d.x),
+                mny.min(d.y),
+                mxx.max(d.x + d.width as i32),
+                mxy.max(d.y + d.height as i32),
+            )
+        },
+    );
+    let (min_x, min_y, span_w, span_h) = if displays.is_empty() {
+        (0, 0, 3440.0f32, 1440.0f32)
+    } else {
+        (
+            min_x,
+            min_y,
+            (max_x - min_x).max(640) as f32,
+            (max_y - min_y).max(480) as f32,
+        )
+    };
+
+    // Uniform scale factor on X and Y preserves exact aspect ratio (never stretches full-width!)
+    let stage_inner_w = 1040.0f32;
+    let stage_inner_h = 228.0f32;
+    let scale = (stage_inner_w / span_w)
+        .min(stage_inner_h / span_h)
+        .min(0.135);
+    let group_w = (span_w * scale).max(160.0);
+    let group_h = (span_h * scale).max(96.0);
+
+    let mut stage_group = div()
+        .relative()
+        .w(px(group_w))
+        .h(px(group_h));
+
+    for (idx, d) in displays.iter().enumerate() {
+        let is_sel = idx == sel_idx;
         let conn = if d.connector.is_empty() {
             "Digital"
         } else {
             d.connector.as_str()
         };
         let aspect_lbl = fov_calculator::format_aspect_label(d.width, d.height);
-        let bezel_h = if disp_count == 1 { 172.0 } else { 150.0 };
-        topology_row = topology_row.child(
+        let box_x = (d.x - min_x) as f32 * scale;
+        let box_y = (d.y - min_y) as f32 * scale;
+        let box_w = (d.width as f32 * scale).max(88.0);
+        let box_h = (d.height as f32 * scale).max(62.0);
+        let compact_tile = box_w < 190.0 || box_h < 108.0;
+
+        let border_col = if is_sel {
+            T::accent()
+        } else if d.mirrored {
+            T::warn()
+        } else if d.is_surround_span {
+            T::cyan()
+        } else {
+            T::ok()
+        };
+        let fill_col = if is_sel {
+            T::accent_bg()
+        } else if d.mirrored {
+            T::warn_bg()
+        } else {
+            T::ok_bg()
+        };
+
+        stage_group = stage_group.child(
             div()
-                .flex_1()
-                .min_w_0()
+                .id(SharedString::from(format!("disp-tile-{idx}")))
+                .absolute()
+                .left(px(box_x))
+                .top(px(box_y))
+                .w(px(box_w))
+                .h(px(box_h))
+                .p(px(if compact_tile { 6.0 } else { 11.0 }))
+                .rounded(px(9.0))
+                .bg(fill_col)
+                .border_2()
+                .border_color(border_col)
+                .cursor(if displays_locked {
+                    CursorStyle::PointingHand
+                } else {
+                    CursorStyle::OpenHand
+                })
                 .flex()
                 .flex_col()
-                .items_center()
-                .gap(px(4.0))
-                // Full-width auto-scaling realistic monitor bezel
+                .justify_between()
+                .overflow_hidden()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        this.selected_display_idx = idx;
+                        this.ensure_display_draft();
+                        if !this.backend.settings.read().displays_locked {
+                            if let Some(cur) = this.display_draft.get(idx) {
+                                let mx: f32 = ev.position.x.into();
+                                let my: f32 = ev.position.y.into();
+                                this.display_drag_state =
+                                    Some((idx, mx, my, cur.x, cur.y, scale));
+                            }
+                        }
+                        cx.notify();
+                    }),
+                )
                 .child(
                     div()
-                        .w_full()
-                        .h(px(bezel_h))
-                        .p(px(16.0))
-                        .rounded(px(12.0))
-                        .bg(if d.is_surround_span { T::accent_bg() } else { T::ok_bg() })
-                        .border_2()
-                        .border_color(if d.is_surround_span { T::accent() } else { T::ok() })
                         .flex()
-                        .flex_col()
+                        .items_center()
                         .justify_between()
+                        .gap(px(4.0))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .justify_between()
-                                .gap(px(8.0))
+                                .gap(px(5.0))
                                 .child(
                                     div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .child(
-                                            div()
-                                                .text_size(px(12.5))
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(T::text())
-                                                .child(format!(
-                                                    "D{} · {} {}",
-                                                    idx + 1,
-                                                    short_dev(&d.device_name),
-                                                    if d.is_primary { "★ Primary" } else { "" }
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(11.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(T::text_sec())
-                                                .child(d.friendly_name.clone()),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .px(px(8.0))
-                                        .py(px(2.5))
-                                        .rounded(px(999.0))
-                                        .bg(T::surface())
-                                        .text_size(px(10.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(if d.is_surround_span { T::accent() } else { T::cyan() })
-                                        .child(if d.is_surround_span {
-                                            format!("NVIDIA SURROUND · {conn}")
-                                        } else {
-                                            format!("{aspect_lbl} · {conn}")
-                                        }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .items_center()
-                                .gap(px(3.0))
-                                .child(
-                                    div()
+                                        .px(px(6.0))
+                                        .py(px(1.5))
+                                        .rounded(px(5.0))
+                                        .bg(if is_sel { T::accent_cta() } else { T::surface() })
                                         .font_family("Consolas")
-                                        .text_size(px(if disp_count == 1 { 30.0 } else { 20.0 }))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(T::text())
-                                        .child(format!("{} × {}  @  {} Hz", d.width, d.height, d.refresh_hz)),
-                                )
-                                .child(
-                                    div()
                                         .text_size(px(11.0))
-                                        .text_color(T::text_sec())
-                                        .child(format!("Adapter: {} · {}-bit · {}°", d.adapter_name, d.bits_per_pel, d.orientation_deg)),
-                                ),
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(if is_sel { T::cta_text() } else { T::text() })
+                                        .child(format!("{}", idx + 1)),
+                                )
+                                .when(!compact_tile, |el| {
+                                    el.child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(T::text())
+                                            .child(d.friendly_name.clone()),
+                                    )
+                                }),
                         )
                         .child(
                             div()
-                                .flex()
-                                .justify_between()
+                                .px(px(6.0))
+                                .py(px(1.5))
+                                .rounded(px(999.0))
+                                .bg(T::surface())
                                 .font_family("Consolas")
-                                .text_size(px(10.0))
-                                .text_color(T::text_sec())
-                                .child(format!("Desktop Pos: ({}, {})", d.x, d.y))
-                                .child(if d.is_surround_span {
-                                    "Mode: NVIDIA Surround Span"
-                                } else if disp_count > 1 {
-                                    "Mode: Extended Multi-Monitor"
+                                .text_size(px(9.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(if d.mirrored {
+                                    T::warn()
+                                } else if d.is_primary {
+                                    T::ok()
                                 } else {
-                                    "Mode: Single Display"
+                                    T::text_sec()
+                                })
+                                .child(if d.mirrored {
+                                    "⧉ MIRROR".into()
+                                } else if d.is_surround_span {
+                                    "SURROUND".into()
+                                } else if d.is_primary {
+                                    format!("★ {conn}")
+                                } else {
+                                    conn.to_string()
                                 }),
                         ),
                 )
-                // Monitor stand neck + base
-                .child(div().w(px(26.0)).h(px(6.0)).bg(T::border_strong()))
-                .child(div().w(px(96.0)).h(px(4.0)).rounded(px(2.0)).bg(T::border_strong())),
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(1.5))
+                        .child(
+                            div()
+                                .font_family("Consolas")
+                                .text_size(px(if compact_tile { 12.5 } else { 19.0 }))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(T::text())
+                                .child(format!("{} × {}", d.width, d.height)),
+                        )
+                        .child(
+                            div()
+                                .font_family("Consolas")
+                                .text_size(px(if compact_tile { 9.5 } else { 10.5 }))
+                                .text_color(T::cyan())
+                                .child(format!(
+                                    "{} Hz · {}° · {}",
+                                    d.refresh_hz, d.orientation_deg, aspect_lbl
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .font_family("Consolas")
+                        .text_size(px(9.0))
+                        .text_color(T::text_sec())
+                        .child(format!("({}, {})", d.x, d.y))
+                        .child(short_dev(&d.device_name).to_string()),
+                ),
         );
     }
+
+    let interactive_stage = div()
+        .id("disp-layout-stage")
+        .w_full()
+        .min_h(px(252.0))
+        .p(px(14.0))
+        .rounded(px(8.0))
+        .bg(T::well())
+        .border_1()
+        .border_color(if displays_locked {
+            T::border()
+        } else {
+            T::border_strong()
+        })
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(8.0))
+        .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+            if let Some((idx, sx, sy, ox, oy, sc)) = this.display_drag_state {
+                if !this.backend.settings.read().displays_locked && sc > 0.001 {
+                    let mx: f32 = ev.position.x.into();
+                    let my: f32 = ev.position.y.into();
+                    let step = this.display_move_step_px.max(1);
+                    let raw_x = ox + ((mx - sx) / sc).round() as i32;
+                    let raw_y = oy + ((my - sy) / sc).round() as i32;
+                    let snapped_x = (raw_x / step) * step;
+                    let snapped_y = (raw_y / step) * step;
+                    if let Some(d) = this.display_draft.get_mut(idx) {
+                        if d.x != snapped_x || d.y != snapped_y {
+                            d.x = snapped_x;
+                            d.y = snapped_y;
+                            this.display_draft_dirty = true;
+                            cx.notify();
+                        }
+                    }
+                }
+            }
+        }))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                if this.display_drag_state.take().is_some() {
+                    cx.notify();
+                }
+            }),
+        )
+        .child(stage_group)
+        .child(
+            div()
+                .font_family("Consolas")
+                .text_size(px(9.5))
+                .text_color(T::muted())
+                .child(if displays_locked {
+                    "🔒 Screen positions locked — unlock to drag or fine-nudge monitors · True pixel aspect ratio shown".into()
+                } else if disp_count > 1 {
+                    format!("Click to select · Drag monitors or use fine-nudge ({step_px}px) below · True pixel aspect ratio shown")
+                } else {
+                    "True pixel aspect ratio preview (never stretched) · Connect additional screens to arrange multi-monitor layout".into()
+                }),
+        );
+
+    // Selected Monitor Inspector & Layout Controls
+    let sel_disp = displays.get(sel_idx).cloned();
+    let sel_modes: Vec<nvidia_surround::SupportedDisplayMode> = sel_disp
+        .as_ref()
+        .and_then(|d| shell.display_modes_cache.get(&d.device_name))
+        .cloned()
+        .unwrap_or_default();
+
+    // Deduplicate to top 8 distinct (width, height, max_hz) or key refresh variants for clean pills
+    let mut mode_pills_data: Vec<nvidia_surround::SupportedDisplayMode> = Vec::new();
+    for m in &sel_modes {
+        let same_res_count = mode_pills_data
+            .iter()
+            .filter(|x| x.width == m.width && x.height == m.height)
+            .count();
+        if same_res_count < 2 && mode_pills_data.len() < 8 {
+            mode_pills_data.push(m.clone());
+        }
+    }
+
+    let mut step_pills = div().flex().items_center().gap(px(3.0));
+    for st in [1i32, 10, 50, 100] {
+        let on = step_px == st;
+        step_pills = step_pills.child(
+            pill_btn(
+                SharedString::from(format!("disp-step-{st}")),
+                format!("{st}px"),
+                on,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.display_move_step_px = st;
+                cx.notify();
+            })),
+        );
+    }
+
+    let mut orient_pills = div().flex().items_center().gap(px(4.0));
+    let cur_orient = sel_disp.as_ref().map(|d| d.orientation_deg).unwrap_or(0);
+    for deg in [0u32, 90, 180, 270] {
+        let on = cur_orient == deg;
+        orient_pills = orient_pills.child(
+            pill_btn(
+                SharedString::from(format!("disp-rot-{deg}")),
+                format!("{deg}°"),
+                on,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.ensure_display_draft();
+                let idx = this
+                    .selected_display_idx
+                    .min(this.display_draft.len().saturating_sub(1));
+                if let Some(d) = this.display_draft.get_mut(idx) {
+                    nvidia_surround::rotate_display(d, deg);
+                    this.display_draft_dirty = true;
+                    this.backend.set_toast(format!(
+                        "Rotated D{} → {deg}° ({}×{}) — click Apply Live to commit",
+                        idx + 1,
+                        d.width,
+                        d.height
+                    ));
+                }
+                cx.notify();
+            })),
+        );
+    }
+
+    let mut res_mode_pills = div().flex().flex_wrap().items_center().gap(px(4.0));
+    for (m_idx, m) in mode_pills_data.iter().enumerate() {
+        let is_cur = sel_disp
+            .as_ref()
+            .map(|d| d.width == m.width && d.height == m.height && d.refresh_hz == m.refresh_hz)
+            .unwrap_or(false);
+        let mw = m.width;
+        let mh = m.height;
+        let mhz = m.refresh_hz;
+        res_mode_pills = res_mode_pills.child(
+            pill_btn(
+                SharedString::from(format!("disp-mode-{m_idx}")),
+                format!("{mw}×{mh} @ {mhz}Hz"),
+                is_cur,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.ensure_display_draft();
+                let idx = this
+                    .selected_display_idx
+                    .min(this.display_draft.len().saturating_sub(1));
+                if let Some(d) = this.display_draft.get_mut(idx) {
+                    d.width = mw;
+                    d.height = mh;
+                    d.refresh_hz = mhz;
+                    this.display_draft_dirty = true;
+                    this.backend.set_toast(format!(
+                        "Staged D{} → {mw}×{mh} @ {mhz}Hz — click Apply Live to commit",
+                        idx + 1
+                    ));
+                }
+                cx.notify();
+            })),
+        );
+    }
+
+    let layout_controls = div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        // Row A: Monitor IDs, Lock Positions, Align & Centering, Extend/Mirror, NVIDIA Surround
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .p(px(8.0))
+                .rounded(px(7.0))
+                .bg(T::elevated())
+                .border_1()
+                .border_color(T::border())
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(
+                            pill_btn(
+                                "disp-toggle-ids",
+                                if shell.show_monitor_ids {
+                                    "● Hide Monitor IDs"
+                                } else {
+                                    "# Show Monitor IDs"
+                                },
+                                shell.show_monitor_ids,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_monitor_ids(cx);
+                            })),
+                        )
+                        .child(
+                            pill_btn(
+                                "disp-toggle-lock",
+                                if displays_locked {
+                                    "🔒 Positions Locked"
+                                } else {
+                                    "🔓 Lock Positions"
+                                },
+                                displays_locked,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let locked = {
+                                    let mut s = this.backend.settings.write();
+                                    s.displays_locked = !s.displays_locked;
+                                    s.save();
+                                    s.displays_locked
+                                };
+                                this.display_drag_state = None;
+                                this.backend.set_toast(if locked {
+                                    "Monitor positions locked (saved to config)"
+                                } else {
+                                    "Monitor positions unlocked for dragging & fine-movement"
+                                });
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            pill_btn("disp-center-pri", "⌖ Center", false).on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    if this.backend.settings.read().displays_locked {
+                                        this.backend.set_toast("Unlock positions first to align screens");
+                                        cx.notify();
+                                        return;
+                                    }
+                                    this.ensure_display_draft();
+                                    nvidia_surround::center_primary_layout(&mut this.display_draft);
+                                    this.display_draft_dirty = true;
+                                    this.backend.set_toast("Centered primary monitor at (0, 0)");
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .child(
+                            pill_btn("disp-align-top", "⤒ Tops", false).on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    if this.backend.settings.read().displays_locked {
+                                        this.backend.set_toast("Unlock positions first to align screens");
+                                        cx.notify();
+                                        return;
+                                    }
+                                    this.ensure_display_draft();
+                                    nvidia_surround::align_displays_top(&mut this.display_draft);
+                                    this.display_draft_dirty = true;
+                                    this.backend.set_toast("Aligned monitor top edges");
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .child(
+                            pill_btn("disp-align-mid", "⇕ Centers", false).on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    if this.backend.settings.read().displays_locked {
+                                        this.backend.set_toast("Unlock positions first to align screens");
+                                        cx.notify();
+                                        return;
+                                    }
+                                    this.ensure_display_draft();
+                                    nvidia_surround::align_displays_vcenter(&mut this.display_draft);
+                                    this.display_draft_dirty = true;
+                                    this.backend.set_toast("Aligned monitor vertical centers");
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .child(
+                            pill_btn("disp-align-bot", "⤓ Bottoms", false).on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    if this.backend.settings.read().displays_locked {
+                                        this.backend.set_toast("Unlock positions first to align screens");
+                                        cx.notify();
+                                        return;
+                                    }
+                                    this.ensure_display_draft();
+                                    nvidia_surround::align_displays_bottom(&mut this.display_draft);
+                                    this.display_draft_dirty = true;
+                                    this.backend.set_toast("Aligned monitor bottom edges");
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .child(
+                            pill_btn("disp-snap-row", "⊞ Snap Seamless", false).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    if this.backend.settings.read().displays_locked {
+                                        this.backend.set_toast("Unlock positions first to snap screens");
+                                        cx.notify();
+                                        return;
+                                    }
+                                    this.ensure_display_draft();
+                                    nvidia_surround::snap_displays_horizontal(&mut this.display_draft);
+                                    this.display_draft_dirty = true;
+                                    this.backend.set_toast("Snapped monitors side-by-side (zero gaps)");
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(
+                            pill_btn("disp-topo-extend", "◫ Extend", false).on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    match nvidia_surround::set_windows_topology_clone(false) {
+                                        Ok(m) => this.backend.set_toast(m),
+                                        Err(e) => this.backend.set_toast(e),
+                                    }
+                                    this.display_draft_dirty = false;
+                                    this.backend.force_refresh_slow();
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .child(
+                            pill_btn("disp-topo-mirror", "⧉ Mirror / Clone", false).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    match nvidia_surround::set_windows_topology_clone(true) {
+                                        Ok(m) => this.backend.set_toast(m),
+                                        Err(e) => this.backend.set_toast(e),
+                                    }
+                                    this.display_draft_dirty = false;
+                                    this.backend.force_refresh_slow();
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                        .child(
+                            pill_btn("disp-nv-surround", "⊞ NVIDIA Surround Setup", false).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    match nvidia_surround::open_nvidia_surround_setup() {
+                                        Ok(m) => this.backend.set_toast(m),
+                                        Err(e) => this.backend.set_toast(e),
+                                    }
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
+                ),
+        )
+        // Row B: Selected Monitor Fine Movement, Rotation (0/90/180/270°), Mirror, Resolution & Commit
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(7.0))
+                .p(px(9.0))
+                .rounded(px(7.0))
+                .bg(T::elevated())
+                .border_1()
+                .border_color(if shell.display_draft_dirty {
+                    T::accent_border()
+                } else {
+                    T::border()
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .font_family("Consolas")
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(T::accent())
+                                        .child(match &sel_disp {
+                                            Some(d) => format!(
+                                                "Selected: D{} · {} ({}, {})",
+                                                sel_idx + 1,
+                                                d.friendly_name,
+                                                d.x,
+                                                d.y
+                                            ),
+                                            None => "No monitor selected".into(),
+                                        }),
+                                )
+                                // Fine-Movement Nudge Controls
+                                .child(step_pills)
+                                .child(
+                                    pill_btn("disp-nudge-l", "◀", false).on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            if this.backend.settings.read().displays_locked {
+                                                this.backend.set_toast("Unlock positions to nudge");
+                                                cx.notify();
+                                                return;
+                                            }
+                                            this.ensure_display_draft();
+                                            let st = this.display_move_step_px.max(1);
+                                            let i = this.selected_display_idx.min(this.display_draft.len().saturating_sub(1));
+                                            if let Some(d) = this.display_draft.get_mut(i) {
+                                                d.x -= st;
+                                                this.display_draft_dirty = true;
+                                            }
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    pill_btn("disp-nudge-r", "▶", false).on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            if this.backend.settings.read().displays_locked {
+                                                this.backend.set_toast("Unlock positions to nudge");
+                                                cx.notify();
+                                                return;
+                                            }
+                                            this.ensure_display_draft();
+                                            let st = this.display_move_step_px.max(1);
+                                            let i = this.selected_display_idx.min(this.display_draft.len().saturating_sub(1));
+                                            if let Some(d) = this.display_draft.get_mut(i) {
+                                                d.x += st;
+                                                this.display_draft_dirty = true;
+                                            }
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    pill_btn("disp-nudge-u", "▲", false).on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            if this.backend.settings.read().displays_locked {
+                                                this.backend.set_toast("Unlock positions to nudge");
+                                                cx.notify();
+                                                return;
+                                            }
+                                            this.ensure_display_draft();
+                                            let st = this.display_move_step_px.max(1);
+                                            let i = this.selected_display_idx.min(this.display_draft.len().saturating_sub(1));
+                                            if let Some(d) = this.display_draft.get_mut(i) {
+                                                d.y -= st;
+                                                this.display_draft_dirty = true;
+                                            }
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    pill_btn("disp-nudge-d", "▼", false).on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            if this.backend.settings.read().displays_locked {
+                                                this.backend.set_toast("Unlock positions to nudge");
+                                                cx.notify();
+                                                return;
+                                            }
+                                            this.ensure_display_draft();
+                                            let st = this.display_move_step_px.max(1);
+                                            let i = this.selected_display_idx.min(this.display_draft.len().saturating_sub(1));
+                                            if let Some(d) = this.display_draft.get_mut(i) {
+                                                d.y += st;
+                                                this.display_draft_dirty = true;
+                                            }
+                                            cx.notify();
+                                        },
+                                    )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(T::muted())
+                                        .child("Rotate:"),
+                                )
+                                .child(orient_pills)
+                                .child(
+                                    pill_btn(
+                                        "disp-sel-mirror",
+                                        if sel_disp.as_ref().map(|d| d.mirrored).unwrap_or(false) {
+                                            "⧉ Mirrored ON"
+                                        } else {
+                                            "⧉ Mirror"
+                                        },
+                                        sel_disp.as_ref().map(|d| d.mirrored).unwrap_or(false),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ensure_display_draft();
+                                        let i = this.selected_display_idx.min(this.display_draft.len().saturating_sub(1));
+                                        if let Some(d) = this.display_draft.get_mut(i) {
+                                            d.mirrored = !d.mirrored;
+                                            this.display_draft_dirty = true;
+                                        }
+                                        cx.notify();
+                                    })),
+                                )
+                                .child(
+                                    pill_btn("disp-set-primary", "★ Set Primary", false).on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.ensure_display_draft();
+                                            let i = this.selected_display_idx.min(this.display_draft.len().saturating_sub(1));
+                                            for (idx, d) in this.display_draft.iter_mut().enumerate() {
+                                                d.is_primary = idx == i;
+                                            }
+                                            nvidia_surround::center_primary_layout(&mut this.display_draft);
+                                            this.display_draft_dirty = true;
+                                            this.backend.set_toast(format!("Set D{} as Primary (0, 0)", i + 1));
+                                            cx.notify();
+                                        }),
+                                    ),
+                                ),
+                        ),
+                )
+                // Supported Resolutions & Apply/Save Bar
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(T::muted())
+                                        .child("Resolution:"),
+                                )
+                                .child(res_mode_pills),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .when(shell.display_draft_dirty, |el| {
+                                    el.child(
+                                        pill_btn("disp-draft-reset", "↺ Reset", false).on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.display_draft_dirty = false;
+                                                this.ensure_display_draft();
+                                                this.backend.set_toast("Reset monitor layout to live Windows state");
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                })
+                                .child(
+                                    pill_btn("disp-draft-save", "💾 Save to Config", false).on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.ensure_display_draft();
+                                            let locked = this.backend.settings.read().displays_locked;
+                                            let surround = this.display_draft.iter().any(|d| d.is_surround_span);
+                                            match nvidia_surround::save_layout_as_profile(
+                                                "Monitor Profile",
+                                                &this.display_draft,
+                                                surround,
+                                                locked,
+                                            ) {
+                                                Ok(p) => this.backend.set_toast(format!(
+                                                    "Saved '{}' ({} monitor(s)) to config ✓",
+                                                    p.name,
+                                                    p.expected_displays.len()
+                                                )),
+                                                Err(e) => this.backend.set_toast(e),
+                                            }
+                                            this.backend.force_refresh_slow();
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
+                                .child(
+                                    pill_btn("disp-draft-apply", "✓ Apply Live to Windows", true)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.ensure_display_draft();
+                                            match nvidia_surround::apply_display_layout(&this.display_draft) {
+                                                Ok(m) => {
+                                                    this.display_draft_dirty = false;
+                                                    this.backend.set_toast(m);
+                                                }
+                                                Err(e) => this.backend.set_toast(e),
+                                            }
+                                            this.backend.force_refresh_slow();
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                ),
+        );
+
+    let topology_row = div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(interactive_stage)
+        .child(layout_controls);
 
     // ===================== 2. VISUAL & EXPLANATORY SIM-RIG FOV CALCULATOR =====================
     let live_first_res = report
@@ -1069,13 +1773,7 @@ pub fn render_displays(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                         }),
                     ),
                 ),
-            div()
-                .p(px(14.0))
-                .rounded(px(8.0))
-                .bg(T::well())
-                .border_1()
-                .border_color(T::border())
-                .child(topology_row),
+            div().child(topology_row),
         ))
         .child(fov_card)
         .child(

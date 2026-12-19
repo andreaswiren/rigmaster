@@ -8,6 +8,7 @@ pub mod hardware_assets;
 pub mod hardware_view;
 pub mod installer_view;
 pub mod launcher_overlay;
+pub mod monitor_id_overlay;
 pub mod osd_popup;
 pub mod settings_view;
 pub mod sound_overlay;

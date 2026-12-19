@@ -312,6 +312,8 @@ pub struct PersistedSettings {
     #[serde(default)]
     pub game_profiles: GameProfilesConfig,
     #[serde(default)]
+    pub displays_locked: bool,
+    #[serde(default)]
     pub startup_mode: StartupMode,
     #[serde(default = "default_true")]
     pub bigscreen_always_on_top: bool,
@@ -341,6 +343,7 @@ impl Default for PersistedSettings {
             rig_controller: RigControllerConfig::recommended(),
             fov: FovRigConfig::default(),
             game_profiles: GameProfilesConfig::default(),
+            displays_locked: false,
             startup_mode: StartupMode::MinimizedToTray,
             bigscreen_always_on_top: true,
             bigscreen_pause_on_game: true,

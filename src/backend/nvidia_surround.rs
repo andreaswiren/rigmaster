@@ -23,14 +23,25 @@ pub struct DisplayInfo {
     pub bits_per_pel: u32,
     #[serde(default)]
     pub orientation_deg: u32,
+    #[serde(default)]
+    pub mirrored: bool,
     pub is_primary: bool,
     pub is_surround_span: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SupportedDisplayMode {
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: u32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DisplayProfile {
     pub name: String,
     pub expect_surround: bool,
+    #[serde(default)]
+    pub locked: bool,
     pub expected_displays: Vec<DisplayInfo>,
     pub saved_at: String,
 }
@@ -272,6 +283,7 @@ pub fn enumerate_live_displays() -> (String, Vec<DisplayInfo>) {
                     refresh_hz: hz,
                     bits_per_pel: bpp,
                     orientation_deg: orient_deg,
+                    mirrored: false,
                     is_primary: (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE)
                         != DISPLAY_DEVICE_STATE_FLAGS(0),
                     is_surround_span: is_surround,
@@ -296,6 +308,7 @@ pub fn build_compliance_report(active_profile_name: Option<&str>) -> DisplayComp
         saved_profiles.push(DisplayProfile {
             name: default_name.into(),
             expect_surround: surround,
+            locked: false,
             expected_displays: live_displays.clone(),
             saved_at: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
         });
@@ -458,10 +471,20 @@ pub fn build_compliance_report(active_profile_name: Option<&str>) -> DisplayComp
 pub fn save_current_as_profile(name: &str) -> Result<DisplayProfile, String> {
     let (_, live) = enumerate_live_displays();
     let surround = live.iter().any(|d| d.is_surround_span);
+    save_layout_as_profile(name, &live, surround, false)
+}
+
+pub fn save_layout_as_profile(
+    name: &str,
+    displays: &[DisplayInfo],
+    expect_surround: bool,
+    locked: bool,
+) -> Result<DisplayProfile, String> {
     let profile = DisplayProfile {
         name: name.to_string(),
-        expect_surround: surround,
-        expected_displays: live,
+        expect_surround,
+        locked,
+        expected_displays: displays.to_vec(),
         saved_at: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
     };
     let mut all = load_display_profiles();
@@ -472,6 +495,302 @@ pub fn save_current_as_profile(name: &str) -> Result<DisplayProfile, String> {
     }
     save_display_profiles(&all)?;
     Ok(profile)
+}
+
+/// Enumerates real supported Windows display modes `(width, height, refresh_hz)` for a specific monitor.
+pub fn enumerate_supported_modes(device_name: &str) -> Vec<SupportedDisplayMode> {
+    let mut modes = Vec::new();
+    #[cfg(windows)]
+    unsafe {
+        use std::collections::HashSet;
+        use windows::Win32::Graphics::Gdi::{
+            DEVMODEW, ENUM_DISPLAY_SETTINGS_FLAGS, ENUM_DISPLAY_SETTINGS_MODE,
+            EnumDisplaySettingsExW,
+        };
+        use windows::core::PCWSTR;
+
+        let dev_w: Vec<u16> = device_name.encode_utf16().chain(Some(0)).collect();
+        let mut seen = HashSet::<(u32, u32, u32)>::new();
+        let mut idx = 0u32;
+        loop {
+            let mut dm = DEVMODEW {
+                dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            if !EnumDisplaySettingsExW(
+                PCWSTR(dev_w.as_ptr()),
+                ENUM_DISPLAY_SETTINGS_MODE(idx),
+                &mut dm,
+                ENUM_DISPLAY_SETTINGS_FLAGS(0),
+            )
+            .as_bool()
+            {
+                break;
+            }
+            idx += 1;
+            if dm.dmBitsPerPel >= 32 && dm.dmPelsWidth >= 1024 && dm.dmPelsHeight >= 720 {
+                let key = (dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency);
+                if seen.insert(key) {
+                    modes.push(SupportedDisplayMode {
+                        width: dm.dmPelsWidth,
+                        height: dm.dmPelsHeight,
+                        refresh_hz: dm.dmDisplayFrequency,
+                    });
+                }
+            }
+            if idx > 2000 {
+                break;
+            }
+        }
+    }
+    // Sort highest pixel area first, then highest refresh rate first
+    modes.sort_by(|a, b| {
+        (b.width as u64 * b.height as u64)
+            .cmp(&(a.width as u64 * a.height as u64))
+            .then(b.refresh_hz.cmp(&a.refresh_hz))
+    });
+    modes
+}
+
+/// Rotates a display cleanly to `0°`, `90°`, `180°`, or `270°`, swapping pixel `width` and `height`
+/// automatically whenever transitioning between landscape (`0°`/`180°`) and portrait (`90°`/`270°`).
+pub fn rotate_display(disp: &mut DisplayInfo, new_deg: u32) {
+    let norm = match new_deg % 360 {
+        90 => 90,
+        180 => 180,
+        270 => 270,
+        _ => 0,
+    };
+    let was_portrait = disp.orientation_deg == 90 || disp.orientation_deg == 270;
+    let is_portrait = norm == 90 || norm == 270;
+    if was_portrait != is_portrait {
+        std::mem::swap(&mut disp.width, &mut disp.height);
+    }
+    disp.orientation_deg = norm;
+}
+
+/// Re-centers the primary monitor at `(0, 0)` while shifting all secondary monitors by the same delta.
+pub fn center_primary_layout(displays: &mut [DisplayInfo]) {
+    let Some(pri) = displays.iter().find(|d| d.is_primary).or_else(|| displays.first()) else {
+        return;
+    };
+    let dx = pri.x;
+    let dy = pri.y;
+    for d in displays.iter_mut() {
+        d.x -= dx;
+        d.y -= dy;
+    }
+}
+
+/// Aligns the top edges of all monitors with the primary monitor's top edge.
+pub fn align_displays_top(displays: &mut [DisplayInfo]) {
+    let Some(pri_y) = displays
+        .iter()
+        .find(|d| d.is_primary)
+        .or_else(|| displays.first())
+        .map(|d| d.y)
+    else {
+        return;
+    };
+    for d in displays.iter_mut() {
+        d.y = pri_y;
+    }
+}
+
+/// Aligns the vertical centerlines of all monitors with the primary monitor's vertical center.
+pub fn align_displays_vcenter(displays: &mut [DisplayInfo]) {
+    let Some(pri_mid_y) = displays
+        .iter()
+        .find(|d| d.is_primary)
+        .or_else(|| displays.first())
+        .map(|d| d.y + (d.height as i32) / 2)
+    else {
+        return;
+    };
+    for d in displays.iter_mut() {
+        d.y = pri_mid_y - (d.height as i32) / 2;
+    }
+}
+
+/// Aligns the bottom edges of all monitors with the primary monitor's bottom edge.
+pub fn align_displays_bottom(displays: &mut [DisplayInfo]) {
+    let Some(pri_bot_y) = displays
+        .iter()
+        .find(|d| d.is_primary)
+        .or_else(|| displays.first())
+        .map(|d| d.y + d.height as i32)
+    else {
+        return;
+    };
+    for d in displays.iter_mut() {
+        d.y = pri_bot_y - d.height as i32;
+    }
+}
+
+/// Snaps monitors seamlessly side-by-side horizontally (zero gap / zero overlap) in their left-to-right order,
+/// keeping the primary monitor anchored at `x = 0`.
+pub fn snap_displays_horizontal(displays: &mut [DisplayInfo]) {
+    if displays.len() <= 1 {
+        center_primary_layout(displays);
+        return;
+    }
+    let mut order: Vec<usize> = (0..displays.len()).collect();
+    order.sort_by_key(|&i| (displays[i].x, displays[i].y));
+
+    let mut cur_x = 0i32;
+    for &idx in &order {
+        displays[idx].x = cur_x;
+        cur_x += displays[idx].width as i32;
+    }
+    center_primary_layout(displays);
+}
+
+/// Switches Windows display topology between Extended (`clone = false`) and Mirrored/Clone (`clone = true`)
+/// using the documented Windows `SetDisplayConfig` API.
+pub fn set_windows_topology_clone(clone: bool) -> Result<String, String> {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::Devices::Display::{
+            SDC_APPLY, SDC_TOPOLOGY_CLONE, SDC_TOPOLOGY_EXTEND, SetDisplayConfig,
+        };
+        let flags = if clone {
+            SDC_TOPOLOGY_CLONE | SDC_APPLY
+        } else {
+            SDC_TOPOLOGY_EXTEND | SDC_APPLY
+        };
+        let rc = SetDisplayConfig(None, None, flags);
+        if rc == 0 {
+            Ok(if clone {
+                "Switched monitors to Mirrored (Clone) mode ✓".into()
+            } else {
+                "Switched monitors to Extended mode ✓".into()
+            })
+        } else {
+            Err(format!("Windows SetDisplayConfig returned error {rc}"))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = clone;
+        Ok("Topology updated".into())
+    }
+}
+
+/// Opens NVIDIA Control Panel (`nvcplui.exe`) cleanly on a background STA thread so the user
+/// can configure or span NVIDIA Surround topologies.
+pub fn open_nvidia_surround_setup() -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        std::thread::spawn(|| {
+            use windows::Win32::System::Com::{
+                COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+            };
+            use windows::Win32::UI::Shell::ShellExecuteW;
+            use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+            use windows::core::PCWSTR;
+
+            let op: Vec<u16> = "open\0".encode_utf16().collect();
+            let target: Vec<u16> = "nvcplui.exe\0".encode_utf16().collect();
+            unsafe {
+                let com_ok =
+                    CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
+                let _ = ShellExecuteW(
+                    None,
+                    PCWSTR(op.as_ptr()),
+                    PCWSTR(target.as_ptr()),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    SW_SHOWNORMAL,
+                );
+                if com_ok {
+                    CoUninitialize();
+                }
+            }
+        });
+        Ok("Opened NVIDIA Control Panel (Configure Surround / PhysX)".into())
+    }
+    #[cfg(not(windows))]
+    {
+        Ok("NVIDIA Control Panel only available on Windows".into())
+    }
+}
+
+/// Applies an edited layout of displays (positions, resolutions, refresh rates, rotations 0/90/180/270°,
+/// primary flag, and mirror/extend mode) atomically via Windows `ChangeDisplaySettingsExW`.
+pub fn apply_display_layout(displays: &[DisplayInfo]) -> Result<String, String> {
+    if displays.is_empty() {
+        return Err("No displays to apply".into());
+    }
+    if displays.len() > 1 && displays.iter().any(|d| d.mirrored) {
+        return set_windows_topology_clone(true);
+    }
+
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::Graphics::Gdi::{
+            CDS_NORESET, CDS_SET_PRIMARY, CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW,
+            DEVMODE_DISPLAY_ORIENTATION, DEVMODEW, DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY,
+            DM_DISPLAYORIENTATION, DM_PELSHEIGHT, DM_PELSWIDTH, DM_POSITION,
+            ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_FLAGS, EnumDisplaySettingsExW,
+        };
+        use windows::core::PCWSTR;
+
+        let mut applied = 0usize;
+        for disp in displays {
+            let dev_w: Vec<u16> = disp.device_name.encode_utf16().chain(Some(0)).collect();
+            let mut dm = DEVMODEW {
+                dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            if !EnumDisplaySettingsExW(
+                PCWSTR(dev_w.as_ptr()),
+                ENUM_CURRENT_SETTINGS,
+                &mut dm,
+                ENUM_DISPLAY_SETTINGS_FLAGS(0),
+            )
+            .as_bool()
+            {
+                continue;
+            }
+            let orient_code = match disp.orientation_deg % 360 {
+                90 => 1u32,
+                180 => 2u32,
+                270 => 3u32,
+                _ => 0u32,
+            };
+            dm.dmPelsWidth = disp.width;
+            dm.dmPelsHeight = disp.height;
+            dm.dmDisplayFrequency = disp.refresh_hz;
+            dm.Anonymous1.Anonymous2.dmPosition.x = disp.x;
+            dm.Anonymous1.Anonymous2.dmPosition.y = disp.y;
+            dm.Anonymous1.Anonymous2.dmDisplayOrientation =
+                DEVMODE_DISPLAY_ORIENTATION(orient_code);
+            dm.dmFields = DM_PELSWIDTH
+                | DM_PELSHEIGHT
+                | DM_DISPLAYFREQUENCY
+                | DM_POSITION
+                | DM_DISPLAYORIENTATION;
+
+            let mut flags = CDS_UPDATEREGISTRY | CDS_NORESET;
+            if disp.is_primary {
+                flags |= CDS_SET_PRIMARY;
+            }
+            let rc = ChangeDisplaySettingsExW(PCWSTR(dev_w.as_ptr()), Some(&dm), None, flags, None);
+            if rc == DISP_CHANGE_SUCCESSFUL {
+                applied += 1;
+            }
+        }
+        let commit = ChangeDisplaySettingsExW(PCWSTR::null(), None, None, Default::default(), None);
+        if commit == DISP_CHANGE_SUCCESSFUL {
+            Ok(format!("Applied layout ({applied} display(s) updated) ✓"))
+        } else {
+            Err(format!("Windows display commit returned code {}", commit.0))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(format!("Applied {} display(s)", displays.len()))
+    }
 }
 
 pub fn delete_display_profile(name: &str) -> Result<String, String> {
@@ -488,64 +807,11 @@ pub fn delete_display_profile(name: &str) -> Result<String, String> {
     Ok(format!("Deleted display profile '{name}'"))
 }
 
-/// Re-applies resolution, position, and refresh rate for all displays in the named profile
+/// Re-applies resolution, position, rotation, and refresh rate for all displays in the named profile
 /// using Windows `ChangeDisplaySettingsExW` (`CDS_UPDATEREGISTRY | CDS_NORESET` + final flush).
 pub fn apply_display_profile(profile: &DisplayProfile) -> Result<String, String> {
-    #[cfg(windows)]
-    unsafe {
-        use windows::Win32::Graphics::Gdi::{
-            CDS_NORESET, CDS_SET_PRIMARY, CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW,
-            DEVMODEW, DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY, DM_PELSWIDTH, DM_PELSHEIGHT,
-            DM_POSITION, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_FLAGS,
-            EnumDisplaySettingsExW,
-        };
-        use windows::core::PCWSTR;
-
-        let mut applied = 0usize;
-        for disp in &profile.expected_displays {
-            let dev_w: Vec<u16> = disp.device_name.encode_utf16().chain(Some(0)).collect();
-            let mut dm = DEVMODEW {
-                dmSize: std::mem::size_of::<DEVMODEW>() as u16,
-                ..Default::default()
-            };
-            if !EnumDisplaySettingsExW(
-                PCWSTR(dev_w.as_ptr()),
-                ENUM_CURRENT_SETTINGS,
-                &mut dm,
-                ENUM_DISPLAY_SETTINGS_FLAGS(0),
-            )
-            .as_bool()
-            {
-                continue;
-            }
-            dm.dmPelsWidth = disp.width;
-            dm.dmPelsHeight = disp.height;
-            dm.dmDisplayFrequency = disp.refresh_hz;
-            dm.Anonymous1.Anonymous2.dmPosition.x = disp.x;
-            dm.Anonymous1.Anonymous2.dmPosition.y = disp.y;
-            dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_POSITION;
-
-            let mut flags = CDS_UPDATEREGISTRY | CDS_NORESET;
-            if disp.is_primary {
-                flags |= CDS_SET_PRIMARY;
-            }
-            let rc = ChangeDisplaySettingsExW(PCWSTR(dev_w.as_ptr()), Some(&dm), None, flags, None);
-            if rc == DISP_CHANGE_SUCCESSFUL {
-                applied += 1;
-            }
-        }
-        // Commit staged changes atomically
-        let commit = ChangeDisplaySettingsExW(PCWSTR::null(), None, None, Default::default(), None);
-        if commit == DISP_CHANGE_SUCCESSFUL {
-            Ok(format!("Applied '{}' ({applied} displays committed)", profile.name))
-        } else {
-            Err(format!("Windows display commit returned code {}", commit.0))
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        Ok(format!("Simulated apply of '{}'", profile.name))
-    }
+    apply_display_layout(&profile.expected_displays)
+        .map(|_| format!("Applied '{}' ({} display(s) committed) ✓", profile.name, profile.expected_displays.len()))
 }
 
 pub fn short_dev(dev: &str) -> &str {
@@ -556,4 +822,50 @@ pub fn short_dev(dev: &str) -> &str {
 fn utf16_to_string(buf: &[u16]) -> String {
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..len])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mock_disp(name: &str, x: i32, y: i32, w: u32, h: u32, primary: bool) -> DisplayInfo {
+        DisplayInfo {
+            device_name: name.into(),
+            adapter_name: "RTX 5080".into(),
+            friendly_name: name.into(),
+            connector: "DP".into(),
+            x,
+            y,
+            width: w,
+            height: h,
+            refresh_hz: 240,
+            bits_per_pel: 32,
+            orientation_deg: 0,
+            mirrored: false,
+            is_primary: primary,
+            is_surround_span: false,
+        }
+    }
+
+    #[test]
+    fn test_rotate_align_and_snap() {
+        let mut ds = vec![
+            mock_disp("D1", 0, 0, 3440, 1440, true),
+            mock_disp("D2", 3600, 120, 2560, 1440, false),
+        ];
+
+        // Rotate D2 to 90° portrait -> swaps width/height to 1440x2560
+        rotate_display(&mut ds[1], 90);
+        assert_eq!((ds[1].width, ds[1].height, ds[1].orientation_deg), (1440, 2560, 90));
+
+        // Vertical center align -> D2 centered vertically relative to 1440px tall D1
+        align_displays_vcenter(&mut ds);
+        assert_eq!(ds[0].y, 0);
+        assert_eq!(ds[1].y, 720 - 1280);
+
+        // Snap horizontal seamless -> D2 starts immediately at x = 3440
+        snap_displays_horizontal(&mut ds);
+        assert_eq!(ds[0].x, 0);
+        assert_eq!(ds[1].x, 3440);
+    }
 }

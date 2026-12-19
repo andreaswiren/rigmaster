@@ -1,7 +1,8 @@
 use crate::backend::{
     autostart, config_timeline,
     iracing_quickrace::{QuickRaceBindEvent, QuickRaceBindingWatcher, scan_iracing_ai_presets},
-    marvin_ffb, nvidia_surround,
+    marvin_ffb,
+    nvidia_surround::{self, DisplayInfo, SupportedDisplayMode},
     rig_controller::{
         BigScreenMinimizeAction, BigScreenToggleEvent, BigScreenToggleWatcher,
         RigControllerEngine, RigControllerVisualState, RigNavAction, vk_name,
@@ -11,6 +12,7 @@ use crate::backend::{
 use crate::state::{ActiveWorkspace, AppBackend, OsdPosition};
 use crate::theme::PitwallTheme as T;
 use crate::ui::launcher_overlay::GameLauncherOverlayView;
+use crate::ui::monitor_id_overlay::MonitorIdBadgeView;
 use crate::ui::osd_popup::OsdPopupView;
 use crate::ui::sound_overlay::SoundOverlayView;
 use crate::ui::{
@@ -20,7 +22,7 @@ use crate::ui::{
 use gpui_kit::component::input::{EditorState, InputState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
@@ -64,6 +66,15 @@ pub struct RigmasterShell {
     pub launcher_overlay_window: Option<AnyWindowHandle>,
     pub launcher_overlay_opening: bool,
     pub launcher_overlay_manual_preview: bool,
+    // Interactive Monitor Setup Layout Editor & Physical Monitor ID Badges
+    pub display_draft: Vec<DisplayInfo>,
+    pub display_draft_dirty: bool,
+    pub selected_display_idx: usize,
+    pub display_move_step_px: i32,
+    pub display_modes_cache: HashMap<String, Vec<SupportedDisplayMode>>,
+    pub display_drag_state: Option<(usize, f32, f32, i32, i32, f32)>,
+    pub show_monitor_ids: bool,
+    pub monitor_id_windows: Vec<AnyWindowHandle>,
     last_watchdog_running: bool,
     overlay_window: Option<AnyWindowHandle>,
     osd_window: Option<AnyWindowHandle>,
@@ -204,6 +215,14 @@ impl RigmasterShell {
             launcher_overlay_window: None,
             launcher_overlay_opening: false,
             launcher_overlay_manual_preview: false,
+            display_draft: Vec::new(),
+            display_draft_dirty: false,
+            selected_display_idx: 0,
+            display_move_step_px: 10,
+            display_modes_cache: HashMap::new(),
+            display_drag_state: None,
+            show_monitor_ids: false,
+            monitor_id_windows: Vec::new(),
             last_watchdog_running: false,
             overlay_window: None,
             osd_window: None,
@@ -467,6 +486,63 @@ impl RigmasterShell {
                 }
             }
         }
+    }
+
+    pub fn ensure_display_draft(&mut self) {
+        if !self.display_draft_dirty {
+            let live = self.backend.snapshot.read().displays.live_displays.clone();
+            if !live.is_empty() {
+                self.display_draft = live;
+            }
+        }
+        if self.selected_display_idx >= self.display_draft.len() && !self.display_draft.is_empty() {
+            self.selected_display_idx = 0;
+        }
+        if let Some(sel) = self.display_draft.get(self.selected_display_idx) {
+            let dev = sel.device_name.clone();
+            if !dev.is_empty() && !self.display_modes_cache.contains_key(&dev) {
+                let modes = nvidia_surround::enumerate_supported_modes(&dev);
+                self.display_modes_cache.insert(dev, modes);
+            }
+        }
+    }
+
+    pub fn toggle_monitor_ids(&mut self, cx: &mut Context<Self>) {
+        if self.show_monitor_ids || !self.monitor_id_windows.is_empty() {
+            self.show_monitor_ids = false;
+            for h in self.monitor_id_windows.drain(..) {
+                let _ = h.update(cx, |_, window, _| {
+                    window.remove_window();
+                });
+            }
+            self.backend.set_toast("Monitor ID overlays hidden");
+            cx.notify();
+            return;
+        }
+
+        self.show_monitor_ids = true;
+        let live = self.backend.snapshot.read().displays.live_displays.clone();
+        let tasks = MonitorIdBadgeView::open_all_badges(&live, cx);
+        let count = tasks.len();
+        for task in tasks {
+            cx.spawn(async move |this, cx| {
+                if let Ok(handle) = task.await {
+                    let _ = this.update(cx, |shell, cx| {
+                        if shell.show_monitor_ids {
+                            shell.monitor_id_windows.push(handle);
+                        } else {
+                            let _ = handle.update(cx, |_, window, _| {
+                                window.remove_window();
+                            });
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
+        self.backend
+            .set_toast(format!("Showing Monitor ID numbers on {count} physical screen(s)"));
+        cx.notify();
     }
 
     pub fn toggle_launcher_overlay_preview(&mut self, cx: &mut Context<Self>) {
@@ -1009,7 +1085,10 @@ impl Render for RigmasterShell {
         // Active Workspace Body
         let content = match self.workspace {
             ActiveWorkspace::Cockpit => dashboard::render_cockpit(self, cx),
-            ActiveWorkspace::Displays => displays_view::render_displays(self, cx),
+            ActiveWorkspace::Displays => {
+                self.ensure_display_draft();
+                displays_view::render_displays(self, cx)
+            }
             ActiveWorkspace::Audio => audio_view::render_audio(self, cx),
             ActiveWorkspace::Hardware => hardware_view::render_hardware(self, cx),
             ActiveWorkspace::Compliance => compliance_view::render_compliance(self, cx),
