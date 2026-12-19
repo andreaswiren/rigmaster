@@ -534,7 +534,7 @@ pub fn render_settings(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
     let paths_card = modular_card(
         "Detected Paths, Storage & Diagnostics",
         shell.edit_layout,
-        div().text_size(px(10.5)).text_color(T::muted()).child("v2.10.0 · Rust GPUI"),
+        div().text_size(px(10.5)).text_color(T::muted()).child("v2.11.0 · Rust GPUI"),
         div()
             .flex()
             .flex_col()

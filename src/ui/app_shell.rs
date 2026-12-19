@@ -4,12 +4,13 @@ use crate::theme::PitwallTheme as T;
 use crate::ui::osd_popup::OsdPopupView;
 use crate::ui::sound_overlay::SoundOverlayView;
 use crate::ui::{
-    audio_view, compliance_view, dashboard, displays_view, hardware_view, pill_btn,
+    audio_view, compliance_view, dashboard, displays_view, hardware_view, installer_view, pill_btn,
     render_led_meters, settings_view, timeline_view,
 };
 use gpui_kit::component::input::{EditorState, InputState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
@@ -29,6 +30,8 @@ pub struct RigmasterShell {
     pub selected_marvin_idx: usize,
     pub hardware_tab: u8, // 0 = Live Inputs & HID, 1 = 5-Brand Catalog & Profiles
     pub catalog_brand_idx: usize,
+    pub installer_filter: u8, // 0 = All, 1 = Missing, 2 = SimCore, 3 = Hardware, 4 = Utilities
+    pub installer_selected: HashSet<String>,
     overlay_window: Option<AnyWindowHandle>,
     osd_window: Option<AnyWindowHandle>,
     osd_opening: bool,
@@ -123,6 +126,8 @@ impl RigmasterShell {
             selected_marvin_idx: 0,
             hardware_tab: 0,
             catalog_brand_idx: 0,
+            installer_filter: 0,
+            installer_selected: HashSet::new(),
             overlay_window: None,
             osd_window: None,
             osd_opening: false,
@@ -296,7 +301,7 @@ impl Render for RigmasterShell {
                             .bg(T::elevated())
                             .text_size(px(10.0))
                             .text_color(T::text_sec())
-                            .child("v2.10 · Rust GPUI"),
+                            .child("v2.11 · Rust GPUI"),
                     ),
             )
             .child(
@@ -556,6 +561,7 @@ impl Render for RigmasterShell {
             ActiveWorkspace::Hardware => hardware_view::render_hardware(self, cx),
             ActiveWorkspace::Compliance => compliance_view::render_compliance(self, cx),
             ActiveWorkspace::Timeline => timeline_view::render_timeline(self, cx),
+            ActiveWorkspace::Installer => installer_view::render_installer(self, cx),
             ActiveWorkspace::Settings => settings_view::render_settings(self, cx),
         };
 

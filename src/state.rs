@@ -1,4 +1,5 @@
 use crate::backend::{
+    app_installer::{self, InstallerSnapshot},
     audio_meter::AudioMeterSnapshot,
     audio_sonar::SonarStatus,
     config_timeline::ConfigTimelineSnapshot,
@@ -23,6 +24,7 @@ pub enum ActiveWorkspace {
     Hardware,
     Compliance,
     Timeline,
+    Installer,
     Settings,
 }
 
@@ -35,6 +37,7 @@ impl ActiveWorkspace {
             Self::Hardware,
             Self::Compliance,
             Self::Timeline,
+            Self::Installer,
             Self::Settings,
         ]
     }
@@ -47,6 +50,7 @@ impl ActiveWorkspace {
             Self::Hardware => "Hardware Live",
             Self::Compliance => "Marvin & SimHub",
             Self::Timeline => "Config Timeline",
+            Self::Installer => "Apps & Installer",
             Self::Settings => "Settings",
         }
     }
@@ -59,6 +63,7 @@ impl ActiveWorkspace {
             Self::Hardware => "◎",
             Self::Compliance => "⚡",
             Self::Timeline => "◷",
+            Self::Installer => "⬇",
             Self::Settings => "⚙",
         }
     }
@@ -337,6 +342,7 @@ pub struct AppBackend {
     pub snapshot: Arc<RwLock<SharedSnapshot>>,
     pub settings: Arc<RwLock<PersistedSettings>>,
     pub osd_state: Arc<RwLock<OsdState>>,
+    pub installer: Arc<RwLock<InstallerSnapshot>>,
     pub audio_device_request: Arc<RwLock<Option<Option<String>>>>,
     pub recalibrate_hw_flag: Arc<RwLock<bool>>,
     pub reset_tested_btns_flag: Arc<RwLock<bool>>,
@@ -355,6 +361,7 @@ impl AppBackend {
         let settings = Arc::new(RwLock::new(loaded));
         let snapshot = Arc::new(RwLock::new(SharedSnapshot::default()));
         let osd_state = Arc::new(RwLock::new(OsdState::default()));
+        let installer = Arc::new(RwLock::new(InstallerSnapshot::default()));
         let audio_device_request = Arc::new(RwLock::new(None));
         let recalibrate_hw_flag = Arc::new(RwLock::new(false));
         let reset_tested_btns_flag = Arc::new(RwLock::new(false));
@@ -365,12 +372,22 @@ impl AppBackend {
             snapshot: snapshot.clone(),
             settings: settings.clone(),
             osd_state: osd_state.clone(),
+            installer: installer.clone(),
             audio_device_request: audio_device_request.clone(),
             recalibrate_hw_flag: recalibrate_hw_flag.clone(),
             reset_tested_btns_flag: reset_tested_btns_flag.clone(),
             fanatec_write_queue: fanatec_write_queue.clone(),
             mouse_learn_target: mouse_learn_target.clone(),
         };
+
+        // Initial background catalog scan for Apps & Installer
+        {
+            let inst = installer.clone();
+            std::thread::spawn(move || {
+                let scanned = app_installer::scan_catalog(None);
+                *inst.write() = scanned;
+            });
+        }
 
         // Fast 30Hz polling thread: WASAPI per-channel audio meter + Hardware HID/Joystick inputs
         {
@@ -619,6 +636,25 @@ impl AppBackend {
         let dur = self.settings.read().osd.duration_ms;
         let dev = self.snapshot.read().audio_meter.device_name.clone();
         self.push_osd(OsdNotification::sample_volume(&dev, dur));
+    }
+
+    pub fn rescan_installer(&self) {
+        let inst = self.installer.clone();
+        std::thread::spawn(move || {
+            let prev = inst.read().clone();
+            let scanned = app_installer::scan_catalog(Some(&prev));
+            *inst.write() = scanned;
+        });
+    }
+
+    pub fn install_catalog_apps(&self, app_ids: Vec<String>) {
+        let backend_clone = self.clone();
+        match app_installer::start_install_batch(self.installer.clone(), app_ids, move || {
+            backend_clone.force_refresh_slow();
+        }) {
+            Ok(msg) => self.set_toast(msg),
+            Err(err) => self.set_toast(err),
+        }
     }
 
     pub fn set_toast(&self, msg: impl Into<String>) {
