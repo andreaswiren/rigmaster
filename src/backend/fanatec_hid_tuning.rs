@@ -1,4 +1,7 @@
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Decoded hardware tuning setup for a single Fanatec wheel base slot (`S_1..S_5` or `A_S`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -610,4 +613,571 @@ fn select_and_read_rx(h: windows::Win32::Foundation::HANDLE, hid_slot_byte: u8) 
         }
     }
     read_current_rx(h)
+}
+
+// ============================================================================
+// FANATEC STEERING WHEEL REV-LED, FLAG-LED & DISPLAY HID CONTROL
+// Supports both:
+//   1. 64-byte RGB HID endpoint (col03, Out=64): Podium BME, Formula V2.5, ClubSport RS, etc.
+//      - [0xFF, 0x01, 0x00, 9x BGR565 BE] -> 9 RGB RevLEDs
+//      - [0xFF, 0x01, 0x01, 6x BGR565 BE] -> 6 RGB FlagLEDs (3 Right + 3 Left)
+//   2. 8-byte Command HID endpoint (col01, Out=8): Standard 9-LED strip, Wheelbase LEDs, 7-Seg Display
+//      - [0x01, 0xF8, 0x09, 0x08, hi, lo, 0, 0] -> 9-bit Wheel RevLEDs
+//      - [0x01, 0xF8, 0x13, mask, 0, 0, 0, 0]   -> Wheelbase LEDs
+//      - [0x01, 0xF8, 0x09, 0x01, 0x02, 0, 0, 0]-> Clear 7-Segment / Display
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RevLedTestPattern {
+    RpmSweep,
+    FlagCycle,
+    AllPulse,
+}
+
+impl RevLedTestPattern {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::RpmSweep => "RPM Sweep",
+            Self::FlagCycle => "Flag LEDs",
+            Self::AllPulse => "All LEDs",
+        }
+    }
+}
+
+/// Live mirror of the wheel RevLEDs & FlagLEDs shown inside Hardware Live during tests / reset.
+#[derive(Clone, Debug, Default)]
+pub struct RevLedPreviewState {
+    pub test_running: bool,
+    pub active_pattern: String,
+    /// 9 RevLEDs (`0x00RRGGBB`, `0` = off)
+    pub rev_rgb: [u32; 9],
+    /// 3 Left FlagLEDs (`0x00RRGGBB`, `0` = off)
+    pub flag_left_rgb: [u32; 3],
+    /// 3 Right FlagLEDs (`0x00RRGGBB`, `0` = off)
+    pub flag_right_rgb: [u32; 3],
+    pub last_action: String,
+}
+
+/// Encodes 24-bit `0x00RRGGBB` to Fanatec's native 16-bit BGR565 word
+/// (`(blue>>3)<<11 | (green>>2)<<5 | (red>>3)`).
+pub fn rgb_to_bgr565(rgb: u32) -> u16 {
+    let r = ((rgb >> 16) & 0xFF) as u16;
+    let g = ((rgb >> 8) & 0xFF) as u16;
+    let b = (rgb & 0xFF) as u16;
+    ((b >> 3) << 11) | ((g >> 2) << 5) | (r >> 3)
+}
+
+/// Builds the 64-byte Fanatec RGB RevLED report (`[0xFF, 0x01, 0x00, 9 × BGR565 BE]`).
+pub fn build_rgb_rev_led_report(rev_rgb: &[u32; 9]) -> [u8; 64] {
+    let mut tx = [0u8; 64];
+    tx[0] = 0xFF;
+    tx[1] = 0x01;
+    tx[2] = 0x00;
+    for (i, &c) in rev_rgb.iter().enumerate() {
+        let bgr = rgb_to_bgr565(c);
+        tx[3 + i * 2] = (bgr >> 8) as u8;
+        tx[3 + i * 2 + 1] = (bgr & 0xFF) as u8;
+    }
+    tx
+}
+
+/// Builds the 64-byte Fanatec RGB FlagLED report (`[0xFF, 0x01, 0x01, 3×Right + 3×Left BGR565 BE]`).
+pub fn build_rgb_flag_led_report(left: &[u32; 3], right: &[u32; 3]) -> [u8; 64] {
+    let mut tx = [0u8; 64];
+    tx[0] = 0xFF;
+    tx[1] = 0x01;
+    tx[2] = 0x01;
+    for i in 0..3 {
+        let bgr_r = rgb_to_bgr565(right[i]);
+        tx[3 + i * 2] = (bgr_r >> 8) as u8;
+        tx[3 + i * 2 + 1] = (bgr_r & 0xFF) as u8;
+    }
+    for i in 0..3 {
+        let bgr_l = rgb_to_bgr565(left[i]);
+        tx[9 + i * 2] = (bgr_l >> 8) as u8;
+        tx[9 + i * 2 + 1] = (bgr_l & 0xFF) as u8;
+    }
+    tx
+}
+
+/// Builds the 8-byte Fanatec legacy wheel RevLED bitmask report (`[0x01, 0xF8, 0x09, 0x08, hi, lo, 0, 0]`).
+pub fn build_legacy_rev_led_report(mask: u16) -> [u8; 8] {
+    [
+        0x01,
+        0xF8,
+        0x09,
+        0x08,
+        ((mask >> 8) & 0xFF) as u8,
+        (mask & 0xFF) as u8,
+        0x00,
+        0x00,
+    ]
+}
+
+/// Builds the 8-byte Fanatec wheelbase RevLED report (`[0x01, 0xF8, 0x13, mask, 0, 0, 0, 0]`).
+pub fn build_wheelbase_led_report(mask: u8) -> [u8; 8] {
+    [0x01, 0xF8, 0x13, mask, 0x00, 0x00, 0x00, 0x00]
+}
+
+/// Builds the 8-byte Fanatec 7-segment display clear report (`[0x01, 0xF8, 0x09, 0x01, 0x02, 0, 0, 0]`).
+pub fn build_display_clear_report() -> [u8; 8] {
+    [0x01, 0xF8, 0x09, 0x01, 0x02, 0x00, 0x00, 0x00]
+}
+
+#[cfg(windows)]
+fn find_fanatec_legacy_hid_path() -> Option<String> {
+    use windows::Win32::Devices::DeviceAndDriverInstallation::{
+        DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
+        SP_DEVICE_INTERFACE_DETAIL_DATA_W, SetupDiDestroyDeviceInfoList,
+        SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
+    };
+    use windows::Win32::Devices::HumanInterfaceDevice::{
+        HIDP_CAPS, HidD_FreePreparsedData, HidD_GetHidGuid, HidD_GetPreparsedData, HidP_GetCaps,
+    };
+    use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows::core::PCWSTR;
+
+    unsafe {
+        let hid_guid = HidD_GetHidGuid();
+        let dev_info = SetupDiGetClassDevsW(
+            Some(&hid_guid),
+            PCWSTR::null(),
+            None,
+            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+        )
+        .ok()?;
+
+        let mut found_path: Option<String> = None;
+        let mut idx = 0u32;
+        loop {
+            let mut if_data = SP_DEVICE_INTERFACE_DATA {
+                cbSize: std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
+                ..Default::default()
+            };
+            if SetupDiEnumDeviceInterfaces(dev_info, None, &hid_guid, idx, &mut if_data).is_err() {
+                break;
+            }
+            idx += 1;
+
+            let mut req_size = 0u32;
+            let _ = SetupDiGetDeviceInterfaceDetailW(
+                dev_info,
+                &if_data,
+                None,
+                0,
+                Some(&mut req_size),
+                None,
+            );
+            if req_size == 0 {
+                continue;
+            }
+            let mut buf = vec![0u8; req_size as usize];
+            let detail = buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
+            (*detail).cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+            if SetupDiGetDeviceInterfaceDetailW(
+                dev_info,
+                &if_data,
+                Some(detail),
+                req_size,
+                None,
+                None,
+            )
+            .is_err()
+            {
+                continue;
+            }
+
+            let path_ptr = std::ptr::addr_of!((*detail).DevicePath) as *const u16;
+            let mut len = 0usize;
+            while *path_ptr.add(len) != 0 {
+                len += 1;
+            }
+            let path = String::from_utf16_lossy(std::slice::from_raw_parts(path_ptr, len));
+            if !path.to_lowercase().contains("vid_0eb7") {
+                continue;
+            }
+
+            let wpath: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+            let h = CreateFileW(
+                PCWSTR(wpath.as_ptr()),
+                GENERIC_READ.0 | GENERIC_WRITE.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED,
+                None,
+            );
+            let Ok(handle) = h else { continue };
+            if handle == INVALID_HANDLE_VALUE {
+                continue;
+            }
+
+            let mut preparsed =
+                windows::Win32::Devices::HumanInterfaceDevice::PHIDP_PREPARSED_DATA::default();
+            let mut matched = false;
+            if HidD_GetPreparsedData(handle, &mut preparsed) {
+                let mut caps = HIDP_CAPS::default();
+                if HidP_GetCaps(preparsed, &mut caps).is_ok() && caps.OutputReportByteLength == 8 {
+                    matched = true;
+                }
+                let _ = HidD_FreePreparsedData(preparsed);
+            }
+            let _ = CloseHandle(handle);
+
+            if matched {
+                found_path = Some(path);
+                break;
+            }
+        }
+
+        let _ = SetupDiDestroyDeviceInfoList(dev_info);
+        found_path
+    }
+}
+
+#[cfg(windows)]
+fn send_report_8(h: windows::Win32::Foundation::HANDLE, tx: &[u8; 8]) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, GetLastError, WAIT_OBJECT_0};
+    use windows::Win32::Storage::FileSystem::WriteFile;
+    use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+    unsafe {
+        let Ok(ev) = CreateEventW(None, true, false, None) else {
+            return false;
+        };
+        let mut ov = OVERLAPPED {
+            hEvent: ev,
+            ..Default::default()
+        };
+        let mut written = 0u32;
+        let ok = WriteFile(h, Some(tx), Some(&mut written), Some(&mut ov)).is_ok();
+        if !ok && GetLastError() == ERROR_IO_PENDING {
+            if WaitForSingleObject(ev, 200) == WAIT_OBJECT_0 {
+                let _ = GetOverlappedResult(h, &ov, &mut written, false);
+            } else {
+                let _ = CancelIoEx(h, Some(&ov));
+            }
+        }
+        let _ = CloseHandle(ev);
+        written == 8
+    }
+}
+
+#[cfg(windows)]
+fn send_led_frame(
+    path64: Option<&str>,
+    path8: Option<&str>,
+    rev_rgb: &[u32; 9],
+    flag_left: &[u32; 3],
+    flag_right: &[u32; 3],
+) -> bool {
+    let mut sent_any = false;
+    if let Some(p64) = path64 {
+        let r_rev = build_rgb_rev_led_report(rev_rgb);
+        let r_flg = build_rgb_flag_led_report(flag_left, flag_right);
+        if hid_with_handle(p64, |h| {
+            let a = send_report(h, &r_rev);
+            let b = send_report(h, &r_flg);
+            Some(a || b)
+        })
+        .unwrap_or(false)
+        {
+            sent_any = true;
+        }
+    }
+    if let Some(p8) = path8 {
+        let mut mask = 0u16;
+        for (i, &c) in rev_rgb.iter().enumerate() {
+            if c != 0 {
+                mask |= 1u16 << i;
+            }
+        }
+        let r_leg = build_legacy_rev_led_report(mask);
+        let r_base = build_wheelbase_led_report((mask & 0xFF) as u8);
+        if hid_with_handle(p8, |h| {
+            let a = send_report_8(h, &r_leg);
+            let b = send_report_8(h, &r_base);
+            Some(a || b)
+        })
+        .unwrap_or(false)
+        {
+            sent_any = true;
+        }
+    }
+    sent_any
+}
+
+/// Immediately clears all Fanatec RevLEDs, FlagLEDs, and Wheelbase LEDs across both
+/// 64-byte RGB (`col03`) and 8-byte Legacy (`col01`) HID interfaces.
+pub fn clear_all_fanatec_leds() -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        let p64 = find_fanatec_tuning_hid_path();
+        let p8 = find_fanatec_legacy_hid_path();
+        if p64.is_none() && p8.is_none() {
+            return Err("No Fanatec wheel base HID interface detected".into());
+        }
+        let ok = send_led_frame(p64.as_deref(), p8.as_deref(), &[0; 9], &[0; 3], &[0; 3]);
+        if ok {
+            Ok("Cleared Fanatec RevLEDs & FlagLEDs ✓".into())
+        } else {
+            Err("Fanatec HID endpoint did not accept LED clear packet".into())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Ok("Cleared Fanatec RevLEDs".into())
+    }
+}
+
+/// Breaks stuck/frozen Fanatec wheel RevLEDs & FlagLEDs by pulsing a brief hardware re-sync
+/// across both RGB (`col03`) and Legacy (`col01`) HID endpoints, clearing stuck 7-segment
+/// display segments, and writing double all-off frames.
+pub fn unfreeze_reset_fanatec_leds(
+    preview: &Arc<RwLock<RevLedPreviewState>>,
+) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        let p64 = find_fanatec_tuning_hid_path();
+        let p8 = find_fanatec_legacy_hid_path();
+        if p64.is_none() && p8.is_none() {
+            return Err("No Fanatec wheel base HID interface detected".into());
+        }
+
+        // Step 1: Immediate clear
+        let _ = send_led_frame(p64.as_deref(), p8.as_deref(), &[0; 9], &[0; 3], &[0; 3]);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        // Step 2: Brief soft-white re-sync pulse (breaks latched MCU LED frame)
+        let dim = [0x181818u32; 9];
+        let dim_f = [0x181818u32; 3];
+        let _ = send_led_frame(p64.as_deref(), p8.as_deref(), &dim, &dim_f, &dim_f);
+        {
+            let mut pr = preview.write();
+            pr.rev_rgb = dim;
+            pr.flag_left_rgb = dim_f;
+            pr.flag_right_rgb = dim_f;
+            pr.last_action = "Resetting & unfreezing wheel LEDs…".into();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(35));
+
+        // Step 3: Double clear across RGB RevLEDs, FlagLEDs, Legacy RevLEDs, Base LEDs, and Display
+        let ok = send_led_frame(p64.as_deref(), p8.as_deref(), &[0; 9], &[0; 3], &[0; 3]);
+        if let Some(ref path8) = p8 {
+            let clr_disp = build_display_clear_report();
+            let _ = hid_with_handle(path8, |h| Some(send_report_8(h, &clr_disp)));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(45));
+        let _ = send_led_frame(p64.as_deref(), p8.as_deref(), &[0; 9], &[0; 3], &[0; 3]);
+
+        {
+            let mut pr = preview.write();
+            pr.test_running = false;
+            pr.active_pattern.clear();
+            pr.rev_rgb = [0; 9];
+            pr.flag_left_rgb = [0; 3];
+            pr.flag_right_rgb = [0; 3];
+            pr.last_action = "Unfroze & cleared RevLEDs + FlagLEDs ✓".into();
+        }
+
+        if ok {
+            Ok("Unfroze & reset Fanatec RevLEDs, FlagLEDs & Display ✓".into())
+        } else {
+            Err("Fanatec HID did not respond to LED reset".into())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = preview;
+        Ok("Unfroze Fanatec LEDs".into())
+    }
+}
+
+/// Runs an animated hardware LED test sequence on the connected Fanatec steering wheel while
+/// mirroring every LED frame live into `preview` for on-screen verification.
+pub fn run_rev_led_test(
+    pattern: RevLedTestPattern,
+    preview: Arc<RwLock<RevLedPreviewState>>,
+    stop_flag: Arc<AtomicBool>,
+    toast_snap: Arc<RwLock<crate::state::SharedSnapshot>>,
+) {
+    stop_flag.store(false, Ordering::Relaxed);
+    {
+        let mut pr = preview.write();
+        pr.test_running = true;
+        pr.active_pattern = pattern.label().into();
+        pr.last_action = format!("Running {} test…", pattern.label());
+    }
+
+    std::thread::spawn(move || {
+        #[cfg(windows)]
+        let p64 = find_fanatec_tuning_hid_path();
+        #[cfg(windows)]
+        let p8 = find_fanatec_legacy_hid_path();
+
+        let sleep_check = |ms: u64| -> bool {
+            let steps = (ms / 15).max(1);
+            for _ in 0..steps {
+                if stop_flag.load(Ordering::Relaxed) {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            stop_flag.load(Ordering::Relaxed)
+        };
+
+        let emit = |rev: [u32; 9], fl: [u32; 3], fr: [u32; 3]| {
+            {
+                let mut pr = preview.write();
+                pr.rev_rgb = rev;
+                pr.flag_left_rgb = fl;
+                pr.flag_right_rgb = fr;
+            }
+            #[cfg(windows)]
+            let _ = send_led_frame(p64.as_deref(), p8.as_deref(), &rev, &fl, &fr);
+        };
+
+        // Classic motorsport 9-LED strip palette: 3 Green -> 3 Amber/Yellow -> 2 Red -> 1 Cyan/Blue shift
+        const RPM_PALETTE: [u32; 9] = [
+            0x22C55E, 0x22C55E, 0x22C55E, 0xFACC15, 0xFACC15, 0xF59E0B, 0xEF4444, 0xEF4444,
+            0x38BDF8,
+        ];
+
+        match pattern {
+            RevLedTestPattern::RpmSweep => {
+                // Sweep up 1..=9
+                let mut rev = [0u32; 9];
+                for i in 0..9 {
+                    rev[i] = RPM_PALETTE[i];
+                    emit(rev, [0; 3], [0; 3]);
+                    if sleep_check(110) {
+                        break;
+                    }
+                }
+                // Redline shift flash ×4
+                for f in 0..4 {
+                    if stop_flag.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let flash_col = if f % 2 == 0 { 0x38BDF8 } else { 0xEF4444 };
+                    emit([flash_col; 9], [flash_col; 3], [flash_col; 3]);
+                    if sleep_check(115) {
+                        break;
+                    }
+                    emit([0; 9], [0; 3], [0; 3]);
+                    if sleep_check(85) {
+                        break;
+                    }
+                }
+                // Sweep back down 9..0
+                let mut rev_dn = RPM_PALETTE;
+                for i in (0..9).rev() {
+                    if stop_flag.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    rev_dn[i] = 0;
+                    emit(rev_dn, [0; 3], [0; 3]);
+                    if sleep_check(65) {
+                        break;
+                    }
+                }
+            }
+            RevLedTestPattern::FlagCycle => {
+                let flags: &[(&str, u32)] = &[
+                    ("Yellow Flag", 0xFACC15),
+                    ("Blue Flag", 0x38BDF8),
+                    ("Red Flag", 0xEF4444),
+                    ("Green Flag", 0x22C55E),
+                    ("White / Pit", 0xFFFFFF),
+                ];
+                for &(name, col) in flags {
+                    if stop_flag.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    preview.write().last_action = format!("Testing {name}…");
+                    // Flash Left -> Right -> Both
+                    emit([0; 9], [col; 3], [0; 3]);
+                    if sleep_check(180) {
+                        break;
+                    }
+                    emit([0; 9], [0; 3], [col; 3]);
+                    if sleep_check(180) {
+                        break;
+                    }
+                    emit([0, 0, 0, col, col, col, 0, 0, 0], [col; 3], [col; 3]);
+                    if sleep_check(260) {
+                        break;
+                    }
+                }
+            }
+            RevLedTestPattern::AllPulse => {
+                for &col in &[0x22C55E, 0xFACC15, 0xEF4444, 0x38BDF8, 0xFFFFFF] {
+                    if stop_flag.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    emit([col; 9], [col; 3], [col; 3]);
+                    if sleep_check(320) {
+                        break;
+                    }
+                    emit([0; 9], [0; 3], [0; 3]);
+                    if sleep_check(120) {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Always finish cleanly with all LEDs OFF
+        emit([0; 9], [0; 3], [0; 3]);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        emit([0; 9], [0; 3], [0; 3]);
+        {
+            let mut pr = preview.write();
+            pr.test_running = false;
+            pr.active_pattern.clear();
+            pr.rev_rgb = [0; 9];
+            pr.flag_left_rgb = [0; 3];
+            pr.flag_right_rgb = [0; 3];
+            pr.last_action = format!("{} test complete (all LEDs off) ✓", pattern.label());
+        }
+        toast_snap.write().last_toast = Some(format!(
+            "Fanatec {} test finished — LEDs cleared ✓",
+            pattern.label()
+        ));
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_fanatec_led_bgr565_and_reports() {
+        // Pure channels in Fanatec BGR565: R in bits 0..4, G in bits 5..10, B in bits 11..15
+        assert_eq!(rgb_to_bgr565(0x000000), 0x0000);
+        assert_eq!(rgb_to_bgr565(0xFF0000), 0x001F); // Red
+        assert_eq!(rgb_to_bgr565(0x00FF00), 0x07E0); // Green
+        assert_eq!(rgb_to_bgr565(0x0000FF), 0xF800); // Blue
+        assert_eq!(rgb_to_bgr565(0xFFFFFF), 0xFFFF); // White
+
+        let rev = build_rgb_rev_led_report(&[0xFF0000, 0x00FF00, 0x0000FF, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(rev[0], 0xFF);
+        assert_eq!(rev[1], 0x01);
+        assert_eq!(rev[2], 0x00);
+        assert_eq!((rev[3], rev[4]), (0x00, 0x1F)); // LED 1 Red
+        assert_eq!((rev[5], rev[6]), (0x07, 0xE0)); // LED 2 Green
+        assert_eq!((rev[7], rev[8]), (0xF8, 0x00)); // LED 3 Blue
+
+        let flg = build_rgb_flag_led_report(&[0x0000FF; 3], &[0xFF0000; 3]);
+        assert_eq!((flg[0], flg[1], flg[2]), (0xFF, 0x01, 0x01));
+        assert_eq!((flg[3], flg[4]), (0x00, 0x1F)); // Right flag 1 Red
+        assert_eq!((flg[9], flg[10]), (0xF8, 0x00)); // Left flag 1 Blue
+
+        let leg = build_legacy_rev_led_report(0x01FF);
+        assert_eq!(leg, [0x01, 0xF8, 0x09, 0x08, 0x01, 0xFF, 0x00, 0x00]);
+    }
 }

@@ -4,6 +4,7 @@ use crate::backend::{
     audio_sonar::SonarStatus,
     autostart::StartupMode,
     config_timeline::ConfigTimelineSnapshot,
+    fanatec_hid_tuning::{RevLedPreviewState, RevLedTestPattern},
     fov_calculator::FovRigConfig,
     game_watchdog::{GameWatchdogSnapshot, SimGameEntry},
     hardware_inputs::{FanatecWriteCmd, HardwareTelemetrySnapshot, MozaHandbrakeConfig, WheelMouseConfig},
@@ -313,6 +314,8 @@ pub struct PersistedSettings {
     pub game_profiles: GameProfilesConfig,
     #[serde(default)]
     pub displays_locked: bool,
+    #[serde(default = "default_true")]
+    pub fanatec_kill_leds_idle: bool,
     #[serde(default)]
     pub startup_mode: StartupMode,
     #[serde(default = "default_true")]
@@ -344,6 +347,7 @@ impl Default for PersistedSettings {
             fov: FovRigConfig::default(),
             game_profiles: GameProfilesConfig::default(),
             displays_locked: false,
+            fanatec_kill_leds_idle: true,
             startup_mode: StartupMode::MinimizedToTray,
             bigscreen_always_on_top: true,
             bigscreen_pause_on_game: true,
@@ -436,6 +440,9 @@ pub struct AppBackend {
     pub quick_race_record_stop: Arc<AtomicBool>,
     /// User-dismissed flag for current launcher session (clears automatically when launcher closes)
     pub launcher_overlay_dismissed: Arc<AtomicBool>,
+    /// Live Fanatec RevLED & FlagLED test preview + stop flag
+    pub rev_led_preview: Arc<RwLock<RevLedPreviewState>>,
+    pub rev_led_test_stop: Arc<AtomicBool>,
 }
 
 impl AppBackend {
@@ -470,6 +477,8 @@ impl AppBackend {
         let quick_race_record = Arc::new(RwLock::new(QuickRaceRecordState::default()));
         let quick_race_record_stop = Arc::new(AtomicBool::new(false));
         let launcher_overlay_dismissed = Arc::new(AtomicBool::new(false));
+        let rev_led_preview = Arc::new(RwLock::new(RevLedPreviewState::default()));
+        let rev_led_test_stop = Arc::new(AtomicBool::new(false));
 
         let backend = Self {
             snapshot: snapshot.clone(),
@@ -490,6 +499,8 @@ impl AppBackend {
             quick_race_record: quick_race_record.clone(),
             quick_race_record_stop: quick_race_record_stop.clone(),
             launcher_overlay_dismissed: launcher_overlay_dismissed.clone(),
+            rev_led_preview: rev_led_preview.clone(),
+            rev_led_test_stop: rev_led_test_stop.clone(),
         };
 
         // Initial background catalog scan for Apps & Installer
@@ -1005,9 +1016,11 @@ impl AppBackend {
             let hud_flg = hud_open_flag.clone();
             let paused_flg = game_paused_flag.clone();
             let launch_req = pending_launch_sim.clone();
+            let led_preview = rev_led_preview.clone();
             std::thread::spawn(move || {
                 let mut wd = crate::backend::game_watchdog::GameWatchdog::new();
                 let mut was_running = false;
+                let mut idle_led_ticks = 0u32;
                 loop {
                     if let Some(sim_name) = launch_req.write().take() {
                         wd.notify_launching(sim_name);
@@ -1020,6 +1033,7 @@ impl AppBackend {
 
                     let now_running = wd_snap.phase.is_game_running();
                     if now_running && !was_running {
+                        idle_led_ticks = 0;
                         // Optional Auto-Stealth when a sim launches
                         if sets.read().auto_stealth_on_game {
                             let _ = social_status::set_steam_status(SteamStatus::Invisible);
@@ -1030,6 +1044,7 @@ impl AppBackend {
                             w.social.stealth_active = true;
                         }
                     } else if !now_running && was_running {
+                        idle_led_ticks = 0;
                         if sets.read().auto_stealth_on_game {
                             let _ = social_status::set_steam_status(SteamStatus::Online);
                             let _ = social_status::set_discord_status(DiscordStatus::Online);
@@ -1037,6 +1052,27 @@ impl AppBackend {
                             w.social.steam_status = SteamStatus::Online;
                             w.social.discord_status = DiscordStatus::Online;
                             w.social.stealth_active = false;
+                        }
+                        // Immediately kill any stuck/lingering Fanatec RevLEDs & FlagLEDs on game exit
+                        if sets.read().fanatec_kill_leds_idle && !led_preview.read().test_running {
+                            let lp = led_preview.clone();
+                            std::thread::spawn(move || {
+                                let _ = crate::backend::fanatec_hid_tuning::unfreeze_reset_fanatec_leds(&lp);
+                                std::thread::sleep(std::time::Duration::from_millis(1400));
+                                if !lp.read().test_running {
+                                    let _ = crate::backend::fanatec_hid_tuning::clear_all_fanatec_leds();
+                                }
+                            });
+                        }
+                    } else if !now_running {
+                        // Gentle periodic idle LED kill so frozen Fanatec App / SimHub LEDs stay off when not racing
+                        if sets.read().fanatec_kill_leds_idle && !led_preview.read().test_running {
+                            if idle_led_ticks % 4 == 0 {
+                                std::thread::spawn(|| {
+                                    let _ = crate::backend::fanatec_hid_tuning::clear_all_fanatec_leds();
+                                });
+                            }
+                            idle_led_ticks = idle_led_ticks.wrapping_add(1);
                         }
                     }
                     was_running = now_running;
@@ -1395,6 +1431,77 @@ impl AppBackend {
         self.fanatec_write_queue
             .write()
             .push(FanatecWriteCmd::CopySlot { from_slot, to_slot });
+    }
+
+    /// Unfreezes & resets stuck Fanatec steering wheel RevLEDs, FlagLEDs, and 7-segment display via native HID.
+    pub fn trigger_fanatec_led_unfreeze(&self) {
+        self.rev_led_test_stop.store(true, Ordering::Relaxed);
+        let preview = self.rev_led_preview.clone();
+        let snap = self.snapshot.clone();
+        self.set_toast("Resetting & unfreezing Fanatec RevLEDs + FlagLEDs…");
+        std::thread::spawn(move || {
+            let res = crate::backend::fanatec_hid_tuning::unfreeze_reset_fanatec_leds(&preview);
+            snap.write().last_toast = Some(match res {
+                Ok(m) => m,
+                Err(e) => e,
+            });
+        });
+    }
+
+    /// Hard LED unfreeze: restarts the Fanatec App minimized in the background and clears wheel LEDs.
+    pub fn trigger_fanatec_led_hard_reset(&self) {
+        self.rev_led_test_stop.store(true, Ordering::Relaxed);
+        let preview = self.rev_led_preview.clone();
+        let snap = self.snapshot.clone();
+        let apps = self.snapshot.read().system.apps.clone();
+        self.set_toast("Restarting Fanatec App (minimized) & unfreezing wheel LEDs…");
+        std::thread::spawn(move || {
+            if let Some(app) = apps
+                .iter()
+                .find(|a| a.name.to_lowercase().contains("fanatec"))
+            {
+                let _ = crate::backend::system_health::restart_app_minimized(app);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1200));
+            let res = crate::backend::fanatec_hid_tuning::unfreeze_reset_fanatec_leds(&preview);
+            snap.write().last_toast = Some(match res {
+                Ok(_) => "Restarted Fanatec App & unfroze RevLEDs + FlagLEDs ✓".into(),
+                Err(e) => format!("Restarted Fanatec App ({e})"),
+            });
+        });
+    }
+
+    /// Runs an animated RevLED / FlagLED hardware test sequence mirrored live into the UI strip.
+    pub fn start_fanatec_rev_led_test(&self, pattern: RevLedTestPattern) {
+        self.rev_led_test_stop.store(true, Ordering::Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        crate::backend::fanatec_hid_tuning::run_rev_led_test(
+            pattern,
+            self.rev_led_preview.clone(),
+            self.rev_led_test_stop.clone(),
+            self.snapshot.clone(),
+        );
+    }
+
+    /// Stops any active RevLED test and immediately turns off all wheel LEDs.
+    pub fn stop_fanatec_rev_led_test(&self) {
+        self.rev_led_test_stop.store(true, Ordering::Relaxed);
+        let preview = self.rev_led_preview.clone();
+        let snap = self.snapshot.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(35));
+            let _ = crate::backend::fanatec_hid_tuning::clear_all_fanatec_leds();
+            {
+                let mut pr = preview.write();
+                pr.test_running = false;
+                pr.active_pattern.clear();
+                pr.rev_rgb = [0; 9];
+                pr.flag_left_rgb = [0; 3];
+                pr.flag_right_rgb = [0; 3];
+                pr.last_action = "All wheel LEDs turned OFF ✓".into();
+            }
+            snap.write().last_toast = Some("Fanatec RevLEDs & FlagLEDs turned OFF ✓".into());
+        });
     }
 
     pub fn request_audio_device(&self, dev: Option<String>) {

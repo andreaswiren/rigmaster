@@ -1,3 +1,4 @@
+use crate::backend::fanatec_hid_tuning::RevLedTestPattern;
 use crate::backend::hardware_catalog::{self, Brand};
 use crate::backend::hardware_inputs::{CurvePreset, FanatecMouseEmulDetect};
 use crate::theme::PitwallTheme as T;
@@ -9,10 +10,12 @@ use gpui_kit::*;
 
 pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) -> Div {
     let hw = shell.backend.snapshot.read().hardware.clone();
-    let (hb_cfg, mouse_cfg) = {
+    let (hb_cfg, mouse_cfg, kill_leds_idle) = {
         let s = shell.backend.settings.read();
-        (s.handbrake.clone(), s.wheel_mouse.clone())
+        (s.handbrake.clone(), s.wheel_mouse.clone(), s.fanatec_kill_leds_idle)
     };
+    let rev_led_prev = shell.backend.rev_led_preview.read().clone();
+    let in_game_now = shell.backend.snapshot.read().watchdog.phase.is_game_running();
     let learn_target = *shell.backend.mouse_learn_target.read();
     let prof = &hw.detected_profile;
     let f = &hw.fanatec;
@@ -316,7 +319,228 @@ pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                             ),
                     ),
             )
-            .child(btn_leds),
+            .child(btn_leds)
+            // Fanatec RevLED & FlagLED Unfreeze, Auto-Kill Idle & Interactive Test Strip
+            .child({
+                let mut left_flags = div().flex().items_center().gap(px(3.0));
+                for &c in &rev_led_prev.flag_left_rgb {
+                    let lit = c != 0;
+                    left_flags = left_flags.child(
+                        div()
+                            .w(px(8.0))
+                            .h(px(12.0))
+                            .rounded(px(2.5))
+                            .bg(if lit { rgb(c) } else { T::surface() })
+                            .border_1()
+                            .border_color(if lit { rgb(0xFFFFFF) } else { T::border() }),
+                    );
+                }
+                let mut rev_strip = div().flex().items_center().gap(px(4.0));
+                for (i, &c) in rev_led_prev.rev_rgb.iter().enumerate() {
+                    let lit = c != 0;
+                    let idle_tint = match i {
+                        0..=2 => rgba(0x22C55E22),
+                        3..=5 => rgba(0xFACC1522),
+                        6..=7 => rgba(0xEF444422),
+                        _ => rgba(0x38BDF822),
+                    };
+                    rev_strip = rev_strip.child(
+                        div()
+                            .w(px(13.0))
+                            .h(px(13.0))
+                            .rounded_full()
+                            .bg(if lit { rgb(c) } else { idle_tint })
+                            .border_1()
+                            .border_color(if lit { rgb(0xFFFFFF) } else { T::border_strong() }),
+                    );
+                }
+                let mut right_flags = div().flex().items_center().gap(px(3.0));
+                for &c in &rev_led_prev.flag_right_rgb {
+                    let lit = c != 0;
+                    right_flags = right_flags.child(
+                        div()
+                            .w(px(8.0))
+                            .h(px(12.0))
+                            .rounded(px(2.5))
+                            .bg(if lit { rgb(c) } else { T::surface() })
+                            .border_1()
+                            .border_color(if lit { rgb(0xFFFFFF) } else { T::border() }),
+                    );
+                }
+
+                let led_status_txt = if rev_led_prev.test_running {
+                    format!("● Testing: {}", rev_led_prev.active_pattern)
+                } else if !rev_led_prev.last_action.is_empty() {
+                    rev_led_prev.last_action.clone()
+                } else if kill_leds_idle {
+                    if in_game_now {
+                        "In-Game (Sim/App controls LEDs)".into()
+                    } else {
+                        "Idle Auto-Off Active (kills frozen LEDs)".into()
+                    }
+                } else {
+                    "Idle Auto-Off disabled".into()
+                };
+
+                div()
+                    .p(px(7.0))
+                    .rounded(px(7.0))
+                    .bg(T::well())
+                    .border_1()
+                    .border_color(if rev_led_prev.test_running {
+                        T::accent()
+                    } else {
+                        T::border()
+                    })
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(T::text())
+                                    .child("Wheel RevLEDs & FlagLEDs"),
+                            )
+                            .child(
+                                div()
+                                    .font_family("Consolas")
+                                    .text_size(px(9.0))
+                                    .text_color(if rev_led_prev.test_running {
+                                        T::cyan()
+                                    } else {
+                                        T::text_sec()
+                                    })
+                                    .child(led_status_txt),
+                            ),
+                    )
+                    // Live mirrored 3L Flag + 9 RevLED + 3R Flag LED bar
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .bg(T::bg())
+                            .border_1()
+                            .border_color(T::border())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(left_flags)
+                            .child(rev_strip)
+                            .child(right_flags),
+                    )
+                    // Row 1: Reset/Unfreeze + Idle Kill Toggle + Restart Fanatec App
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(4.5))
+                            .child(
+                                pill_btn("hw-led-unfreeze", "↺ Unfreeze LEDs", true).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.backend.trigger_fanatec_led_unfreeze();
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                pill_btn(
+                                    "hw-led-kill-idle",
+                                    if kill_leds_idle {
+                                        "🌙 Off When Idle: ON"
+                                    } else {
+                                        "🌙 Off When Idle: OFF"
+                                    },
+                                    kill_leds_idle,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let now_on = {
+                                        let mut s = this.backend.settings.write();
+                                        s.fanatec_kill_leds_idle = !s.fanatec_kill_leds_idle;
+                                        s.save();
+                                        s.fanatec_kill_leds_idle
+                                    };
+                                    if now_on
+                                        && !this
+                                            .backend
+                                            .snapshot
+                                            .read()
+                                            .watchdog
+                                            .phase
+                                            .is_game_running()
+                                    {
+                                        this.backend.trigger_fanatec_led_unfreeze();
+                                    } else {
+                                        this.backend.set_toast(if now_on {
+                                            "Auto-kill wheel RevLEDs when not in game: ON ✓"
+                                        } else {
+                                            "Auto-kill wheel RevLEDs when not in game: OFF"
+                                        });
+                                    }
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                pill_btn("hw-led-hard-rst", "↻ Restart Fanatec App", false)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.backend.trigger_fanatec_led_hard_reset();
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    // Row 2: Interactive RevLED & FlagLED Test Buttons
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(4.5))
+                            .child(
+                                pill_btn("hw-led-test-rpm", "▶ RPM Sweep", false).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.backend
+                                            .start_fanatec_rev_led_test(RevLedTestPattern::RpmSweep);
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                pill_btn("hw-led-test-flags", "🚩 Flag LEDs", false).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.backend
+                                            .start_fanatec_rev_led_test(RevLedTestPattern::FlagCycle);
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                pill_btn("hw-led-test-all", "⚡ All LEDs", false).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.backend
+                                            .start_fanatec_rev_led_test(RevLedTestPattern::AllPulse);
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                pill_btn("hw-led-all-off", "■ All Off", false).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.backend.stop_fanatec_rev_led_test();
+                                        cx.notify();
+                                    }),
+                                ),
+                            ),
+                    )
+            }),
     );
 
     // Real-time Rotating Steering Wheel Indicator (GPUI Canvas!)
