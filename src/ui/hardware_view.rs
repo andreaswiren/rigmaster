@@ -1038,20 +1038,34 @@ pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
         .items_end()
         .gap(px(3.0));
 
+    let hb_pulling = hw.moza_hb_raw > 0.015;
     for i in 0..20usize {
         let x = i as f32 / 19.0;
         let y = hb_cfg.evaluate(x);
         let h_px = (y * 60.0).max(3.0);
-        let is_live = i == live_bin;
         let in_dz = x < hb_cfg.deadzone_min || x > hb_cfg.deadzone_max;
-        let color = if is_live {
-            T::cyan()
+        let is_live = hb_pulling && i == live_bin;
+        let is_filled = hb_pulling && i < live_bin;
+        let (fill, border_col) = if is_live {
+            (T::warn(), T::warn())
+        } else if is_filled {
+            (T::accent(), T::accent())
         } else if in_dz {
-            T::muted()
+            // Subtle dimmed deadzone silhouette
+            (rgba(0xFFFFFF0D), rgba(0xFFFFFF18))
         } else {
-            T::accent()
+            // Unlit curve preview silhouette (clearly shows curve shape without looking active at 0%)
+            (T::elevated(), T::border_strong())
         };
-        curve_bars = curve_bars.child(div().flex_1().h(px(h_px)).rounded(px(2.0)).bg(color));
+        curve_bars = curve_bars.child(
+            div()
+                .flex_1()
+                .h(px(h_px))
+                .rounded(px(2.0))
+                .bg(fill)
+                .border_1()
+                .border_color(border_col),
+        );
     }
 
     let mut presets_row = div().flex().gap(px(4.0));
