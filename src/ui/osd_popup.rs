@@ -300,6 +300,11 @@ impl Render for OsdPopupView {
             OsdCategory::Volume if notif.muted => (0xEF4444, "🔇"),
             OsdCategory::Volume if notif.badge.starts_with("MIC") => (0x38BDF8, "🎙"),
             OsdCategory::Volume => (0x38BDF8, "♪"),
+            OsdCategory::AudioDevice if notif.badge.contains("REMOVED") => (0xF59E0B, "🔌"),
+            OsdCategory::AudioDevice if notif.badge.contains("STANDBY") => (0xF59E0B, "🎧"),
+            OsdCategory::AudioDevice if notif.badge.contains("HEADSET") => (0x10B981, "🎧"),
+            OsdCategory::AudioDevice if notif.badge.contains("CONNECTED") => (0x10B981, "🔊"),
+            OsdCategory::AudioDevice if notif.badge.starts_with("MIC") => (0x38BDF8, "🎙"),
             OsdCategory::AudioDevice => (0xA78BFA, "⇄"),
         };
 

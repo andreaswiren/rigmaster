@@ -12,6 +12,9 @@ pub struct SonarStatus {
     pub sonar_running: bool,
     pub sonar_base_url: Option<String>,
     pub routing_summary: Vec<(String, String, bool)>, // (channel, device_id, is_running)
+    pub active_game_device_id: Option<String>,
+    pub active_game_device_name: Option<String>,
+    pub physical_outputs: Vec<(String, String)>, // (device_id, friendly_name)
     pub error: Option<String>,
 }
 
@@ -80,16 +83,70 @@ pub fn check_sonar_status() -> SonarStatus {
                 }
             }
             if let Some(base) = &st.sonar_base_url {
-                if let Ok(r) = client.get(format!("{base}/streamRedirections")).send() {
+                // Fetch physical render devices for clean name resolution & UI display
+                let mut dev_name_map = std::collections::HashMap::<String, String>::new();
+                if let Ok(r) = client.get(format!("{base}/audioDevices")).send() {
                     if let Ok(arr) = r.json::<Vec<serde_json::Value>>() {
-                        for item in arr {
-                            let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                            let dev = item.get("deviceId").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                            let running = item.get("isRunning").and_then(|v| v.as_bool()).unwrap_or(false);
-                            st.routing_summary.push((id, dev, running));
+                        for d in arr {
+                            let id = d.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                            let name = d
+                                .get("friendlyName")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let flow = d.get("dataFlow").and_then(|v| v.as_str()).unwrap_or("");
+                            let role = d.get("role").and_then(|v| v.as_str()).unwrap_or("none");
+                            if !id.is_empty() && !name.is_empty() {
+                                dev_name_map.insert(id.clone(), name.clone());
+                                let is_virtual = role != "none"
+                                    || name.to_lowercase().contains("steelseries sonar");
+                                if flow == "render" && !is_virtual {
+                                    st.physical_outputs.push((id, name));
+                                }
+                            }
                         }
                     }
                 }
+
+                // Read Classic Mode redirections first (most users), falling back to Streamer Mode
+                let mut loaded_routes = false;
+                for ep in ["classicRedirections", "streamRedirections"] {
+                    if let Ok(r) = client.get(format!("{base}/{ep}")).send() {
+                        if let Ok(arr) = r.json::<Vec<serde_json::Value>>() {
+                            if !arr.is_empty() {
+                                for item in arr {
+                                    let id = item
+                                        .get("id")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let dev = item
+                                        .get("deviceId")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let running = item
+                                        .get("isRunning")
+                                        .and_then(|v| v.as_bool())
+                                        .unwrap_or(false);
+                                    if id.eq_ignore_ascii_case("game") && !dev.is_empty() {
+                                        st.active_game_device_id = Some(dev.clone());
+                                        st.active_game_device_name = dev_name_map
+                                            .get(&dev)
+                                            .cloned()
+                                            .or_else(|| {
+                                                crate::backend::osd_watcher::resolve_audio_device_friendly_name(&dev)
+                                            });
+                                    }
+                                    st.routing_summary.push((id, dev, running));
+                                }
+                                loaded_routes = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = loaded_routes;
             }
         }
         Ok(resp) => {
@@ -103,6 +160,12 @@ pub fn check_sonar_status() -> SonarStatus {
 }
 
 pub fn reroute_sonar_to_headset(headset_fragment: &str) -> Result<String, String> {
+    reroute_sonar_to_device(headset_fragment)
+}
+
+/// Routes all 4 Sonar playback channels (`game`, `chat`, `media`, `aux`) to the physical
+/// render device matching `device_fragment` (works in both Sonar Classic Mode and Streamer Mode).
+pub fn reroute_sonar_to_device(device_fragment: &str) -> Result<String, String> {
     let st = check_sonar_status();
     let Some(base) = st.sonar_base_url else {
         return Err(st.error.unwrap_or_else(|| "Sonar web server unavailable".into()));
@@ -116,28 +179,65 @@ pub fn reroute_sonar_to_headset(headset_fragment: &str) -> Result<String, String
         .json()
         .map_err(|e| e.to_string())?;
 
-    let frag_lower = headset_fragment.to_lowercase();
+    let frag_lower = device_fragment.to_lowercase();
     let target = devices.iter().find(|d| {
-        let name = d.get("friendlyName").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+        let name = d.get("friendlyName").and_then(|v| v.as_str()).unwrap_or("");
+        let nl = name.to_lowercase();
         let flow = d.get("dataFlow").and_then(|v| v.as_str()).unwrap_or("");
-        let is_vad = d.get("role").and_then(|v| v.as_str()).unwrap_or("") != "none";
-        flow == "render" && !is_vad && name.contains(&frag_lower)
+        let role = d.get("role").and_then(|v| v.as_str()).unwrap_or("none");
+        let is_virtual = role != "none" || nl.contains("steelseries sonar");
+        flow == "render" && !is_virtual && nl.contains(&frag_lower)
     });
 
     let Some(dev) = target else {
-        return Err(format!("No active render device matching '{headset_fragment}'"));
+        return Err(format!("No active render device matching '{device_fragment}'"));
     };
     let dev_id = dev.get("id").and_then(|v| v.as_str()).ok_or("Missing device id")?;
-    let dev_name = dev.get("friendlyName").and_then(|v| v.as_str()).unwrap_or(headset_fragment);
+    let dev_name = dev.get("friendlyName").and_then(|v| v.as_str()).unwrap_or(device_fragment);
 
+    let encoded_id = url_encode(dev_id);
     let mut routed = 0;
     for ch in ["game", "chat", "media", "aux"] {
-        let url = format!("{base}/streamRedirections/{ch}/deviceId/{}", url_encode(dev_id));
-        if client.put(&url).send().map(|r| r.status().is_success()).unwrap_or(false) {
+        // Try Classic Mode first, then Streamer Mode (and chatRender alias)
+        let classic_url = format!("{base}/classicRedirections/{ch}/deviceId/{encoded_id}");
+        if client.put(&classic_url).send().map(|r| r.status().is_success()).unwrap_or(false) {
+            routed += 1;
+            continue;
+        }
+        let stream_url = format!("{base}/streamRedirections/{ch}/deviceId/{encoded_id}");
+        if client.put(&stream_url).send().map(|r| r.status().is_success()).unwrap_or(false) {
             routed += 1;
         }
     }
-    Ok(format!("Re-routed {routed}/4 Sonar channels → {dev_name}"))
+    if routed == 0 {
+        return Err(format!("Sonar rejected routing to {dev_name}"));
+    }
+    Ok(format!("Sonar ({routed}/4 ch) → {dev_name}"))
+}
+
+/// Routes Sonar to the preferred fallback speaker device (matching `fallback_fragment`, or auto-picking
+/// the first active non-headset, non-Oculus, non-SimHub-shaker physical output).
+pub fn reroute_sonar_to_fallback(
+    primary_headset_fragment: &str,
+    fallback_fragment: &str,
+) -> Result<String, String> {
+    if !fallback_fragment.trim().is_empty() {
+        if let Ok(msg) = reroute_sonar_to_device(fallback_fragment) {
+            return Ok(msg);
+        }
+    }
+    let st = check_sonar_status();
+    let head_l = primary_headset_fragment.to_lowercase();
+    if let Some((_, name)) = st.physical_outputs.iter().find(|(_, n)| {
+        let nl = n.to_lowercase();
+        !nl.contains(&head_l)
+            && !nl.contains("oculus")
+            && !nl.contains("usb2.0")
+            && !nl.contains("spdif")
+    }) {
+        return reroute_sonar_to_device(name);
+    }
+    Err("No fallback speaker device found in Sonar".into())
 }
 
 pub fn restart_steelseries_gg() -> Result<String, String> {

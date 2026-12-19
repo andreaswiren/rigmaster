@@ -53,6 +53,189 @@ impl OsdNotification {
             duration_ms,
         }
     }
+
+    pub fn sample_audio_device(device_name: &str, duration_ms: u64) -> Self {
+        Self {
+            id: 0,
+            category: OsdCategory::AudioDevice,
+            badge: "AUDIO OUTPUT".into(),
+            title: clean_audio_device_name(device_name),
+            value_text: "74%".into(),
+            delta_text: Some("From Speakers (Realtek)".into()),
+            progress: Some(0.74),
+            muted: false,
+            created_at: Instant::now(),
+            duration_ms,
+        }
+    }
+}
+
+fn short_prev_name(name: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.chars().count() > 26 {
+        let mut s: String = trimmed.chars().take(25).collect();
+        s.push('…');
+        s
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Resolves a Windows Core Audio endpoint ID (`{0.0.0.00000000}.{...}`) into its clean friendly name.
+#[cfg(windows)]
+pub fn resolve_audio_device_friendly_name(device_id: &str) -> Option<String> {
+    if device_id.is_empty() {
+        return None;
+    }
+    use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+    use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator};
+    use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
+    use windows::Win32::System::Com::{
+        CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+        CoUninitialize, STGM_READ,
+    };
+    use windows::core::PCWSTR;
+
+    unsafe {
+        let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let res = (|| -> Option<String> {
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+            let id_w: Vec<u16> = device_id.encode_utf16().chain(Some(0)).collect();
+            let dev = enumerator.GetDevice(PCWSTR(id_w.as_ptr())).ok()?;
+            let store = dev.OpenPropertyStore(STGM_READ).ok()?;
+            let pv = store.GetValue(&PKEY_Device_FriendlyName).ok()?;
+            let pw = PropVariantToStringAlloc(&pv).ok()?;
+            let s = pw.to_string().ok();
+            CoTaskMemFree(Some(pw.0 as *const _));
+            s.map(|raw| clean_audio_device_name(&raw))
+        })();
+        if com_ok {
+            CoUninitialize();
+        }
+        res
+    }
+}
+
+#[cfg(not(windows))]
+pub fn resolve_audio_device_friendly_name(_device_id: &str) -> Option<String> {
+    None
+}
+
+/// Detects SteelSeries Sonar physical output/input device re-routing changes across
+/// `game`, `chat`, `media`, `aux`, and `mic` channels.
+pub fn diff_sonar_routing(
+    prev: &[(String, String, bool)],
+    next: &[(String, String, bool)],
+    duration_ms: u64,
+) -> Option<OsdNotification> {
+    if prev.is_empty() || next.is_empty() {
+        return None;
+    }
+    let prev_map: HashMap<&str, &str> = prev
+        .iter()
+        .map(|(ch, dev, _)| (ch.as_str(), dev.as_str()))
+        .collect();
+
+    // Prioritize primary channels (game -> chat -> media -> aux -> mic)
+    let priority = |ch: &str| -> u8 {
+        match ch.to_lowercase().as_str() {
+            "game" => 5,
+            "chat" => 4,
+            "media" => 3,
+            "aux" => 2,
+            "mic" => 1,
+            _ => 0,
+        }
+    };
+
+    let mut best: Option<(u8, &str, &str, &str)> = None;
+    for (ch, new_dev, _) in next {
+        let Some(&old_dev) = prev_map.get(ch.as_str()) else {
+            continue;
+        };
+        if !new_dev.is_empty() && !old_dev.is_empty() && new_dev != old_dev {
+            let p = priority(ch);
+            if best.map(|(bp, _, _, _)| p > bp).unwrap_or(true) {
+                best = Some((p, ch.as_str(), old_dev, new_dev.as_str()));
+            }
+        }
+    }
+
+    let (_, ch, old_id, new_id) = best?;
+    let new_name = resolve_audio_device_friendly_name(new_id).unwrap_or_else(|| new_id.to_string());
+    let old_name = resolve_audio_device_friendly_name(old_id);
+    let ch_upper = ch.to_uppercase();
+    let badge = if ch.eq_ignore_ascii_case("mic") {
+        "MIC · SONAR".into()
+    } else {
+        format!("SONAR · {ch_upper}")
+    };
+    let delta = old_name
+        .map(|o| format!("From {}", short_prev_name(&o)))
+        .or_else(|| Some("Sonar device routing switched".into()));
+
+    Some(OsdNotification {
+        id: 0,
+        category: OsdCategory::AudioDevice,
+        badge,
+        title: new_name,
+        value_text: "ROUTED".into(),
+        delta_text: delta,
+        progress: None,
+        muted: false,
+        created_at: Instant::now(),
+        duration_ms,
+    })
+}
+
+/// Detects wireless headset connect / standby transitions (e.g. Arctis Nova Pro Wireless).
+pub fn diff_headset_connection(
+    prev_online: Option<bool>,
+    next_online: bool,
+    headset_name: &str,
+    headset_pct: Option<u8>,
+    duration_ms: u64,
+) -> Option<OsdNotification> {
+    let was = prev_online?;
+    if was == next_online {
+        return None;
+    }
+    let clean_name = if headset_name.trim().is_empty() {
+        "Wireless Headset".into()
+    } else {
+        headset_name.trim().to_string()
+    };
+    if next_online {
+        let val = headset_pct
+            .map(|p| format!("{p}%"))
+            .unwrap_or_else(|| "ONLINE".into());
+        Some(OsdNotification {
+            id: 0,
+            category: OsdCategory::AudioDevice,
+            badge: "HEADSET CONNECTED".into(),
+            title: clean_name,
+            value_text: val,
+            delta_text: Some("Wireless headset powered on".into()),
+            progress: headset_pct.map(|p| (p as f32 / 100.0).clamp(0.0, 1.0)),
+            muted: false,
+            created_at: Instant::now(),
+            duration_ms,
+        })
+    } else {
+        Some(OsdNotification {
+            id: 0,
+            category: OsdCategory::AudioDevice,
+            badge: "HEADSET STANDBY".into(),
+            title: clean_name,
+            value_text: "OFFLINE".into(),
+            delta_text: Some("Wireless headset powered off / standby".into()),
+            progress: None,
+            muted: true,
+            created_at: Instant::now(),
+            duration_ms,
+        })
+    }
 }
 
 pub fn clean_audio_device_name(raw: &str) -> String {
@@ -264,7 +447,13 @@ pub struct VolumeDeviceWatcher {
     tick: u64,
     endpoints: Vec<TrackedEndpoint>,
     last_state: HashMap<String, (i32, bool)>,
+    known_devices: HashMap<String, (String, bool)>, // id -> (friendly_name, is_capture)
     default_render_id: String,
+    default_render_name: String,
+    default_comms_id: String,
+    default_comms_name: String,
+    default_capture_id: String,
+    default_capture_name: String,
 }
 
 #[cfg(windows)]
@@ -280,24 +469,65 @@ impl VolumeDeviceWatcher {
             tick: 0,
             endpoints: Vec::new(),
             last_state: HashMap::new(),
+            known_devices: HashMap::new(),
             default_render_id: String::new(),
+            default_render_name: String::new(),
+            default_comms_id: String::new(),
+            default_comms_name: String::new(),
+            default_capture_id: String::new(),
+            default_capture_name: String::new(),
         };
         let _ = s.refresh_endpoints(2400);
         s.initialized = true;
         s
     }
 
+    /// Lightweight ~0.05ms check to see if ANY Windows default playback, comms, or mic device changed.
+    fn defaults_changed_quickly(&self) -> bool {
+        use windows::Win32::Media::Audio::{
+            EDataFlow, ERole, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eCommunications,
+            eConsole, eRender,
+        };
+        use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
+
+        unsafe {
+            let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+            else {
+                return false;
+            };
+            let get_id = |flow: EDataFlow, role: ERole| -> String {
+                enumerator
+                    .GetDefaultAudioEndpoint(flow, role)
+                    .ok()
+                    .and_then(|d| d.GetId().ok())
+                    .and_then(|pw| {
+                        let s = pw.to_string().ok();
+                        CoTaskMemFree(Some(pw.0 as *const _));
+                        s
+                    })
+                    .unwrap_or_default()
+            };
+            let r = get_id(eRender, eConsole);
+            let c = get_id(eRender, eCommunications);
+            let m = get_id(eCapture, eConsole);
+            (!r.is_empty() && r != self.default_render_id)
+                || (!c.is_empty() && c != self.default_comms_id)
+                || (!m.is_empty() && m != self.default_capture_id)
+        }
+    }
+
     fn refresh_endpoints(&mut self, duration_ms: u64) -> Option<OsdNotification> {
         use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
         use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
         use windows::Win32::Media::Audio::{
-            DEVICE_STATE_ACTIVE, EDataFlow, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture,
-            eConsole, eRender,
+            DEVICE_STATE_ACTIVE, EDataFlow, ERole, IMMDeviceEnumerator, MMDeviceEnumerator,
+            eCapture, eCommunications, eConsole, eRender,
         };
         use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
         use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ};
 
-        let mut default_switch_notif: Option<OsdNotification> = None;
+        let mut device_notif: Option<OsdNotification> = None;
 
         unsafe {
             let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
@@ -306,9 +536,9 @@ impl VolumeDeviceWatcher {
                 return None;
             };
 
-            let get_default_id = |flow: EDataFlow| -> String {
+            let get_default_id = |flow: EDataFlow, role: ERole| -> String {
                 enumerator
-                    .GetDefaultAudioEndpoint(flow, eConsole)
+                    .GetDefaultAudioEndpoint(flow, role)
                     .ok()
                     .and_then(|d| d.GetId().ok())
                     .and_then(|pw| {
@@ -319,11 +549,15 @@ impl VolumeDeviceWatcher {
                     .unwrap_or_default()
             };
 
-            let def_render = get_default_id(eRender);
-            let def_capture = get_default_id(eCapture);
+            let def_render = get_default_id(eRender, eConsole);
+            let def_comms = get_default_id(eRender, eCommunications);
+            let def_capture = get_default_id(eCapture, eConsole);
 
             let mut next_endpoints = Vec::new();
-            let mut new_def_name: Option<(String, i32, bool)> = None;
+            let mut next_known: HashMap<String, (String, bool)> = HashMap::new();
+            let mut new_render_info: Option<(String, i32, bool)> = None;
+            let mut new_comms_info: Option<(String, i32, bool)> = None;
+            let mut new_capture_info: Option<(String, i32, bool)> = None;
 
             for &(flow, is_capture) in &[(eRender, false), (eCapture, true)] {
                 let Ok(col) = enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) else {
@@ -364,6 +598,9 @@ impl VolumeDeviceWatcher {
                             }
                         });
 
+                    let friendly_name = clean_audio_device_name(&friendly_raw);
+                    next_known.insert(id.clone(), (friendly_name.clone(), is_capture));
+
                     let Ok(vol_if): Result<IAudioEndpointVolume, _> =
                         dev.Activate(CLSCTX_ALL, None)
                     else {
@@ -387,9 +624,14 @@ impl VolumeDeviceWatcher {
                         !def_render.is_empty() && id == def_render
                     };
 
-                    let friendly_name = clean_audio_device_name(&friendly_raw);
-                    if !is_capture && is_default {
-                        new_def_name = Some((friendly_name.clone(), cur_pct, cur_muted));
+                    if !is_capture && id == def_render {
+                        new_render_info = Some((friendly_name.clone(), cur_pct, cur_muted));
+                    }
+                    if !is_capture && id == def_comms {
+                        new_comms_info = Some((friendly_name.clone(), cur_pct, cur_muted));
+                    }
+                    if is_capture && id == def_capture {
+                        new_capture_info = Some((friendly_name.clone(), cur_pct, cur_muted));
                     }
 
                     next_endpoints.push(TrackedEndpoint {
@@ -404,37 +646,159 @@ impl VolumeDeviceWatcher {
                 }
             }
 
-            if self.initialized
-                && !def_render.is_empty()
-                && !self.default_render_id.is_empty()
-                && def_render != self.default_render_id
-            {
-                if let Some((name, pct, muted)) = new_def_name {
-                    default_switch_notif = Some(OsdNotification {
+            if self.initialized {
+                let render_changed = !def_render.is_empty()
+                    && !self.default_render_id.is_empty()
+                    && def_render != self.default_render_id;
+                let comms_changed = !def_comms.is_empty()
+                    && !self.default_comms_id.is_empty()
+                    && def_comms != self.default_comms_id;
+                let capture_changed = !def_capture.is_empty()
+                    && !self.default_capture_id.is_empty()
+                    && def_capture != self.default_capture_id;
+
+                // 1. Default Playback Output switched (highest priority)
+                if render_changed {
+                    if let Some((name, pct, muted)) = &new_render_info {
+                        let delta = if !self.default_render_name.is_empty() {
+                            format!("From {}", short_prev_name(&self.default_render_name))
+                        } else {
+                            "Active playback device switched".into()
+                        };
+                        device_notif = Some(OsdNotification {
+                            id: 0,
+                            category: OsdCategory::AudioDevice,
+                            badge: "AUDIO OUTPUT".into(),
+                            title: name.clone(),
+                            value_text: if *muted { "MUTED".into() } else { format!("{pct}%") },
+                            delta_text: Some(delta),
+                            progress: Some(*pct as f32 / 100.0),
+                            muted: *muted,
+                            created_at: Instant::now(),
+                            duration_ms,
+                        });
+                    }
+                }
+                // 2. Default Communications Output switched independently
+                else if comms_changed && def_comms != def_render {
+                    if let Some((name, pct, muted)) = &new_comms_info {
+                        let delta = if !self.default_comms_name.is_empty() {
+                            format!("From {}", short_prev_name(&self.default_comms_name))
+                        } else {
+                            "Communications output switched".into()
+                        };
+                        device_notif = Some(OsdNotification {
+                            id: 0,
+                            category: OsdCategory::AudioDevice,
+                            badge: "COMMS OUTPUT".into(),
+                            title: name.clone(),
+                            value_text: if *muted { "MUTED".into() } else { format!("{pct}%") },
+                            delta_text: Some(delta),
+                            progress: Some(*pct as f32 / 100.0),
+                            muted: *muted,
+                            created_at: Instant::now(),
+                            duration_ms,
+                        });
+                    }
+                }
+                // 3. Default Microphone / Input switched
+                else if capture_changed {
+                    if let Some((name, pct, muted)) = &new_capture_info {
+                        let delta = if !self.default_capture_name.is_empty() {
+                            format!("From {}", short_prev_name(&self.default_capture_name))
+                        } else {
+                            "Active microphone switched".into()
+                        };
+                        device_notif = Some(OsdNotification {
+                            id: 0,
+                            category: OsdCategory::AudioDevice,
+                            badge: "MIC INPUT".into(),
+                            title: name.clone(),
+                            value_text: if *muted { "MUTED".into() } else { format!("{pct}%") },
+                            delta_text: Some(delta),
+                            progress: Some(*pct as f32 / 100.0),
+                            muted: *muted,
+                            created_at: Instant::now(),
+                            duration_ms,
+                        });
+                    }
+                }
+                // 4. Audio device plugged in / connected
+                else if let Some((_, (name, is_cap))) = next_known
+                    .iter()
+                    .find(|(id, _)| !self.known_devices.contains_key(*id))
+                {
+                    device_notif = Some(OsdNotification {
                         id: 0,
                         category: OsdCategory::AudioDevice,
-                        badge: "DEFAULT OUTPUT".into(),
-                        title: name,
-                        value_text: if muted { "MUTED".into() } else { format!("{pct}%") },
-                        delta_text: Some("Active Windows playback device switched".into()),
-                        progress: Some(pct as f32 / 100.0),
-                        muted,
+                        badge: if *is_cap {
+                            "MIC CONNECTED".into()
+                        } else {
+                            "DEVICE CONNECTED".into()
+                        },
+                        title: name.clone(),
+                        value_text: "ONLINE".into(),
+                        delta_text: Some(if *is_cap {
+                            "Microphone ready".into()
+                        } else {
+                            "Audio playback device ready".into()
+                        }),
+                        progress: None,
+                        muted: false,
+                        created_at: Instant::now(),
+                        duration_ms,
+                    });
+                }
+                // 5. Audio device unplugged / disconnected
+                else if let Some((_, (name, is_cap))) = self
+                    .known_devices
+                    .iter()
+                    .find(|(id, _)| !next_known.contains_key(*id))
+                {
+                    device_notif = Some(OsdNotification {
+                        id: 0,
+                        category: OsdCategory::AudioDevice,
+                        badge: if *is_cap {
+                            "MIC REMOVED".into()
+                        } else {
+                            "DEVICE REMOVED".into()
+                        },
+                        title: name.clone(),
+                        value_text: "OFFLINE".into(),
+                        delta_text: Some("Audio device disconnected".into()),
+                        progress: None,
+                        muted: true,
                         created_at: Instant::now(),
                         duration_ms,
                     });
                 }
             }
 
+            if let Some((name, _, _)) = new_render_info {
+                self.default_render_name = name;
+            }
+            if let Some((name, _, _)) = new_comms_info {
+                self.default_comms_name = name;
+            }
+            if let Some((name, _, _)) = new_capture_info {
+                self.default_capture_name = name;
+            }
             self.default_render_id = def_render;
+            self.default_comms_id = def_comms;
+            self.default_capture_id = def_capture;
+            self.known_devices = next_known;
             self.endpoints = next_endpoints;
         }
 
-        default_switch_notif
+        device_notif
     }
 
     pub fn poll(&mut self, duration_ms: u64) -> Option<OsdNotification> {
         self.tick = self.tick.wrapping_add(1);
-        if self.tick % 25 == 0 {
+        // Check default playback/comms/mic switch every 200ms, and full plug/unplug set every 500ms
+        let need_refresh = (self.tick % 5 == 0)
+            || (self.tick % 2 == 0 && self.defaults_changed_quickly());
+        if need_refresh {
             if let Some(dev_notif) = self.refresh_endpoints(duration_ms) {
                 return Some(dev_notif);
             }

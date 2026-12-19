@@ -277,8 +277,14 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
         .overflow_hidden()
         .flex()
         .flex_col()
-        // Specular top rim highlight
-        .child(div().w_full().h(px(2.5)).bg(sim_accent))
+        // Inset specular top accent highlight (stays cleanly inside rounded corners)
+        .child(
+            div()
+                .mx(px(18.0))
+                .h(px(2.5))
+                .rounded_b(px(2.0))
+                .bg(sim_accent),
+        )
         .child(
             div()
                 .relative()
@@ -696,7 +702,14 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
                     .cursor_pointer()
                     .flex()
                     .flex_col()
-                    .child(div().w_full().h(px(3.0)).bg(accent))
+                    // Inset top accent highlight (no corner bleed on rounded top edges)
+                    .child(
+                        div()
+                            .mx(px(12.0))
+                            .h(px(2.5))
+                            .rounded_b(px(2.0))
+                            .bg(accent),
+                    )
                     // Panoramic cover-art thumbnail banner
                     .child(
                         div()

@@ -7,9 +7,9 @@ use gpui_kit::*;
 
 pub fn render_audio(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) -> Div {
     let snap = shell.backend.snapshot.read().clone();
-    let (overlay, osd) = {
+    let (overlay, osd, sonar_auto) = {
         let s = shell.backend.settings.read();
-        (s.overlay.clone(), s.osd.clone())
+        (s.overlay.clone(), s.osd.clone(), s.sonar_auto_route.clone())
     };
     let sonar = &snap.sonar;
     let meter = &snap.audio_meter;
@@ -184,23 +184,85 @@ pub fn render_audio(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) ->
                             &format!("4. Stream Routes ({})", sonar.routing_summary.len()),
                             !sonar.routing_summary.is_empty(),
                         ))
+                        .child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(6.0))
+                                .rounded(px(5.0))
+                                .bg(T::well())
+                                .border_1()
+                                .border_color(T::border())
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(T::muted())
+                                        .child("Active Sonar Output:"),
+                                )
+                                .child(
+                                    div()
+                                        .font_family("Consolas")
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(T::accent())
+                                        .child(
+                                            sonar
+                                                .active_game_device_name
+                                                .clone()
+                                                .unwrap_or_else(|| "Detecting…".into()),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            pill_btn(
+                                "sonar-auto-fallback",
+                                if sonar_auto.enabled {
+                                    "✓ Auto Headset ON → Speakers Fallback"
+                                } else {
+                                    "○ Auto Headset → Speakers Fallback (OFF)"
+                                },
+                                sonar_auto.enabled,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let enabled = {
+                                    let mut s = this.backend.settings.write();
+                                    s.sonar_auto_route.enabled = !s.sonar_auto_route.enabled;
+                                    s.save();
+                                    s.sonar_auto_route.enabled
+                                };
+                                *this.backend.sonar_override_state.write() = None;
+                                this.backend.set_toast(if enabled {
+                                    "Auto Headset Priority enabled (Arctis Nova ON → Headset, OFF → Speakers)"
+                                } else {
+                                    "Auto Headset Priority disabled"
+                                });
+                                cx.notify();
+                            })),
+                        )
                         .when_some(sonar.error.clone(), |d, err| {
                             d.child(div().text_size(px(10.5)).text_color(T::warn()).child(err))
                         })
                         .child(
                             div()
                                 .flex()
+                                .flex_wrap()
                                 .gap(px(6.0))
-                                .pt(px(4.0))
+                                .pt(px(2.0))
                                 .child(
-                                    pill_btn("sonar-reroute", "Re-Route Headset", true).on_click(
+                                    pill_btn("sonar-reroute", "🎧 Use Headset", true).on_click(
                                         cx.listener(|this, _, _, cx| {
-                                            let res = audio_sonar::reroute_sonar_to_headset("Arctis Nova");
-                                            this.backend.set_toast(match res {
-                                                Ok(m) => m,
-                                                Err(e) => e,
-                                            });
-                                            this.backend.force_refresh_slow();
+                                            this.backend.request_sonar_route_headset();
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
+                                .child(
+                                    pill_btn("sonar-speakers", "🔊 Use Speakers", false).on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.backend.request_sonar_route_speakers();
                                             cx.notify();
                                         }),
                                     ),

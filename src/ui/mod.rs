@@ -86,6 +86,7 @@ pub fn modular_card(
     body: impl IntoElement,
 ) -> Div {
     let rad = T::radius();
+    let inner_rad = (rad - 1.0).max(0.0);
     div()
         .h_full()
         .flex()
@@ -93,16 +94,14 @@ pub fn modular_card(
         .bg(T::surface())
         .border_1()
         .border_color(if edit_mode { T::accent() } else { T::border() })
-        .border_t_1()
         .rounded(px(rad))
         .overflow_hidden()
-        // Subtle Apex Glass specular top-rim highlight
-        .child(div().w_full().h(px(1.0)).bg(T::specular_top()))
         .child(
             div()
                 .h(px(34.0))
                 .px(px(12.0))
                 .bg(T::elevated())
+                .rounded_t(px(inner_rad))
                 .border_b_1()
                 .border_color(T::border())
                 .flex()

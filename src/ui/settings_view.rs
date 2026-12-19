@@ -397,12 +397,24 @@ pub fn render_settings(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                     )))
                     .child(div().flex_1().child(setting_toggle_row(
                         "set-osd-volume",
-                        "Volume & Devices",
+                        "Volume & Mute",
                         "Shows exact Windows / Sonar device & %",
                         sets.osd.show_volume,
                         cx.listener(|this, _, _, cx| {
                             let mut s = this.backend.settings.write();
                             s.osd.show_volume = !s.osd.show_volume;
+                            s.save();
+                            cx.notify();
+                        }),
+                    )))
+                    .child(div().flex_1().child(setting_toggle_row(
+                        "set-osd-audio-dev",
+                        "Audio Devices",
+                        "Default output/mic, Sonar routing & plug/unplug",
+                        sets.osd.show_audio_device,
+                        cx.listener(|this, _, _, cx| {
+                            let mut s = this.backend.settings.write();
+                            s.osd.show_audio_device = !s.osd.show_audio_device;
                             s.save();
                             cx.notify();
                         }),
@@ -548,9 +560,16 @@ pub fn render_settings(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                                                             })),
                                                     )
                                                     .child(
-                                                        pill_btn("set-osd-test-vol", "♪ Test Volume", true)
+                                                        pill_btn("set-osd-test-vol", "♪ Test Volume", false)
                                                             .on_click(cx.listener(|this, _, _, cx| {
                                                                 this.backend.trigger_test_volume_osd();
+                                                                cx.notify();
+                                                            })),
+                                                    )
+                                                    .child(
+                                                        pill_btn("set-osd-test-dev", "⇄ Test Device", true)
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.backend.trigger_test_audio_device_osd();
                                                                 cx.notify();
                                                             })),
                                                     ),
