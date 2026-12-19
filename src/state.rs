@@ -125,26 +125,64 @@ fn default_true() -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OsdPosition {
+    TopLeft,
     TopCenter,
     TopRight,
+    MiddleLeft,
+    Center,
+    MiddleRight,
+    BottomLeft,
     BottomCenter,
+    BottomRight,
 }
 
 impl OsdPosition {
+    pub fn all_grid() -> &'static [OsdPosition] {
+        &[
+            Self::TopLeft,
+            Self::TopCenter,
+            Self::TopRight,
+            Self::MiddleLeft,
+            Self::Center,
+            Self::MiddleRight,
+            Self::BottomLeft,
+            Self::BottomCenter,
+            Self::BottomRight,
+        ]
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
+            Self::TopLeft => "Top Left",
             Self::TopCenter => "Top Center",
             Self::TopRight => "Top Right",
+            Self::MiddleLeft => "Mid Left",
+            Self::Center => "Center",
+            Self::MiddleRight => "Mid Right",
+            Self::BottomLeft => "Bottom Left",
             Self::BottomCenter => "Bottom Center",
+            Self::BottomRight => "Bottom Right",
+        }
+    }
+
+    pub fn short_label(&self) -> &'static str {
+        match self {
+            Self::TopLeft => "TL",
+            Self::TopCenter => "TC",
+            Self::TopRight => "TR",
+            Self::MiddleLeft => "ML",
+            Self::Center => "C",
+            Self::MiddleRight => "MR",
+            Self::BottomLeft => "BL",
+            Self::BottomCenter => "BC",
+            Self::BottomRight => "BR",
         }
     }
 
     pub fn next(&self) -> Self {
-        match self {
-            Self::TopCenter => Self::TopRight,
-            Self::TopRight => Self::BottomCenter,
-            Self::BottomCenter => Self::TopCenter,
-        }
+        let all = Self::all_grid();
+        let idx = all.iter().position(|p| p == self).unwrap_or(1);
+        all[(idx + 1) % all.len()]
     }
 }
 
@@ -158,6 +196,12 @@ pub struct OsdSettings {
     pub show_volume: bool,
     #[serde(default = "default_osd_pos")]
     pub position: OsdPosition,
+    /// `None` = Windows Primary Display (Auto); `Some(key)` = specific monitor device/index key
+    #[serde(default)]
+    pub monitor_key: Option<String>,
+    /// Edge padding in logical pixels from monitor border (default 44px)
+    #[serde(default = "default_osd_margin")]
+    pub margin_px: u32,
     #[serde(default = "default_osd_duration")]
     pub duration_ms: u64,
     #[serde(default = "default_osd_opacity")]
@@ -166,6 +210,10 @@ pub struct OsdSettings {
 
 fn default_osd_pos() -> OsdPosition {
     OsdPosition::TopCenter
+}
+
+fn default_osd_margin() -> u32 {
+    44
 }
 
 fn default_osd_duration() -> u64 {
@@ -183,6 +231,8 @@ impl Default for OsdSettings {
             show_fanatec: true,
             show_volume: true,
             position: OsdPosition::TopCenter,
+            monitor_key: None,
+            margin_px: 44,
             duration_ms: 2400,
             opacity: 0.86,
         }

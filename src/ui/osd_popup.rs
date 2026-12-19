@@ -1,10 +1,97 @@
+use crate::backend::nvidia_surround::DisplayInfo;
 use crate::backend::osd_watcher::OsdCategory;
-use crate::state::{AppBackend, OsdPosition};
+use crate::state::{AppBackend, OsdPosition, OsdSettings};
 use gpui_kit::*;
 use std::time::Duration;
 
 const OSD_WIDTH: f32 = 384.0;
 const OSD_HEIGHT: f32 = 88.0;
+
+#[derive(Clone, Debug)]
+pub struct ScreenChoice {
+    pub key: String,
+    pub label: String,
+    pub sub_label: String,
+    pub is_primary: bool,
+    pub display_id: DisplayId,
+    pub bounds: Bounds<Pixels>,
+}
+
+/// Enumerates all connected GPUI displays sorted left-to-right and enriches them
+/// with real EDID monitor model names & refresh rates from `live_displays`.
+pub fn enumerate_screen_choices(live_displays: &[DisplayInfo], cx: &App) -> Vec<ScreenChoice> {
+    let primary_id = cx.primary_display().map(|d| d.id());
+    let mut gpui_displays = cx.displays();
+    gpui_displays.sort_by(|a, b| {
+        let ax: f32 = a.bounds().origin.x.into();
+        let bx: f32 = b.bounds().origin.x.into();
+        let ay: f32 = a.bounds().origin.y.into();
+        let by: f32 = b.bounds().origin.y.into();
+        ax.partial_cmp(&bx)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(ay.partial_cmp(&by).unwrap_or(std::cmp::Ordering::Equal))
+    });
+
+    let mut live_sorted = live_displays.to_vec();
+    live_sorted.sort_by_key(|d| (d.x, d.y));
+
+    let mut choices = Vec::with_capacity(gpui_displays.len());
+    for (idx, disp) in gpui_displays.into_iter().enumerate() {
+        let id = disp.id();
+        let bounds = disp.bounds();
+        let is_primary = primary_id == Some(id);
+        let lw: f32 = bounds.size.width.into();
+        let lh: f32 = bounds.size.height.into();
+
+        // Match corresponding EDID/Win32 DisplayInfo: prefer primary-to-primary, else left-to-right index
+        let matched = if is_primary {
+            live_sorted.iter().find(|d| d.is_primary)
+        } else {
+            None
+        }
+        .or_else(|| live_sorted.get(idx));
+
+        let key = matched
+            .map(|d| d.device_name.clone())
+            .unwrap_or_else(|| format!("display-{idx}"));
+
+        let (label, sub_label) = if let Some(m) = matched {
+            let clean_model = if m.friendly_name.is_empty()
+                || m.friendly_name.eq_ignore_ascii_case("Generic PnP Monitor")
+            {
+                format!("Display {}", idx + 1)
+            } else {
+                format!("D{} · {}", idx + 1, m.friendly_name)
+            };
+            let star = if is_primary { " ★" } else { "" };
+            let hz = if m.refresh_hz > 0 {
+                format!(" @ {}Hz", m.refresh_hz)
+            } else {
+                String::new()
+            };
+            (
+                format!("{clean_model}{star}"),
+                format!("{}×{}{hz}", m.width, m.height),
+            )
+        } else {
+            let star = if is_primary { " ★ Primary" } else { "" };
+            (
+                format!("Display {}{star}", idx + 1),
+                format!("{:.0}×{:.0}", lw, lh),
+            )
+        };
+
+        choices.push(ScreenChoice {
+            key,
+            label,
+            sub_label,
+            is_primary,
+            display_id: id,
+            bounds,
+        });
+    }
+    choices
+}
 
 /// Compact, always-on-top, click-through, non-focus-stealing transparent OSD popup
 /// triggered automatically whenever a Fanatec tuning parameter or Windows audio device
@@ -28,11 +115,13 @@ impl OsdPopupView {
     }
 
     pub fn open_window(backend: AppBackend, cx: &mut App) -> Task<Result<AnyWindowHandle>> {
-        let pos = backend.settings.read().osd.position;
-        let bounds = compute_osd_bounds(pos, cx);
+        let osd_cfg = backend.settings.read().osd.clone();
+        let live_displays = backend.snapshot.read().displays.live_displays.clone();
+        let (display_id, bounds) = compute_osd_placement(&osd_cfg, &live_displays, cx);
 
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            display_id,
             titlebar: None,
             kind: WindowKind::PopUp,
             window_background: WindowBackgroundAppearance::Transparent,
@@ -58,22 +147,54 @@ impl OsdPopupView {
     }
 }
 
-fn compute_osd_bounds(pos: OsdPosition, cx: &App) -> Bounds<Pixels> {
+fn compute_osd_placement(
+    osd: &OsdSettings,
+    live_displays: &[DisplayInfo],
+    cx: &App,
+) -> (Option<DisplayId>, Bounds<Pixels>) {
     let win_size = size(px(OSD_WIDTH), px(OSD_HEIGHT));
-    if let Some(display) = cx.primary_display() {
-        let b = display.bounds();
+    let choices = enumerate_screen_choices(live_displays, cx);
+
+    let chosen = osd
+        .monitor_key
+        .as_ref()
+        .and_then(|want| choices.iter().find(|c| &c.key == want))
+        .or_else(|| choices.iter().find(|c| c.is_primary))
+        .or_else(|| choices.first());
+
+    if let Some(screen) = chosen {
+        let b = screen.bounds;
         let ox: f32 = b.origin.x.into();
         let oy: f32 = b.origin.y.into();
         let dw: f32 = b.size.width.into();
         let dh: f32 = b.size.height.into();
-        let (x, y) = match pos {
-            OsdPosition::TopCenter => (ox + (dw - OSD_WIDTH) * 0.5, oy + 44.0),
-            OsdPosition::TopRight => (ox + dw - OSD_WIDTH - 28.0, oy + 44.0),
-            OsdPosition::BottomCenter => (ox + (dw - OSD_WIDTH) * 0.5, oy + dh - OSD_HEIGHT - 74.0),
+        let m = (osd.margin_px as f32).clamp(12.0, 260.0);
+        // Add extra bottom clearance for Windows taskbar on bottom row
+        let m_bottom = if screen.is_primary { (m + 32.0).min(dh * 0.4) } else { m };
+
+        let x = match osd.position {
+            OsdPosition::TopLeft | OsdPosition::MiddleLeft | OsdPosition::BottomLeft => ox + m,
+            OsdPosition::TopCenter | OsdPosition::Center | OsdPosition::BottomCenter => {
+                ox + (dw - OSD_WIDTH) * 0.5
+            }
+            OsdPosition::TopRight | OsdPosition::MiddleRight | OsdPosition::BottomRight => {
+                ox + dw - OSD_WIDTH - m
+            }
         };
-        Bounds::new(point(px(x), px(y)), win_size)
+
+        let y = match osd.position {
+            OsdPosition::TopLeft | OsdPosition::TopCenter | OsdPosition::TopRight => oy + m,
+            OsdPosition::MiddleLeft | OsdPosition::Center | OsdPosition::MiddleRight => {
+                oy + (dh - OSD_HEIGHT) * 0.5
+            }
+            OsdPosition::BottomLeft | OsdPosition::BottomCenter | OsdPosition::BottomRight => {
+                oy + dh - OSD_HEIGHT - m_bottom
+            }
+        };
+
+        (Some(screen.display_id), Bounds::new(point(px(x), px(y)), win_size))
     } else {
-        Bounds::centered(None, win_size, cx)
+        (None, Bounds::centered(None, win_size, cx))
     }
 }
 

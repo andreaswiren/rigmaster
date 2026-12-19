@@ -1,5 +1,5 @@
 use crate::backend::{autostart, config_timeline, marvin_ffb, nvidia_surround, system_health, tray};
-use crate::state::{ActiveWorkspace, AppBackend};
+use crate::state::{ActiveWorkspace, AppBackend, OsdPosition};
 use crate::theme::PitwallTheme as T;
 use crate::ui::osd_popup::OsdPopupView;
 use crate::ui::sound_overlay::SoundOverlayView;
@@ -32,6 +32,7 @@ pub struct RigmasterShell {
     overlay_window: Option<AnyWindowHandle>,
     osd_window: Option<AnyWindowHandle>,
     osd_opening: bool,
+    osd_last_placement: Option<(OsdPosition, Option<String>, u32)>,
 }
 
 impl RigmasterShell {
@@ -125,14 +126,30 @@ impl RigmasterShell {
             overlay_window: None,
             osd_window: None,
             osd_opening: false,
+            osd_last_placement: None,
         }
     }
 
     pub fn sync_osd_popup(&mut self, cx: &mut Context<Self>) {
         let active = self.backend.active_osd().is_some();
+        let cur_placement = {
+            let osd = &self.backend.settings.read().osd;
+            (osd.position, osd.monitor_key.clone(), osd.margin_px)
+        };
+
+        // If placement (screen, 9-zone anchor, or edge margin) changed while open, recreate at new spot!
+        if active && self.osd_window.is_some() && self.osd_last_placement.as_ref() != Some(&cur_placement) {
+            if let Some(handle) = self.osd_window.take() {
+                let _ = handle.update(cx, |_, window, _| {
+                    window.remove_window();
+                });
+            }
+        }
+
         if active {
             if self.osd_window.is_none() && !self.osd_opening {
                 self.osd_opening = true;
+                self.osd_last_placement = Some(cur_placement);
                 let backend = self.backend.clone();
                 let task = OsdPopupView::open_window(backend, cx);
                 cx.spawn(async move |this, cx| {
@@ -157,6 +174,7 @@ impl RigmasterShell {
             let _ = handle.update(cx, |_, window, _| {
                 window.remove_window();
             });
+            self.osd_last_placement = None;
         }
     }
 
@@ -278,7 +296,7 @@ impl Render for RigmasterShell {
                             .bg(T::elevated())
                             .text_size(px(10.0))
                             .text_color(T::text_sec())
-                            .child("v2.9 · Rust GPUI"),
+                            .child("v2.10 · Rust GPUI"),
                     ),
             )
             .child(
