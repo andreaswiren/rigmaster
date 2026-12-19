@@ -28,7 +28,7 @@ impl OsdNotification {
         Self {
             id: 0,
             category: OsdCategory::Fanatec,
-            badge: "FANATEC · S_1".into(),
+            badge: "FANATEC · Setup 1".into(),
             title: "BRF · Brake Force".into(),
             value_text: "60%".into(),
             delta_text: Some("50% → 60%".into()),
@@ -255,8 +255,8 @@ pub fn clean_audio_device_name(raw: &str) -> String {
 
 fn fanatec_slot_label(idx: u8) -> String {
     match idx {
-        1..=5 => format!("S_{idx}"),
-        6 => "A_S".into(),
+        1..=5 => format!("Setup {idx}"),
+        6 => "Auto Setup".into(),
         _ => "Active".into(),
     }
 }

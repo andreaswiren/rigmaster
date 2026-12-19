@@ -31,9 +31,9 @@ pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
         .or_else(|| hardware_image("wheel_fanatec_podium_hub"));
 
     let slot_label = match f.setup_index {
-        1..=5 => format!("Slot S_{}", f.setup_index),
-        6 => "Auto Setup (A_S)".into(),
-        _ => if f.auto_setup_active { "Auto Setup (A_S)".into() } else { "Active Profile".into() },
+        1..=5 => format!("Setup {}", f.setup_index),
+        6 => "Auto Setup".into(),
+        _ => if f.auto_setup_active { "Auto Setup".into() } else { "Active Profile".into() },
     };
 
     let base_card = modular_card(
@@ -113,7 +113,7 @@ pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                                 .pt(px(2.0))
                                 .child(meta_chip(&slot_label, T::accent()))
                                 .child(meta_chip(
-                                    if f.auto_setup_active { "A_S Active" } else if f.auto_setup_available { "A_S Ready" } else { "Manual" },
+                                    if f.auto_setup_active { "Auto Setup Active" } else if f.auto_setup_available { "Auto Setup Ready" } else { "Manual" },
                                     if f.auto_setup_active { T::ok() } else { T::cyan() },
                                 ))
                                 .child(meta_chip(

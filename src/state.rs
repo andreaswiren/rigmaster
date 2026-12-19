@@ -557,7 +557,7 @@ impl AppBackend {
                                         Ok(active) => {
                                             cached_fanatec.apply_hid_slot(&active, fanatec_hid.slots_cache.clone());
                                             last_msg = Some(format!(
-                                                "Scanned all 6 Fanatec slots (S_1..S_5 & A_S) — active: {} ✓",
+                                                "Scanned all 6 Fanatec setups (Setup 1..Setup 5 & Auto Setup) — active: {} ✓",
                                                 active.label
                                             ));
                                             fanatec_updated = true;

@@ -359,7 +359,7 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
                                                 .text_size(px(11.0))
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(sim_accent)
-                                                .child(format!("BOUND DD2 SLOT: {sim_slot_lbl}")),
+                                                .child(format!("BOUND DD2: {sim_slot_lbl}")),
                                         )
                                         .child(
                                             div()
@@ -792,7 +792,7 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
                                     .font_family("Consolas")
                                     .text_size(px(10.5))
                                     .text_color(if selected { accent } else { T::text_sec() })
-                                    .child(format!("Slot {slot_s}")),
+                                    .child(slot_s),
                             ),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {

@@ -868,7 +868,7 @@ pub fn render_settings(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                     .child(rig_map_chip("V3 Clutch (>55%)", "Toggle Pitwall HUD", rig.use_clutch_hud, "set-rm-clu", cx.listener(|this, _, _, cx| {
                         let mut s = this.backend.settings.write(); s.rig_controller.use_clutch_hud = !s.rig_controller.use_clutch_hud; s.save(); cx.notify();
                     })))
-                    .child(rig_map_chip("PBME Paddles (B5 / B6)", "Cycle DD2 Slot S_1..S_5", rig.enabled, "set-rm-all", cx.listener(|this, _, _, cx| {
+                    .child(rig_map_chip("PBME Paddles (B5 / B6)", "Cycle DD2 Setup 1–5 / Auto", rig.enabled, "set-rm-all", cx.listener(|this, _, _, cx| {
                         let mut s = this.backend.settings.write(); s.rig_controller.enabled = !s.rig_controller.enabled; s.save(); cx.notify();
                     }))),
             )

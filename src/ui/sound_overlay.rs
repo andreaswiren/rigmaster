@@ -501,14 +501,13 @@ impl Render for SoundOverlayView {
         if overlay.show_fanatec {
             let f = &hw.fanatec;
             let slot = match f.setup_index {
-                1..=5 => format!("S_{}", f.setup_index),
-                6 => "A_S".into(),
+                1..=6 => crate::backend::fanatec_hid_tuning::slot_index_to_label(f.setup_index).to_string(),
                 _ => "Active".into(),
             };
             let sen_s = if f.sen == 0 { "AUTO".into() } else { format!("{}°", f.sen) };
             let ffs_s = if f.ffs == 0 { "LIN" } else { "PEAK" };
 
-            let mut slot_pills = div().flex().items_center().gap(px(3.0));
+            let mut slot_pills = div().flex().flex_wrap().items_center().gap(px(3.0));
             for s_idx in 1u8..=6 {
                 let s_lbl = crate::backend::fanatec_hid_tuning::slot_index_to_label(s_idx);
                 let active = f.setup_index == s_idx;

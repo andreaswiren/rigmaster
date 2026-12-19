@@ -48,13 +48,13 @@ impl FanatecSlotTuning {
 
 pub fn slot_index_to_label(slot_index: u8) -> &'static str {
     match slot_index {
-        1 => "S_1",
-        2 => "S_2",
-        3 => "S_3",
-        4 => "S_4",
-        5 => "S_5",
-        6 => "A_S",
-        _ => "S_1",
+        1 => "Setup 1",
+        2 => "Setup 2",
+        3 => "Setup 3",
+        4 => "Setup 4",
+        5 => "Setup 5",
+        6 => "Auto Setup",
+        _ => "Setup 1",
     }
 }
 
@@ -300,7 +300,7 @@ impl FanatecHidTuning {
     /// verifies read-back on the wheel base, and leaves `to_slot` active for immediate testing/tweaking.
     pub fn copy_slot(&mut self, from_slot: u8, to_slot: u8) -> Result<FanatecSlotTuning, String> {
         if !(1..=5).contains(&to_slot) {
-            return Err("Target slot must be S_1 through S_5".into());
+            return Err("Target slot must be Setup 1 through Setup 5".into());
         }
         let path = self
             .ensure_path()

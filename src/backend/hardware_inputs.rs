@@ -573,10 +573,17 @@ impl FanatecBridge {
                     }
                 }
                 FanatecWriteCmd::CopySlot { from_slot, to_slot } => {
-                    Err(format!("Copy S_{from_slot} → S_{to_slot} requires Fanatec HID interface"))
+                    Err(format!(
+                        "Copy {} → {} requires Fanatec HID interface",
+                        crate::backend::fanatec_hid_tuning::slot_index_to_label(*from_slot),
+                        crate::backend::fanatec_hid_tuning::slot_index_to_label(*to_slot)
+                    ))
                 }
                 FanatecWriteCmd::SelectSlot { slot_index } => {
-                    Err(format!("Slot switch S_{slot_index} requires Fanatec HID interface"))
+                    Err(format!(
+                        "Switch to {} requires Fanatec HID interface",
+                        crate::backend::fanatec_hid_tuning::slot_index_to_label(*slot_index)
+                    ))
                 }
                 FanatecWriteCmd::ScanAllSlots => {
                     Err("Slot scan requires Fanatec HID interface".into())
