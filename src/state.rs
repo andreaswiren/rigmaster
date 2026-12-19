@@ -78,6 +78,8 @@ pub struct OverlaySettings {
     pub show_fanatec: bool,
     #[serde(default = "default_true")]
     pub show_nvidia: bool,
+    #[serde(default = "default_true")]
+    pub show_apps: bool,
     #[serde(default)]
     pub show_health: bool,
 }
@@ -94,6 +96,7 @@ impl Default for OverlaySettings {
             show_battery: true,
             show_fanatec: true,
             show_nvidia: true,
+            show_apps: true,
             show_health: false,
         }
     }
@@ -109,8 +112,9 @@ impl OverlaySettings {
         if self.show_battery { h += 74.0; }
         if self.show_fanatec { h += 126.0; }
         if self.show_nvidia { h += 116.0; }
+        if self.show_apps { h += 120.0; }
         if self.show_health { h += 46.0; }
-        h.clamp(160.0, 680.0)
+        h.clamp(160.0, 760.0)
     }
 }
 

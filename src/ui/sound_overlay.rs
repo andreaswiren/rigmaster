@@ -1,4 +1,4 @@
-use crate::backend::nvidia_surround;
+use crate::backend::{nvidia_surround, system_health};
 use crate::state::AppBackend;
 use crate::theme::PitwallTheme as T;
 use crate::ui::render_led_meters;
@@ -196,7 +196,7 @@ impl Render for SoundOverlayView {
                     cx.notify();
                 }),
             ))
-            .child(hud_mod_pill("hud-mod-nv", "▣ NVIDIA", overlay.show_nvidia).on_click(
+            .child(hud_mod_pill("hud-mod-nv", "▣ NV", overlay.show_nvidia).on_click(
                 cx.listener(|this, _, window, cx| {
                     let h = {
                         let mut s = this.backend.settings.write();
@@ -208,7 +208,19 @@ impl Render for SoundOverlayView {
                     cx.notify();
                 }),
             ))
-            .child(hud_mod_pill("hud-mod-health", "♥ Health", overlay.show_health).on_click(
+            .child(hud_mod_pill("hud-mod-apps", "⚡ Apps", overlay.show_apps).on_click(
+                cx.listener(|this, _, window, cx| {
+                    let h = {
+                        let mut s = this.backend.settings.write();
+                        s.overlay.show_apps = !s.overlay.show_apps;
+                        s.save();
+                        s.overlay.preferred_height()
+                    };
+                    window.resize(size(px(400.0), px(h)));
+                    cx.notify();
+                }),
+            ))
+            .child(hud_mod_pill("hud-mod-health", "♥ Sys", overlay.show_health).on_click(
                 cx.listener(|this, _, window, cx| {
                     let h = {
                         let mut s = this.backend.settings.write();
@@ -631,7 +643,157 @@ impl Render for SoundOverlayView {
             );
         }
 
-        // --- MODULE 5: RIG HEALTH & LATENCY STRIP ---
+        // --- MODULE 5: QUICK LAUNCH / QUICK RESTART APPS (BACKGROUND MINIMIZED) ---
+        if overlay.show_apps {
+            let apps_list = sys.apps.clone();
+            let stopped_apps: Vec<_> = apps_list
+                .iter()
+                .filter(|a| a.enabled && !a.running && !a.launch_path.is_empty())
+                .cloned()
+                .collect();
+
+            let mut app_grid = div().flex().flex_wrap().gap(px(4.0));
+            for (idx, app) in apps_list.iter().enumerate() {
+                let app_launch = app.clone();
+                let app_restart = app.clone();
+                let has_exe = !app.launch_path.is_empty() && std::path::Path::new(&app.launch_path).exists();
+                let is_running = app.running;
+
+                app_grid = app_grid.child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(3.0))
+                        .rounded(px(4.5))
+                        .bg(if is_running { rgba(0x22C55E1A) } else { rgba(0xFFFFFF0E) })
+                        .border_1()
+                        .border_color(if is_running { rgba(0x22C55E55) } else { rgba(0xFFFFFF18) })
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .text_size(px(9.5))
+                        .child(
+                            div()
+                                .w(px(6.0))
+                                .h(px(6.0))
+                                .rounded_full()
+                                .bg(if is_running { T::ok() } else { T::muted() }),
+                        )
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if is_running { T::text() } else { T::text_sec() })
+                                .child(app.short_name.clone()),
+                        )
+                        .when(has_exe, |d| {
+                            if is_running {
+                                d.child(
+                                    div()
+                                        .id(SharedString::from(format!("hud-app-rst-{idx}")))
+                                        .px(px(4.5))
+                                        .py(px(1.0))
+                                        .rounded(px(3.0))
+                                        .bg(rgba(0xFF6B0033))
+                                        .hover(|s| s.bg(rgba(0xFF6B0088)))
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(T::accent())
+                                        .cursor_pointer()
+                                        .child("↻")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            match system_health::restart_app_minimized(&app_restart) {
+                                                Ok(m) => this.backend.set_toast(m),
+                                                Err(e) => this.backend.set_toast(e),
+                                            }
+                                            this.backend.force_refresh_slow();
+                                            cx.notify();
+                                        })),
+                                )
+                            } else {
+                                d.child(
+                                    div()
+                                        .id(SharedString::from(format!("hud-app-run-{idx}")))
+                                        .px(px(4.5))
+                                        .py(px(1.0))
+                                        .rounded(px(3.0))
+                                        .bg(rgba(0x22C55E33))
+                                        .hover(|s| s.bg(rgba(0x22C55E88)))
+                                        .text_size(px(9.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(T::ok())
+                                        .cursor_pointer()
+                                        .child("▶")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            match system_health::launch_app_minimized(
+                                                &app_launch.launch_path,
+                                                &app_launch.launch_args,
+                                                &app_launch.process_name,
+                                            ) {
+                                                Ok(m) => this.backend.set_toast(m),
+                                                Err(e) => this.backend.set_toast(e),
+                                            }
+                                            this.backend.force_refresh_slow();
+                                            cx.notify();
+                                        })),
+                                )
+                            }
+                        }),
+                );
+            }
+
+            stack = stack.child(
+                div()
+                    .p(px(8.0))
+                    .rounded(px(7.0))
+                    .bg(card_bg)
+                    .border_1()
+                    .border_color(rgba(0xFFF8EB1A))
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_size(px(10.0))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(T::text())
+                                    .child("⚡ Quick Launch / Restart (Minimized)"),
+                            )
+                            .when(!stopped_apps.is_empty(), |d| {
+                                let to_start = stopped_apps.clone();
+                                d.child(
+                                    hud_action_btn("hud-start-stopped", "▶ Start Missing").on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            let mut launched = 0usize;
+                                            for a in &to_start {
+                                                if system_health::launch_app_minimized(
+                                                    &a.launch_path,
+                                                    &a.launch_args,
+                                                    &a.process_name,
+                                                )
+                                                .is_ok()
+                                                {
+                                                    launched += 1;
+                                                }
+                                            }
+                                            this.backend.set_toast(format!(
+                                                "Launched {launched} stopped app(s) minimized in background"
+                                            ));
+                                            this.backend.force_refresh_slow();
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
+                            }),
+                    )
+                    .child(app_grid),
+            );
+        }
+
+        // --- MODULE 6: RIG HEALTH & LATENCY STRIP ---
         if overlay.show_health {
             let ir_ping = sys
                 .pings
@@ -675,6 +837,7 @@ impl Render for SoundOverlayView {
             overlay.show_battery,
             overlay.show_fanatec,
             overlay.show_nvidia,
+            overlay.show_apps,
             overlay.show_health,
         ]
         .iter()

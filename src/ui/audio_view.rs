@@ -386,6 +386,15 @@ pub fn render_audio(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) ->
                                 })),
                         )
                         .child(
+                            pill_btn("aud-ov-apps", if overlay.show_apps { "✓ Quick Apps" } else { "Quick Apps" }, overlay.show_apps)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let mut s = this.backend.settings.write();
+                                    s.overlay.show_apps = !s.overlay.show_apps;
+                                    s.save();
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
                             pill_btn("aud-ov-health", if overlay.show_health { "✓ Rig Health" } else { "Rig Health" }, overlay.show_health)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     let mut s = this.backend.settings.write();
