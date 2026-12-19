@@ -609,116 +609,234 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
             ),
     );
 
-    // --- CARD 5: RECENT CONFIG TIMELINE ---
+    // --- CARD 5: CONFIG DRIFT & HISTORY ---
+    let active_drifts: Vec<_> = snap
+        .timeline
+        .targets
+        .iter()
+        .filter(|t| t.drifted)
+        .collect();
+    let total_targets = snap.timeline.targets.len();
     let mut tl_list = div().flex().flex_col().gap(px(6.0));
-    for ev in snap.timeline.events.iter().take(3) {
-        let diff_summary = if let Some(d) = ev.diffs.first() {
-            format!("{}: {} → {}", d.key, d.old_val, d.new_val)
-        } else {
-            format!("{} · {}", ev.file_label, ev.origin)
-        };
-        let path_clone = ev.full_path.clone();
-        let path_acc = ev.full_path.clone();
-        let ev_id = ev.id;
-        let is_drifted = snap
-            .timeline
-            .targets
-            .iter()
-            .any(|t| t.full_path.to_string_lossy() == ev.full_path && t.drifted);
 
+    if active_drifts.is_empty() {
+        // Zero active drift -> show explicit green compliant state instead of alarming orange cards
         tl_list = tl_list.child(
             div()
-                .id(SharedString::from(format!("cockpit-tl-row-{ev_id}")))
-                .p(px(7.0))
+                .p(px(9.0))
                 .rounded(px(6.0))
-                .bg(T::elevated())
+                .bg(T::ok_bg())
                 .border_1()
-                .border_color(if is_drifted { T::warn() } else { T::border() })
-                .border_l_2()
-                .border_color(rgb(T::sim_color(&ev.sim)))
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.selected_diff_event = Some(ev_id);
-                    this.workspace = ActiveWorkspace::Timeline;
-                    cx.notify();
-                }))
+                .border_color(T::ok())
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(6.0))
+                .gap(px(8.0))
                 .child(
                     div()
                         .flex()
                         .flex_col()
                         .gap(px(2.0))
-                        .min_w_0()
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(T::ok())
+                                .child(format!(
+                                    "✓ All {total_targets} Tracked Configs Match Baseline"
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(T::text_sec())
+                                .child("0 active drifts across iRacing, LMU, R3E, ACE, ACR, AMS2, SimHub & Marvin"),
+                        ),
+                ),
+        );
+
+        if !snap.timeline.events.is_empty() {
+            tl_list = tl_list.child(
+                div()
+                    .pt(px(2.0))
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(T::muted())
+                    .child("RECENT BASELINE ACTIVITY (COMPLIANT)"),
+            );
+            for ev in snap.timeline.events.iter().take(2) {
+                let ev_id = ev.id;
+                let summary = format!("{} · {}", ev.file_label, ev.origin);
+                tl_list = tl_list.child(
+                    div()
+                        .id(SharedString::from(format!("cockpit-tl-hist-{ev_id}")))
+                        .px(px(8.0))
+                        .py(px(5.5))
+                        .rounded(px(6.0))
+                        .bg(T::elevated())
+                        .border_1()
+                        .border_color(T::border())
+                        .hover(|s| s.bg(T::hover()))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.selected_diff_event = Some(ev_id);
+                            this.workspace = ActiveWorkspace::Timeline;
+                            cx.notify();
+                        }))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .gap(px(6.0))
+                                .min_w_0()
                                 .child(sim_badge(&ev.sim))
                                 .child(
                                     div()
-                                        .text_size(px(10.0))
-                                        .text_color(T::muted())
-                                        .child(ev.timestamp.clone()),
+                                        .text_size(px(10.5))
+                                        .text_color(T::text_sec())
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(summary),
                                 ),
                         )
                         .child(
                             div()
-                                .text_size(px(11.0))
-                                .text_color(T::text())
-                                .child(diff_summary),
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .font_family("Consolas")
+                                        .text_size(px(9.5))
+                                        .text_color(T::muted())
+                                        .child(ev.timestamp.clone()),
+                                )
+                                .child(div().text_color(T::ok()).text_size(px(10.5)).child("✓")),
                         ),
-                )
-                .child(if is_drifted {
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.0))
-                        .child(
-                            pill_btn(SharedString::from(format!("cockpit-acc-{ev_id}")), "✓", false)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    match config_timeline::pin_current_as_baseline(&path_acc) {
-                                        Ok(m) => this.backend.set_toast(m),
-                                        Err(e) => this.backend.set_toast(e),
-                                    }
-                                    this.backend.force_refresh_slow();
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            pill_btn(SharedString::from(format!("cockpit-rev-{ev_id}")), "↺", true)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    match config_timeline::revert_to_baseline(&path_clone) {
-                                        Ok(m) => this.backend.set_toast(m),
-                                        Err(e) => this.backend.set_toast(e),
-                                    }
-                                    this.backend.force_refresh_slow();
-                                    cx.notify();
-                                })),
-                        )
-                        .into_any_element()
-                } else {
-                    div().text_color(T::ok()).text_size(px(11.0)).child("✓").into_any_element()
-                }),
-        );
+                );
+            }
+        }
+    } else {
+        // Active drifts exist -> surface ONLY the genuinely drifted configs with Accept / Revert
+        for (idx, t) in active_drifts.iter().take(3).enumerate() {
+            let full_p = t.full_path.to_string_lossy().to_string();
+            let path_acc = full_p.clone();
+            let path_rev = full_p.clone();
+            let path_sel = full_p.clone();
+            let diff_summary = if let Some(d) = t.drift_diffs.first() {
+                format!("{}: {} → {}", d.key, d.old_val, d.new_val)
+            } else {
+                format!("{} · Modified vs baseline", t.file_label)
+            };
+
+            tl_list = tl_list.child(
+                div()
+                    .id(SharedString::from(format!("cockpit-tl-drift-{idx}")))
+                    .p(px(7.0))
+                    .rounded(px(6.0))
+                    .bg(T::elevated())
+                    .border_1()
+                    .border_color(T::warn())
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.selected_diff_event = None;
+                        this.selected_diff_target = Some(path_sel.clone());
+                        this.workspace = ActiveWorkspace::Timeline;
+                        cx.notify();
+                    }))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(sim_badge(&t.sim))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(T::warn())
+                                            .child(t.file_label.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(T::text())
+                                    .child(diff_summary),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .flex_shrink_0()
+                            .child(
+                                pill_btn(SharedString::from(format!("cockpit-acc-{idx}")), "✓", false)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        match config_timeline::pin_current_as_baseline(&path_acc) {
+                                            Ok(m) => this.backend.set_toast(m),
+                                            Err(e) => this.backend.set_toast(e),
+                                        }
+                                        this.backend.force_refresh_slow();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                pill_btn(SharedString::from(format!("cockpit-rev-{idx}")), "↺", true)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        match config_timeline::revert_to_baseline(&path_rev) {
+                                            Ok(m) => this.backend.set_toast(m),
+                                            Err(e) => this.backend.set_toast(e),
+                                        }
+                                        this.backend.force_refresh_slow();
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            );
+        }
     }
 
     let timeline_card = modular_card(
-        "Config Drift Timeline",
+        "Config Drift & History",
         edit,
         div()
-            .id("cockpit-expand-tl")
-            .text_size(px(11.0))
-            .text_color(T::accent())
-            .cursor_pointer()
-            .child("All 6 Sims ↗")
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.workspace = ActiveWorkspace::Timeline;
-                cx.notify();
-            })),
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(status_pill(
+                active_drifts.is_empty(),
+                "0 DRIFTS",
+                &format!("{} DRIFT(S)", active_drifts.len()),
+            ))
+            .child(
+                div()
+                    .id("cockpit-expand-tl")
+                    .text_size(px(11.0))
+                    .text_color(T::accent())
+                    .cursor_pointer()
+                    .child("All 6 Sims ↗")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.workspace = ActiveWorkspace::Timeline;
+                        cx.notify();
+                    })),
+            ),
         tl_list,
     );
 

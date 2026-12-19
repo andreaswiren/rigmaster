@@ -780,9 +780,13 @@ pub fn render_timeline(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                 .rounded(px(6.0))
                 .bg(if is_selected { T::accent_bg() } else { T::elevated() })
                 .border_1()
-                .border_color(if is_selected { T::accent() } else { T::border() })
-                .border_l_2()
-                .border_color(rgb(T::sim_color(&ev.sim)))
+                .border_color(if is_selected {
+                    T::accent()
+                } else if needs_ack {
+                    T::warn()
+                } else {
+                    T::border()
+                })
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.selected_diff_event = Some(ev_id);
