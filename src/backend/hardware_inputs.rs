@@ -1,3 +1,4 @@
+use crate::backend::fanatec_hid_tuning::FanatecSlotTuning;
 use crate::backend::hardware_catalog::{self, DetectedRigProfile};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -128,7 +129,38 @@ pub struct FanatecDeviceSnapshot {
     pub ful: u8,         // 0..100% FullForce
     pub bil: u8,         // 0=ON, 1=OFF Button Illumination
     pub rot: u8,         // 0=ON, 1=OFF Display Rotation
+    pub hid_tuning_active: bool,
+    pub slots: Vec<FanatecSlotTuning>,
     pub error: Option<String>,
+}
+
+impl FanatecDeviceSnapshot {
+    pub fn apply_hid_slot(&mut self, active: &FanatecSlotTuning, all_slots: Vec<FanatecSlotTuning>) {
+        self.hid_tuning_active = true;
+        self.connected = true;
+        self.setup_index = active.slot_index;
+        self.sen = active.sen;
+        self.ff = active.ff;
+        self.sho = active.sho;
+        self.bli = active.bli;
+        self.ffs = active.ffs;
+        self.dri = active.dri;
+        self.for_val = active.for_val;
+        self.spr = active.spr;
+        self.dpr = active.dpr;
+        self.ndp = active.ndp;
+        self.nfr = active.nfr;
+        self.brf = active.brf;
+        self.fei = active.fei;
+        self.mps = active.mps;
+        self.apm = active.apm;
+        self.int_val = active.int_val;
+        self.nin = active.nin;
+        self.ful = active.ful;
+        self.bil = active.bil;
+        self.rot = active.rot;
+        self.slots = all_slots;
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -278,6 +310,10 @@ pub enum FanatecWriteCmd {
         value: u8,
         label: String,
     },
+    SelectSlot {
+        slot_index: u8, // 1..=5 = S_1..S_5, 6 = A_S
+    },
+    ScanAllSlots,
     ResetDefaults,
 }
 
@@ -508,6 +544,12 @@ impl FanatecBridge {
                         ));
                     }
                     Ok(format!("Fanatec {label} → {value} ✓"))
+                }
+                FanatecWriteCmd::SelectSlot { slot_index } => {
+                    Err(format!("Slot switch S_{slot_index} requires Fanatec HID interface"))
+                }
+                FanatecWriteCmd::ScanAllSlots => {
+                    Err("Slot scan requires Fanatec HID interface".into())
                 }
                 FanatecWriteCmd::ResetDefaults => {
                     if let Some(def_fn) = self.tuning_set_defaults {

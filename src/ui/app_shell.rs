@@ -30,6 +30,7 @@ pub struct RigmasterShell {
     pub selected_marvin_idx: usize,
     pub hardware_tab: u8, // 0 = Live Inputs & HID, 1 = 5-Brand Catalog & Profiles
     pub catalog_brand_idx: usize,
+    pub selected_fanatec_slot: Option<u8>, // None = follow active base slot, Some(1..=6) = inspect S_1..S_5 / A_S
     pub installer_filter: u8, // 0 = All, 1 = Missing, 2 = SimCore, 3 = Hardware, 4 = Utilities
     pub installer_selected: HashSet<String>,
     overlay_window: Option<AnyWindowHandle>,
@@ -126,6 +127,7 @@ impl RigmasterShell {
             selected_marvin_idx: 0,
             hardware_tab: 0,
             catalog_brand_idx: 0,
+            selected_fanatec_slot: None,
             installer_filter: 0,
             installer_selected: HashSet::new(),
             overlay_window: None,
@@ -301,7 +303,7 @@ impl Render for RigmasterShell {
                             .bg(T::elevated())
                             .text_size(px(10.0))
                             .text_color(T::text_sec())
-                            .child("v2.11.1 · Rust GPUI"),
+                            .child("v2.12 · Rust GPUI"),
                     ),
             )
             .child(

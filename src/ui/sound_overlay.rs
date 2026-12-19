@@ -423,6 +423,32 @@ impl Render for SoundOverlayView {
             let sen_s = if f.sen == 0 { "AUTO".into() } else { format!("{}°", f.sen) };
             let ffs_s = if f.ffs == 0 { "LIN" } else { "PEAK" };
 
+            let mut slot_pills = div().flex().items_center().gap(px(3.0));
+            for s_idx in 1u8..=6 {
+                let s_lbl = crate::backend::fanatec_hid_tuning::slot_index_to_label(s_idx);
+                let active = f.setup_index == s_idx;
+                slot_pills = slot_pills.child(
+                    div()
+                        .id(SharedString::from(format!("hud-fslot-{s_idx}")))
+                        .px(px(5.0))
+                        .py(px(1.5))
+                        .rounded(px(3.5))
+                        .bg(if active { T::accent_cta() } else { rgba(0xFFFFFF12) })
+                        .border_1()
+                        .border_color(if active { T::accent() } else { rgba(0xFFFFFF1A) })
+                        .hover(|s| s.bg(rgba(0xFF6B0055)))
+                        .text_size(px(9.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(if active { rgb(0xFFFFFF) } else { T::text_sec() })
+                        .cursor_pointer()
+                        .child(s_lbl)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.backend.request_fanatec_select_slot(s_idx);
+                            cx.notify();
+                        })),
+                );
+            }
+
             stack = stack.child(
                 div()
                     .p(px(8.0))
@@ -461,6 +487,7 @@ impl Render for SoundOverlayView {
                                     )),
                             ),
                     )
+                    .child(slot_pills)
                     .child(
                         div()
                             .font_family("Consolas")

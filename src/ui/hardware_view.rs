@@ -346,26 +346,149 @@ pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
     );
 
     // ===================== ROW 2: COMPLETE FANATEC BASE SETTINGS (ALL 20 PARAMS) + WHEEL MOUSE EMULATION =====================
-    let mps_str = match f.mps {
+    // Determine active hardware slot & currently inspected slot (S_1..S_5, A_S)
+    let active_slot_idx = if (1..=6).contains(&f.setup_index) {
+        f.setup_index
+    } else {
+        1
+    };
+    let viewed_slot_idx = shell.selected_fanatec_slot.unwrap_or(active_slot_idx);
+    let viewing_active = viewed_slot_idx == active_slot_idx;
+
+    let viewed_slot = f
+        .slots
+        .iter()
+        .find(|s| s.slot_index == viewed_slot_idx && s.loaded);
+
+    let (
+        v_sen, v_ff, v_sho, v_bli, v_ffs, v_dri, v_for, v_spr, v_dpr, v_ndp,
+        v_nfr, v_brf, v_fei, v_mps, v_apm, v_int, v_nin, v_ful, v_bil, v_rot,
+    ) = if let Some(s) = viewed_slot {
+        (
+            s.sen, s.ff, s.sho, s.bli, s.ffs, s.dri, s.for_val, s.spr, s.dpr, s.ndp,
+            s.nfr, s.brf, s.fei, s.mps, s.apm, s.int_val, s.nin, s.ful, s.bil, s.rot,
+        )
+    } else {
+        (
+            f.sen, f.ff, f.sho, f.bli, f.ffs, f.dri, f.for_val, f.spr, f.dpr, f.ndp,
+            f.nfr, f.brf, f.fei, f.mps, f.apm, f.int_val, f.nin, f.ful, f.bil, f.rot,
+        )
+    };
+
+    let viewed_label = crate::backend::fanatec_hid_tuning::slot_index_to_label(viewed_slot_idx);
+
+    let mps_str = match v_mps {
         0 => "AUTO",
         1 => "PULSE",
         2 => "CONST",
         3 => "ENC",
         _ => "AUTO",
     };
-    let apm_str = match f.apm {
+    let apm_str = match v_apm {
         0 => "BITE PT",
         1 => "CLU+HB",
         2 => "BRK+THR",
         3 => "ANALOG",
         _ => "BITE PT",
     };
-    let sen_str = if f.sen == 0 { "AUTO".into() } else { format!("{}°", f.sen) };
-    let bli_str = if f.bli >= 101 { "OFF".into() } else { format!("{}%", f.bli) };
-    let int_str = if f.int_val == 0 { "OFF".into() } else { format!("{}", f.int_val) };
-    let dri_str = if f.dri == 0 { "OFF".into() } else { format!("{:+}", f.dri) };
-    let ffs_str = if f.ffs == 0 { "LINEAR" } else { "PEAK" };
-    let ful_str = if f.full_force_supported { format!("{}%", f.ful) } else { "N/A".into() };
+    let sen_str = if v_sen == 0 { "AUTO".into() } else { format!("{}°", v_sen) };
+    let bli_str = if v_bli >= 101 { "OFF".into() } else { format!("{}%", v_bli) };
+    let int_str = if v_int == 0 { "OFF".into() } else { format!("{}", v_int) };
+    let dri_str = if v_dri == 0 { "OFF".into() } else { format!("{:+}", v_dri) };
+    let ffs_str = if v_ffs == 0 { "LINEAR" } else { "PEAK" };
+    let ful_str = if f.full_force_supported { format!("{}%", v_ful) } else { "N/A".into() };
+
+    // All-6-Slots Overview & Selector Strip (S_1..S_5 & A_S)
+    let mut slots_bar = div().flex().gap(px(5.0));
+    for idx in 1u8..=6 {
+        let s_lbl = crate::backend::fanatec_hid_tuning::slot_index_to_label(idx);
+        let is_active = idx == active_slot_idx;
+        let is_viewed = idx == viewed_slot_idx;
+        let slot_data = f.slots.iter().find(|s| s.slot_index == idx && s.loaded);
+
+        let summary = if let Some(sd) = slot_data {
+            format!("FF {} · BRF {} · NDP {}", sd.ff, sd.brf, sd.ndp)
+        } else if is_active && f.connected {
+            format!("FF {} · BRF {} · NDP {}", f.ff, f.brf, f.ndp)
+        } else {
+            "Scan Slots".into()
+        };
+
+        slots_bar = slots_bar.child(
+            div()
+                .id(SharedString::from(format!("ft-slot-tab-{idx}")))
+                .flex_1()
+                .min_w_0()
+                .px(px(7.0))
+                .py(px(5.0))
+                .rounded(px(5.5))
+                .bg(if is_viewed {
+                    T::accent_bg()
+                } else if is_active {
+                    rgba(0x22C55E18)
+                } else {
+                    T::well()
+                })
+                .border_1()
+                .border_color(if is_viewed {
+                    T::accent()
+                } else if is_active {
+                    T::ok()
+                } else {
+                    T::border()
+                })
+                .hover(|s| s.bg(T::hover()))
+                .cursor_pointer()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(if is_viewed {
+                                    T::accent()
+                                } else if is_active {
+                                    T::ok()
+                                } else {
+                                    T::text()
+                                })
+                                .child(s_lbl),
+                        )
+                        .when(is_active, |d| {
+                            d.child(
+                                div()
+                                    .px(px(4.0))
+                                    .py(px(0.5))
+                                    .rounded(px(3.0))
+                                    .bg(T::ok_bg())
+                                    .text_size(px(8.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(T::ok())
+                                    .child("● ACTIVE"),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .font_family("Consolas")
+                        .text_size(px(8.5))
+                        .text_color(if is_viewed { T::text() } else { T::text_sec() })
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(summary),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.selected_fanatec_slot = Some(idx);
+                    cx.notify();
+                })),
+        );
+    }
 
     // Helper to build an interactive Fanatec Tuning Menu tile with inline − / + steppers
     let param_tile = |id_tag: &'static str,
@@ -397,6 +520,9 @@ pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
             .cursor_pointer()
             .child("−")
             .on_click(cx.listener(move |this, _, _, cx| {
+                if !viewing_active {
+                    this.backend.request_fanatec_select_slot(viewed_slot_idx);
+                }
                 if let Some(pid) = param_id {
                     this.backend.request_fanatec_param(pid, offset, dec_val, code);
                 } else {
@@ -423,6 +549,9 @@ pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
             .cursor_pointer()
             .child("+")
             .on_click(cx.listener(move |this, _, _, cx| {
+                if !viewing_active {
+                    this.backend.request_fanatec_select_slot(viewed_slot_idx);
+                }
                 if let Some(pid) = param_id {
                     this.backend.request_fanatec_param(pid, offset, inc_val, code);
                 } else {
@@ -480,62 +609,86 @@ pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
     };
 
     // Compute step values for all 20 Fanatec base parameters (SEN raw byte = deg/10, 253 = AUTO)
-    let sen_raw = if f.sen == 0 { 253i32 } else { (f.sen / 10) as i32 };
+    let sen_raw = if v_sen == 0 { 253i32 } else { (v_sen / 10) as i32 };
     let sen_dec = if sen_raw >= 253 { 108 } else { (sen_raw - 9).max(9) };
     let sen_inc = if sen_raw >= 252 { 253 } else { (sen_raw + 9).min(253) };
-    let bli_dec = if f.bli >= 101 { 100 } else { f.bli.saturating_sub(5) as i32 };
-    let bli_inc = if f.bli >= 100 { 101 } else { (f.bli + 5).min(101) as i32 };
-    let dri_dec = (f.dri as i32 - 1).max(-5);
-    let dri_inc = (f.dri as i32 + 1).min(3);
+    let bli_dec = if v_bli >= 101 { 100 } else { v_bli.saturating_sub(5) as i32 };
+    let bli_inc = if v_bli >= 100 { 101 } else { (v_bli + 5).min(101) as i32 };
+    let dri_dec = (v_dri as i32 - 1).max(-5);
+    let dri_inc = (v_dri as i32 + 1).min(3);
 
     let tuning_row1 = div()
         .flex()
         .gap(px(6.0))
         .child(param_tile("sen", "SEN", "Angle", sen_str, T::accent(), Some(0x01), 1, sen_dec, sen_inc, cx))
-        .child(param_tile("ff", "FF", "Overall FFB", format!("{}%", f.ff), T::accent(), Some(0x02), 2, f.ff.saturating_sub(5) as i32, (f.ff + 5).min(100) as i32, cx))
+        .child(param_tile("ff", "FF", "Overall FFB", format!("{}%", v_ff), T::accent(), Some(0x02), 2, v_ff.saturating_sub(5) as i32, (v_ff + 5).min(100) as i32, cx))
         .child(param_tile("ffs", "FFS", "FFB Scale", ffs_str.into(), T::cyan(), Some(0x05), 5, 0, 1, cx))
-        .child(param_tile("ndp", "NDP", "Nat Damper", format!("{}%", f.ndp), T::text(), Some(0x0B), 11, f.ndp.saturating_sub(5) as i32, (f.ndp + 5).min(100) as i32, cx))
-        .child(param_tile("nfr", "NFR", "Nat Friction", format!("{}%", f.nfr), T::text(), Some(0x0C), 12, f.nfr.saturating_sub(5) as i32, (f.nfr + 5).min(100) as i32, cx));
+        .child(param_tile("ndp", "NDP", "Nat Damper", format!("{}%", v_ndp), T::text(), Some(0x0B), 11, v_ndp.saturating_sub(5) as i32, (v_ndp + 5).min(100) as i32, cx))
+        .child(param_tile("nfr", "NFR", "Nat Friction", format!("{}%", v_nfr), T::text(), Some(0x0C), 12, v_nfr.saturating_sub(5) as i32, (v_nfr + 5).min(100) as i32, cx));
 
     let tuning_row2 = div()
         .flex()
         .gap(px(6.0))
-        .child(param_tile("nin", "NIN", "Nat Inertia", format!("{}%", f.nin), T::text(), Some(0x13), 19, f.nin.saturating_sub(5) as i32, (f.nin + 5).min(100) as i32, cx))
-        .child(param_tile("int", "INT", "FFB Interp", int_str, T::cyan(), Some(0x12), 18, f.int_val.saturating_sub(1) as i32, (f.int_val + 1).min(20) as i32, cx))
-        .child(param_tile("fei", "FEI", "Force Int", format!("{}", f.fei), T::accent(), Some(0x0F), 15, f.fei.saturating_sub(10) as i32, (f.fei + 10).min(100) as i32, cx))
-        .child(param_tile("for", "FOR", "Force Eff", format!("{}%", f.for_val), T::text(), Some(0x08), 8, f.for_val.saturating_sub(10) as i32, (f.for_val + 10).min(120) as i32, cx))
-        .child(param_tile("spr", "SPR", "Spring Eff", format!("{}%", f.spr), T::text(), Some(0x09), 9, f.spr.saturating_sub(10) as i32, (f.spr + 10).min(120) as i32, cx));
+        .child(param_tile("nin", "NIN", "Nat Inertia", format!("{}%", v_nin), T::text(), Some(0x13), 19, v_nin.saturating_sub(5) as i32, (v_nin + 5).min(100) as i32, cx))
+        .child(param_tile("int", "INT", "FFB Interp", int_str, T::cyan(), Some(0x12), 18, v_int.saturating_sub(1) as i32, (v_int + 1).min(20) as i32, cx))
+        .child(param_tile("fei", "FEI", "Force Int", format!("{}", v_fei), T::accent(), Some(0x0F), 15, v_fei.saturating_sub(10) as i32, (v_fei + 10).min(100) as i32, cx))
+        .child(param_tile("for", "FOR", "Force Eff", format!("{}%", v_for), T::text(), Some(0x08), 8, v_for.saturating_sub(10) as i32, (v_for + 10).min(120) as i32, cx))
+        .child(param_tile("spr", "SPR", "Spring Eff", format!("{}%", v_spr), T::text(), Some(0x09), 9, v_spr.saturating_sub(10) as i32, (v_spr + 10).min(120) as i32, cx));
 
     let tuning_row3 = div()
         .flex()
         .gap(px(6.0))
-        .child(param_tile("dpr", "DPR", "Damper Eff", format!("{}%", f.dpr), T::text(), Some(0x0A), 10, f.dpr.saturating_sub(10) as i32, (f.dpr + 10).min(120) as i32, cx))
-        .child(param_tile("sho", "SHO", "Shock / Vib", format!("{}%", f.sho), T::text(), Some(0x03), 3, f.sho.saturating_sub(10) as i32, (f.sho + 10).min(100) as i32, cx))
+        .child(param_tile("dpr", "DPR", "Damper Eff", format!("{}%", v_dpr), T::text(), Some(0x0A), 10, v_dpr.saturating_sub(10) as i32, (v_dpr + 10).min(120) as i32, cx))
+        .child(param_tile("sho", "SHO", "Shock / Vib", format!("{}%", v_sho), T::text(), Some(0x03), 3, v_sho.saturating_sub(10) as i32, (v_sho + 10).min(100) as i32, cx))
         .child(param_tile("bli", "BLI", "Brake Ind", bli_str, T::text_sec(), None, 4, bli_dec, bli_inc, cx))
-        .child(param_tile("brf", "BRF", "Brake Force", format!("{}%", f.brf), T::err(), None, 13, f.brf.saturating_sub(5) as i32, (f.brf + 5).min(100) as i32, cx))
+        .child(param_tile("brf", "BRF", "Brake Force", format!("{}%", v_brf), T::err(), None, 13, v_brf.saturating_sub(5) as i32, (v_brf + 5).min(100) as i32, cx))
         .child(param_tile("dri", "DRI", "Drift Mode", dri_str, T::text_sec(), Some(0x07), 7, dri_dec, dri_inc, cx));
 
     let tuning_row4 = div()
         .flex()
         .gap(px(6.0))
-        .child(param_tile("mps", "MPS", "Multi-Pos", mps_str.into(), T::cyan(), Some(0x10), 16, f.mps.saturating_sub(1) as i32, (f.mps + 1).min(3) as i32, cx))
-        .child(param_tile("apm", "APM", "Adv Paddles", apm_str.into(), T::cyan(), None, 17, f.apm.saturating_sub(1) as i32, (f.apm + 1).min(3) as i32, cx))
-        .child(param_tile("ful", "FUL", "FullForce", ful_str, T::muted(), Some(0x14), 20, f.ful.saturating_sub(5) as i32, (f.ful + 5).min(100) as i32, cx))
-        .child(param_tile("bil", "BIL", "Btn Illum", if f.bil == 0 { "ON".into() } else { "OFF".into() }, T::text_sec(), Some(0x15), 21, 1, 0, cx))
-        .child(param_tile("rot", "ROT", "Disp Rot", if f.rot == 0 { "ON".into() } else { "OFF".into() }, T::text_sec(), Some(0x16), 22, 1, 0, cx));
+        .child(param_tile("mps", "MPS", "Multi-Pos", mps_str.into(), T::cyan(), Some(0x10), 16, v_mps.saturating_sub(1) as i32, (v_mps + 1).min(3) as i32, cx))
+        .child(param_tile("apm", "APM", "Adv Paddles", apm_str.into(), T::cyan(), None, 17, v_apm.saturating_sub(1) as i32, (v_apm + 1).min(3) as i32, cx))
+        .child(param_tile("ful", "FUL", "FullForce", ful_str, T::muted(), Some(0x14), 20, v_ful.saturating_sub(5) as i32, (v_ful + 5).min(100) as i32, cx))
+        .child(param_tile("bil", "BIL", "Btn Illum", if v_bil == 0 { "ON".into() } else { "OFF".into() }, T::text_sec(), Some(0x15), 21, 1, 0, cx))
+        .child(param_tile("rot", "ROT", "Disp Rot", if v_rot == 0 { "ON".into() } else { "OFF".into() }, T::text_sec(), Some(0x16), 22, 1, 0, cx));
 
     let fanatec_tuning_card = modular_card(
-        "Fanatec Wheel Base — Complete Tuning Menu (All 20 Base Settings Editable)",
+        &format!(
+            "Fanatec Wheel Base — All 6 Setup Slots & 20 Settings (Viewing {viewed_label}{})",
+            if viewing_active { " · Active on Base" } else { " · Preview" }
+        ),
         shell.edit_layout,
         div()
             .flex()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(5.0))
+            .when(!viewing_active && f.hid_tuning_active, |d| {
+                d.child(
+                    pill_btn(
+                        "ft-activate-slot",
+                        format!("⚡ Activate {viewed_label} on Base"),
+                        true,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.backend.request_fanatec_select_slot(viewed_slot_idx);
+                        cx.notify();
+                    })),
+                )
+            })
             .child(status_pill(
                 f.connected,
                 &format!("{} · {:.0} Nm", slot_label, f.max_torque_nm),
                 "OFFLINE",
             ))
+            .child(
+                pill_btn("ft-scan-slots", "↻ Scan Slots", false).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.backend.request_fanatec_scan_slots();
+                        cx.notify();
+                    },
+                )),
+            )
             .child(
                 pill_btn("ft-defaults", "↺ Defaults", false).on_click(cx.listener(
                     |this, _, _, cx| {
@@ -548,6 +701,7 @@ pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
             .flex()
             .flex_col()
             .gap(px(6.0))
+            .child(slots_bar)
             .child(tuning_row1)
             .child(tuning_row2)
             .child(tuning_row3)

@@ -3,6 +3,7 @@ pub mod audio_meter;
 pub mod audio_sonar;
 pub mod autostart;
 pub mod config_timeline;
+pub mod fanatec_hid_tuning;
 pub mod hardware_catalog;
 pub mod hardware_inputs;
 pub mod headset_battery;
