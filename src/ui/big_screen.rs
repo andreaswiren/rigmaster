@@ -3,6 +3,7 @@ use crate::backend::social_status::{DiscordStatus, SteamStatus};
 use crate::backend::system_health;
 use crate::theme::PitwallTheme as T;
 use crate::ui::app_shell::RigmasterShell;
+use crate::ui::hardware_assets::sim_hero_image;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
@@ -248,6 +249,9 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
         );
 
     // ===================== 2. PANORAMIC APEX GLASS HERO STAGE =====================
+    let sim_id = active_sim
+        .map(|s| s.id.clone())
+        .unwrap_or_else(|| "iracing".into());
     let sim_name = active_sim
         .map(|s| s.name.clone())
         .unwrap_or_else(|| "iRacing".into());
@@ -261,10 +265,11 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
         .unwrap_or_default();
     let sim_installed = active_sim.map(|s| s.installed).unwrap_or(false);
     let sim_to_launch = active_sim.cloned();
+    let hero_art = sim_hero_image(&sim_id);
 
     let hero_stage = div()
         .flex_1()
-        .min_h(px(280.0))
+        .min_h(px(290.0))
         .rounded(px(22.0))
         .bg(T::surface())
         .border_1()
@@ -273,106 +278,148 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
         .flex()
         .flex_col()
         // Specular top rim highlight
-        .child(div().w_full().h(px(2.0)).bg(sim_accent))
+        .child(div().w_full().h(px(2.5)).bg(sim_accent))
         .child(
             div()
+                .relative()
                 .flex_1()
-                .p(px(28.0))
                 .bg(sim_glow_bg)
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(28.0))
-                // Left Hero Info & Giant CTAs
+                .overflow_hidden()
+                // Full-bleed studio motorsport hero photography
+                .when_some(hero_art, |d, art| {
+                    d.child(
+                        img(art)
+                            .absolute()
+                            .inset_0()
+                            .size_full()
+                            .object_fit(ObjectFit::Cover),
+                    )
+                })
+                // Left-to-right cinematic readability scrim (preserves rich car lighting on right)
                 .child(
                     div()
-                        .flex_1()
-                        .min_w_0()
+                        .absolute()
+                        .inset_0()
+                        .bg(linear_gradient(
+                            90.0,
+                            linear_color_stop(rgba(0x050812EE), 0.0),
+                            linear_color_stop(rgba(0x05081214), 0.68),
+                        )),
+                )
+                // Subtle bottom vignette so bottom-anchored CTAs & telemetry pod pop cleanly
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(linear_gradient(
+                            0.0,
+                            linear_color_stop(rgba(0x050812D4), 0.0),
+                            linear_color_stop(rgba(0x05081200), 0.52),
+                        )),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .size_full()
+                        .p(px(30.0))
                         .flex()
-                        .flex_col()
-                        .gap(px(12.0))
+                        .flex_row()
+                        .items_end()
+                        .justify_between()
+                        .gap(px(28.0))
+                        // Left Hero Info & Giant CTAs
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .px(px(10.0))
-                                        .py(px(3.5))
-                                        .rounded(px(999.0))
-                                        .bg(T::elevated())
-                                        .border_1()
-                                        .border_color(T::border_strong())
-                                        .font_family("Consolas")
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(sim_accent)
-                                        .child(format!("BOUND DD2 SLOT: {sim_slot_lbl}")),
-                                )
-                                .child(
-                                    div()
-                                        .px(px(10.0))
-                                        .py(px(3.5))
-                                        .rounded(px(999.0))
-                                        .bg(if sim_installed { T::ok_bg() } else { T::warn_bg() })
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(if sim_installed { T::ok() } else { T::warn() })
-                                        .child(if sim_installed {
-                                            "● STEAM INSTALLED"
-                                        } else {
-                                            "○ NOT DETECTED"
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .px(px(10.0))
-                                        .py(px(3.5))
-                                        .rounded(px(999.0))
-                                        .bg(if ready { T::ok_bg() } else { T::warn_bg() })
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(if ready { T::ok() } else { T::warn() })
-                                        .child(if ready {
-                                            "✓ READY TO RACE".into()
-                                        } else {
-                                            format!("▲ {total_drifts} DRIFTS ({stopped_req} APP STOPPED)")
-                                        }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(48.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(T::text())
-                                .child(sim_name.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(14.0))
-                                .text_color(T::text_sec())
-                                .child(format!("{sim_ffb}  ·  Stack: {sim_apps_str}")),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
+                                .flex_col()
                                 .gap(px(12.0))
-                                .pt(px(8.0))
-                                // Primary Launch Pill
                                 .child(
                                     div()
-                                        .id("bs-hero-launch")
-                                        .px(px(24.0))
-                                        .py(px(13.0))
-                                        .rounded(px(999.0))
-                                        .bg(if ig_pct > 0 { T::ok() } else { T::accent_cta() })
-                                        .hover(|s| s.bg(T::accent()))
-                                        .text_size(px(13.5))
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .px(px(10.0))
+                                                .py(px(3.5))
+                                                .rounded(px(999.0))
+                                                .bg(rgba(0x090E18CC))
+                                                .border_1()
+                                                .border_color(rgba(0xFFFFFF2E))
+                                                .font_family("Consolas")
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(sim_accent)
+                                                .child(format!("BOUND DD2 SLOT: {sim_slot_lbl}")),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(10.0))
+                                                .py(px(3.5))
+                                                .rounded(px(999.0))
+                                                .bg(rgba(0x090E18CC))
+                                                .border_1()
+                                                .border_color(if sim_installed { T::ok() } else { T::warn() })
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(if sim_installed { T::ok() } else { T::warn() })
+                                                .child(if sim_installed {
+                                                    "● STEAM INSTALLED"
+                                                } else {
+                                                    "○ NOT DETECTED"
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(10.0))
+                                                .py(px(3.5))
+                                                .rounded(px(999.0))
+                                                .bg(rgba(0x090E18CC))
+                                                .border_1()
+                                                .border_color(if ready { T::ok() } else { T::warn() })
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(if ready { T::ok() } else { T::warn() })
+                                                .child(if ready {
+                                                    "✓ READY TO RACE".into()
+                                                } else {
+                                                    format!("▲ {total_drifts} DRIFTS ({stopped_req} APP STOPPED)")
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(50.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(0xF8FAFC))
+                                        .child(sim_name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(14.5))
+                                        .text_color(rgba(0xE2E8F0E6))
+                                        .child(format!("{sim_ffb}  ·  Stack: {sim_apps_str}")),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(12.0))
+                                        .pt(px(8.0))
+                                        // Primary Launch Pill
+                                        .child(
+                                            div()
+                                                .id("bs-hero-launch")
+                                                .px(px(24.0))
+                                                .py(px(13.0))
+                                                .rounded(px(999.0))
+                                                .bg(if ig_pct > 0 { T::ok() } else { T::accent_cta() })
+                                                .hover(|s| s.bg(T::accent()))
+                                                .text_size(px(13.5))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(T::cta_text())
                                         .cursor_pointer()
@@ -439,15 +486,15 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
                                 ),
                         ),
                 )
-                // Right Liquid Ignition & Live Driving-Rig Telemetry Pod
+                // Right Liquid Ignition & Live Driving-Rig Telemetry Pod (dark frosted glass over hero art)
                 .child(
                     div()
                         .w(px(330.0))
                         .p(px(18.0))
                         .rounded(px(18.0))
-                        .bg(T::well())
+                        .bg(rgba(0x070B14CC))
                         .border_1()
-                        .border_color(T::border_strong())
+                        .border_color(rgba(0xFFFFFF2A))
                         .flex()
                         .flex_col()
                         .gap(px(12.0))
@@ -567,6 +614,7 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
                             )
                         }),
                 ),
+            ),
         );
 
     // ===================== 3. BOTTOM 2-ROW DOCK (SIMS OR PITWALL SERVICE DECK) =====================
@@ -627,63 +675,112 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
         );
 
     let dock_content = if shell.bs_row_idx == 0 {
-        let mut sim_row = div().flex().gap(px(10.0));
+        let mut sim_row = div().flex().gap(px(12.0));
         for (idx, sim) in sims.iter().enumerate() {
             let selected = idx == sim_idx;
             let accent = rgb(sim.accent_hex);
             let slot_s = slot_index_to_label(sim.default_slot);
+            let card_art = sim_hero_image(&sim.id);
             sim_row = sim_row.child(
                 div()
                     .id(SharedString::from(format!("bs-sim-card-{idx}")))
                     .flex_1()
                     .min_w_0()
-                    .p(px(14.0))
                     .rounded(px(16.0))
                     .bg(if selected { T::elevated() } else { T::surface() })
                     .border_1()
                     .border_color(if selected { accent } else { T::border() })
-                    .hover(|s| s.bg(T::hover()))
+                    .hover(|s| s.bg(T::hover()).border_color(accent))
+                    .opacity(if selected { 1.0 } else { 0.86 })
+                    .overflow_hidden()
                     .cursor_pointer()
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
-                    .child(div().w_full().h(px(3.0)).rounded(px(2.0)).bg(accent))
+                    .child(div().w_full().h(px(3.0)).bg(accent))
+                    // Panoramic cover-art thumbnail banner
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
+                            .relative()
+                            .w_full()
+                            .h(px(108.0))
+                            .bg(T::well())
+                            .overflow_hidden()
+                            .when_some(card_art, |d, art| {
+                                d.child(
+                                    img(art)
+                                        .absolute()
+                                        .inset_0()
+                                        .size_full()
+                                        .object_fit(ObjectFit::Cover),
+                                )
+                            })
                             .child(
                                 div()
-                                    .font_family("Consolas")
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(accent)
-                                    .child(sim.short_name.clone()),
+                                    .absolute()
+                                    .inset_0()
+                                    .bg(linear_gradient(
+                                        0.0,
+                                        linear_color_stop(rgba(0x060A14CC), 0.0),
+                                        linear_color_stop(rgba(0x060A1418), 0.65),
+                                    )),
                             )
                             .child(
                                 div()
-                                    .w(px(8.0))
-                                    .h(px(8.0))
-                                    .rounded_full()
-                                    .bg(if sim.installed { T::ok() } else { T::muted() }),
+                                    .relative()
+                                    .size_full()
+                                    .p(px(9.0))
+                                    .flex()
+                                    .items_start()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .px(px(7.0))
+                                            .py(px(2.0))
+                                            .rounded(px(6.0))
+                                            .bg(rgba(0x070B14CC))
+                                            .border_1()
+                                            .border_color(rgba(0xFFFFFF26))
+                                            .font_family("Consolas")
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(accent)
+                                            .child(sim.short_name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(9.0))
+                                            .h(px(9.0))
+                                            .rounded_full()
+                                            .bg(if sim.installed { T::ok() } else { T::muted() })
+                                            .border_1()
+                                            .border_color(rgba(0x050812CC)),
+                                    ),
                             ),
                     )
+                    // Crisp title & bound DD2 slot strip
                     .child(
                         div()
-                            .text_size(px(13.5))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(T::text())
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .child(sim.name.clone()),
-                    )
-                    .child(
-                        div()
-                            .font_family("Consolas")
-                            .text_size(px(10.0))
-                            .text_color(T::text_sec())
-                            .child(format!("Slot {slot_s}")),
+                            .px(px(12.0))
+                            .py(px(10.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(T::text())
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .child(sim.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .font_family("Consolas")
+                                    .text_size(px(10.5))
+                                    .text_color(if selected { accent } else { T::text_sec() })
+                                    .child(format!("Slot {slot_s}")),
+                            ),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.bs_sim_idx = idx;

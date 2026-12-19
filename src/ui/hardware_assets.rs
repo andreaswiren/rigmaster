@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 static IMAGES: OnceLock<HashMap<&'static str, Arc<Image>>> = OnceLock::new();
+static SIM_IMAGES: OnceLock<HashMap<&'static str, Arc<Image>>> = OnceLock::new();
 
 fn init_images() -> HashMap<&'static str, Arc<Image>> {
     let entries: &[(&'static str, &'static [u8])] = &[
@@ -26,6 +27,36 @@ fn init_images() -> HashMap<&'static str, Arc<Image>> {
     map
 }
 
+fn init_sim_images() -> HashMap<&'static str, Arc<Image>> {
+    let entries: &[(&'static str, &'static [u8])] = &[
+        ("iracing", include_bytes!("../../assets/games/sim_iracing.jpg")),
+        ("lmu", include_bytes!("../../assets/games/sim_lmu.jpg")),
+        ("r3e", include_bytes!("../../assets/games/sim_r3e.jpg")),
+        ("ace", include_bytes!("../../assets/games/sim_ace.jpg")),
+        ("acr", include_bytes!("../../assets/games/sim_acr.jpg")),
+        ("ams2", include_bytes!("../../assets/games/sim_ams2.jpg")),
+    ];
+
+    let mut map = HashMap::with_capacity(entries.len());
+    for &(key, bytes) in entries {
+        map.insert(key, Arc::new(Image::from_bytes(ImageFormat::Jpeg, bytes.to_vec())));
+    }
+    map
+}
+
 pub fn hardware_image(key: &str) -> Option<Arc<Image>> {
     IMAGES.get_or_init(init_images).get(key).cloned()
+}
+
+pub fn sim_hero_image(sim_id: &str) -> Option<Arc<Image>> {
+    let key = match sim_id.to_lowercase().as_str() {
+        "iracing" | "ir" => "iracing",
+        "lmu" | "lemansultimate" => "lmu",
+        "r3e" | "raceroom" => "r3e",
+        "ace" | "assettocorsaevo" => "ace",
+        "acr" | "assettocorsarally" => "acr",
+        "ams2" | "automobilista2" => "ams2",
+        _ => return None,
+    };
+    SIM_IMAGES.get_or_init(init_sim_images).get(key).cloned()
 }
