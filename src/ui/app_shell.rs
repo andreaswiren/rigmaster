@@ -485,18 +485,6 @@ impl Render for RigmasterShell {
                             .font_weight(FontWeight::BOLD)
                             .text_color(T::text())
                             .child(brand.brand_name.clone()),
-                    )
-                    .child(
-                        div()
-                            .px(px(7.0))
-                            .py(px(1.5))
-                            .rounded(px(999.0))
-                            .bg(T::elevated())
-                            .border_1()
-                            .border_color(T::border())
-                            .text_size(px(9.5))
-                            .text_color(T::accent())
-                            .child(format!("v3.2 · {}", brand.preset.label())),
                     ),
             )
             .child(
@@ -844,14 +832,33 @@ impl Render for RigmasterShell {
                     ),
             )
             .child(
-                pill_btn(
-                    "footer-pop-hud",
-                    if self.overlay_window.is_some() { "Hide 7.1 HUD" } else { "◰ Pop 7.1 HUD" },
-                    false,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.toggle_sound_overlay(cx);
-                })),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        pill_btn(
+                            "footer-pop-hud",
+                            if self.overlay_window.is_some() { "Hide 7.1 HUD" } else { "◰ Pop 7.1 HUD" },
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_sound_overlay(cx);
+                        })),
+                    )
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(999.0))
+                            .bg(T::surface())
+                            .border_1()
+                            .border_color(T::border())
+                            .font_family("Consolas")
+                            .text_size(px(10.5))
+                            .text_color(T::muted())
+                            .child(concat!("v", env!("CARGO_PKG_VERSION"))),
+                    ),
             );
 
         div()

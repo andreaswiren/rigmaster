@@ -967,7 +967,10 @@ pub fn render_settings(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
     let paths_card = modular_card(
         "Detected Paths, Storage & Diagnostics",
         shell.edit_layout,
-        div().text_size(px(10.5)).text_color(T::muted()).child("v3.2.0 · Monitor & FOV Suite · Rust GPUI"),
+        div()
+            .text_size(px(10.5))
+            .text_color(T::muted())
+            .child(concat!("v", env!("CARGO_PKG_VERSION"), " · Sim-Rig Control & FOV Suite")),
         div()
             .flex()
             .flex_col()
