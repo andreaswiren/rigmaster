@@ -275,9 +275,28 @@ pub fn play_wasapi_signal(
     kerb_rhythm: bool,
     gain: f32,
 ) -> Result<(), String> {
+    let gains = target_channel.map(|ch| {
+        let mut v = vec![0.0f32; ch + 1];
+        v[ch] = gain.clamp(0.0, 0.85);
+        v
+    });
+    play_wasapi_signal_gains(device_id, gains, freq_hz, duration_ms, kerb_rhythm, gain)
+}
+
+/// Plays a WASAPI multichannel signal with explicit per-channel gain multipliers (e.g. from SimHub's
+/// `GlobalGain × ChannelVolume` map) so asymmetric Left/Right or Quad shaker setups play at exact levels.
+pub fn play_wasapi_signal_gains(
+    device_id: String,
+    per_channel_gains: Option<Vec<f32>>,
+    freq_hz: f32,
+    duration_ms: u32,
+    kerb_rhythm: bool,
+    fallback_gain: f32,
+) -> Result<(), String> {
     if device_id.is_empty() {
         return Err("Target audio device ID is empty".into());
     }
+    let gain = fallback_gain.clamp(0.0, 0.85);
 
     #[cfg(windows)]
     std::thread::spawn(move || {
@@ -342,25 +361,23 @@ pub fn play_wasapi_signal(
                             // 110ms burst + 70ms gap (180ms kerb-slat cycle)
                             let phase_ms = (t * 1000.0) % 180.0;
                             if phase_ms < 110.0 {
-                                let edge = (phase_ms / 8.0).min(1.0) * ((110.0 - phase_ms) / 8.0).min(1.0);
-                                gain * edge
+                                (phase_ms / 8.0).min(1.0) * ((110.0 - phase_ms) / 8.0).min(1.0)
                             } else {
                                 0.0
                             }
                         } else {
-                            let fade = (frame_idx as f32 / (sample_rate as f32 * 0.02)).min(1.0)
-                                * ((total_frames - frame_idx) as f32 / (sample_rate as f32 * 0.02)).min(1.0);
-                            gain * fade
+                            (frame_idx as f32 / (sample_rate as f32 * 0.02)).min(1.0)
+                                * ((total_frames - frame_idx) as f32 / (sample_rate as f32 * 0.02)).min(1.0)
                         };
 
-                        let sample = (2.0 * std::f32::consts::PI * freq_hz * t).sin() * env;
+                        let wave = (2.0 * std::f32::consts::PI * freq_hz * t).sin() * env;
 
                         for ch in 0..channels {
-                            let active = match target_channel {
-                                Some(want) => ch == want,
-                                None => true,
+                            let ch_gain = match &per_channel_gains {
+                                Some(v) => v.get(ch).copied().unwrap_or(0.0).clamp(0.0, 0.85),
+                                None => gain,
                             };
-                            let val = if active { sample } else { 0.0 };
+                            let val = wave * ch_gain;
                             if bits == 32 {
                                 let out = (data_ptr as *mut f32).add(f * channels + ch);
                                 *out = val;

@@ -43,6 +43,9 @@ pub struct RigmasterShell {
     pub selected_fanatec_slot: Option<u8>, // None = follow active base slot, Some(1..=6) = inspect S_1..S_5 / A_S
     pub installer_filter: u8, // 0 = All, 1 = Missing, 2 = SimCore, 3 = Hardware, 4 = Utilities
     pub installer_selected: HashSet<String>,
+    // Temporary SimHub Bass Shaker test state (ephemeral — always resets safely to 20% direct)
+    pub shaker_direct_mode: bool,
+    pub shaker_direct_level_pct: u8,
     // Fullscreen Big Screen Cockpit Mode & Driving-Rig Navigation State
     pub big_screen_mode: bool,
     pub bs_sim_idx: usize,
@@ -176,6 +179,8 @@ impl RigmasterShell {
             selected_fanatec_slot: None,
             installer_filter: 0,
             installer_selected: HashSet::new(),
+            shaker_direct_mode: false,
+            shaker_direct_level_pct: 20,
             big_screen_mode: start_bigscreen,
             bs_sim_idx: 0,
             bs_row_idx: 0,

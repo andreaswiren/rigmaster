@@ -304,93 +304,353 @@ pub fn render_audio(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) ->
                     "SimHub Bass Shakers (Kerb Test)",
                     shell.edit_layout,
                     status_pill(shaker_active, "SHAKER READY", "OFFLINE"),
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .p(px(7.0))
-                                .rounded(px(5.0))
-                                .bg(T::elevated())
-                                .border_1()
-                                .border_color(if shaker_active { T::ok() } else { T::warn() })
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(6.0))
-                                .child(sim_badge("SimHub"))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(T::text())
-                                        .child(shaker_name),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(T::text_sec())
-                                .child("Routes 42 Hz kerb-slat bursts directly to your SimHub ShakeIt output device (never to main audio)."),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(6.0))
-                                .child(
-                                    pill_btn("shaker-kerb-left", "Left Kerb", false).on_click(
-                                        cx.listener(move |this, _, _, cx| {
-                                            if let Some(id) = &sh_l {
-                                                let _ = audio_sonar::play_wasapi_signal(id.clone(), Some(0), 42.0, 1800, true, 0.85);
-                                                this.backend.set_toast(format!("Left kerb 42Hz → {sh_nm2}"));
-                                            } else {
-                                                this.backend.set_toast("SimHub shaker output not found");
-                                            }
-                                            cx.notify();
-                                        }),
-                                    ),
+                    {
+                        let sh_cfg = simhub.shaker_config.clone();
+                        let direct_mode = shell.shaker_direct_mode;
+                        let direct_pct = shell.shaker_direct_level_pct.clamp(5, 85);
+                        let simhub_eff_pct = sh_cfg.summary_effective_pct();
+                        let simhub_freq = sh_cfg.kerb_freq_hz;
+                        let active_freq = if direct_mode { 42.0 } else { simhub_freq };
+
+                        let sh_cfg_l = sh_cfg.clone();
+                        let sh_cfg_r = sh_cfg.clone();
+                        let sh_cfg_rum = sh_cfg.clone();
+                        let sh_cfg_all = sh_cfg.clone();
+
+                        let mut level_presets = div().flex().flex_wrap().items_center().gap(px(4.0));
+                        for pct in [10u8, 20, 35, 50, 75] {
+                            let active = direct_pct == pct;
+                            level_presets = level_presets.child(
+                                pill_btn(
+                                    SharedString::from(format!("shaker-lvl-{pct}")),
+                                    format!("{pct}%"),
+                                    active,
                                 )
-                                .child(
-                                    pill_btn("shaker-kerb-right", "Right Kerb", false).on_click(
-                                        cx.listener(move |this, _, _, cx| {
-                                            if let Some(id) = &sh_r {
-                                                let _ = audio_sonar::play_wasapi_signal(id.clone(), Some(1), 42.0, 1800, true, 0.85);
-                                                this.backend.set_toast(format!("Right kerb 42Hz → {sh_nm3}"));
-                                            } else {
-                                                this.backend.set_toast("SimHub shaker output not found");
-                                            }
-                                            cx.notify();
-                                        }),
-                                    ),
-                                )
-                                .child(
-                                    pill_btn("shaker-rumble", "40Hz Rumble", false).on_click(
-                                        cx.listener(move |this, _, _, cx| {
-                                            if let Some(id) = &sh_rumble {
-                                                let _ = audio_sonar::play_wasapi_signal(id.clone(), None, 40.0, 2000, false, 0.80);
-                                                this.backend.set_toast(format!("40Hz rumble → {sh_nm4}"));
-                                            } else {
-                                                this.backend.set_toast("SimHub shaker output not found");
-                                            }
-                                            cx.notify();
-                                        }),
-                                    ),
-                                ),
-                        )
-                        .child(
-                            pill_btn("shaker-kerb-burst", "〰 Kerb-Strike Test on SimHub Shakers (42Hz)", true)
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(id) = &sh_all {
-                                        let _ = audio_sonar::play_wasapi_signal(id.clone(), None, 42.0, 1800, true, 0.85);
-                                        this.backend.set_toast(format!("42Hz kerb-strike bursts → {sh_nm1}"));
+                                    this.shaker_direct_level_pct = pct;
+                                    this.shaker_direct_mode = true;
+                                    cx.notify();
+                                })),
+                            );
+                        }
+
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(7.0))
+                            .child(
+                                div()
+                                    .p(px(7.0))
+                                    .rounded(px(5.0))
+                                    .bg(T::elevated())
+                                    .border_1()
+                                    .border_color(if shaker_active { T::ok() } else { T::warn() })
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(sim_badge("SimHub"))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(T::text())
+                                            .child(shaker_name),
+                                    ),
+                            )
+                            // Mode Switcher: SimHub Profile Settings vs Direct Device (20% safe default)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .child(
+                                        pill_btn(
+                                            "shaker-mode-simhub",
+                                            format!("SimHub Profile ({:.0}%)", simhub_eff_pct),
+                                            !direct_mode,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.shaker_direct_mode = false;
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(
+                                        pill_btn(
+                                            "shaker-mode-direct",
+                                            format!("Direct Device ({direct_pct}%)"),
+                                            direct_mode,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.shaker_direct_mode = true;
+                                            cx.notify();
+                                        })),
+                                    ),
+                            )
+                            // Active Mode Details / Temporary Direct Level Adjuster
+                            .child(if !direct_mode {
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(6.0))
+                                    .rounded(px(5.0))
+                                    .bg(T::well())
+                                    .border_1()
+                                    .border_color(if sh_cfg.is_muted { T::warn() } else { T::border() })
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .font_family("Consolas")
+                                            .text_size(px(10.0))
+                                            .text_color(if sh_cfg.is_muted { T::warn() } else { T::accent() })
+                                            .child(if sh_cfg.is_muted {
+                                                format!(
+                                                    "🔇 MUTED in SimHub ({}) — unmute or switch to Direct Device",
+                                                    sh_cfg.profile_name
+                                                )
+                                            } else {
+                                                format!(
+                                                    "SimHub {} · Global {:.0}% · {} · {:.0} Hz",
+                                                    sh_cfg.profile_name,
+                                                    sh_cfg.global_gain_pct,
+                                                    sh_cfg.channel_summary_text(),
+                                                    simhub_freq
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(9.5))
+                                            .text_color(T::muted())
+                                            .child(format!(
+                                                "Plays at SimHub's configured Global × Channel volume (~{:.0}% effective, never 100%).",
+                                                simhub_eff_pct
+                                            )),
+                                    )
+                            } else {
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(6.0))
+                                    .rounded(px(5.0))
+                                    .bg(T::well())
+                                    .border_1()
+                                    .border_color(if direct_pct > 50 { T::warn() } else { T::border() })
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .font_family("Consolas")
+                                                    .text_size(px(10.0))
+                                                    .text_color(if direct_pct > 50 { T::warn() } else { T::text_sec() })
+                                                    .child(if direct_pct > 50 {
+                                                        format!("⚠ Temporary Direct Level: {direct_pct}% (resets to 20%)")
+                                                    } else {
+                                                        format!("Direct Level: {direct_pct}% (temporary · resets to 20%)")
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(3.0))
+                                                    .child(pill_btn("shaker-lvl-dn", "−5%", false).on_click(
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.shaker_direct_level_pct =
+                                                                this.shaker_direct_level_pct.saturating_sub(5).max(5);
+                                                            cx.notify();
+                                                        }),
+                                                    ))
+                                                    .child(pill_btn("shaker-lvl-up", "+5%", false).on_click(
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.shaker_direct_level_pct =
+                                                                (this.shaker_direct_level_pct + 5).min(85);
+                                                            cx.notify();
+                                                        }),
+                                                    )),
+                                            ),
+                                    )
+                                    .child(level_presets)
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(6.0))
+                                    .child(
+                                        pill_btn("shaker-kerb-left", "Left Kerb", false).on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                let Some(id) = &sh_l else {
+                                                    this.backend.set_toast("SimHub shaker output not found");
+                                                    cx.notify();
+                                                    return;
+                                                };
+                                                let (gain, mode_tag) = if direct_mode {
+                                                    (direct_pct as f32 / 100.0, format!("Direct {direct_pct}%"))
+                                                } else if sh_cfg_l.is_muted {
+                                                    this.backend.set_toast("SimHub ShakeIt is MUTED — unmute in SimHub or use Direct Device");
+                                                    cx.notify();
+                                                    return;
+                                                } else {
+                                                    let g = sh_cfg_l.effective_channel_gain(0);
+                                                    (g, format!("SimHub {:.0}%", g * 100.0))
+                                                };
+                                                let _ = audio_sonar::play_wasapi_signal(
+                                                    id.clone(),
+                                                    Some(0),
+                                                    active_freq,
+                                                    1500,
+                                                    true,
+                                                    gain,
+                                                );
+                                                this.backend.set_toast(format!(
+                                                    "Left kerb {:.0}Hz @ {mode_tag} → {sh_nm2}",
+                                                    active_freq
+                                                ));
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        pill_btn("shaker-kerb-right", "Right Kerb", false).on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                let Some(id) = &sh_r else {
+                                                    this.backend.set_toast("SimHub shaker output not found");
+                                                    cx.notify();
+                                                    return;
+                                                };
+                                                let (gain, mode_tag) = if direct_mode {
+                                                    (direct_pct as f32 / 100.0, format!("Direct {direct_pct}%"))
+                                                } else if sh_cfg_r.is_muted {
+                                                    this.backend.set_toast("SimHub ShakeIt is MUTED — unmute in SimHub or use Direct Device");
+                                                    cx.notify();
+                                                    return;
+                                                } else {
+                                                    let g = sh_cfg_r.effective_channel_gain(1);
+                                                    (g, format!("SimHub {:.0}%", g * 100.0))
+                                                };
+                                                let _ = audio_sonar::play_wasapi_signal(
+                                                    id.clone(),
+                                                    Some(1),
+                                                    active_freq,
+                                                    1500,
+                                                    true,
+                                                    gain,
+                                                );
+                                                this.backend.set_toast(format!(
+                                                    "Right kerb {:.0}Hz @ {mode_tag} → {sh_nm3}",
+                                                    active_freq
+                                                ));
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        pill_btn("shaker-rumble", "40Hz Rumble", false).on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                let Some(id) = &sh_rumble else {
+                                                    this.backend.set_toast("SimHub shaker output not found");
+                                                    cx.notify();
+                                                    return;
+                                                };
+                                                if direct_mode {
+                                                    let g = direct_pct as f32 / 100.0;
+                                                    let _ = audio_sonar::play_wasapi_signal(
+                                                        id.clone(),
+                                                        None,
+                                                        40.0,
+                                                        1800,
+                                                        false,
+                                                        g,
+                                                    );
+                                                    this.backend.set_toast(format!(
+                                                        "40Hz rumble @ Direct {direct_pct}% → {sh_nm4}"
+                                                    ));
+                                                } else if sh_cfg_rum.is_muted {
+                                                    this.backend.set_toast("SimHub ShakeIt is MUTED — unmute in SimHub or use Direct Device");
+                                                } else {
+                                                    let gains = sh_cfg_rum.all_channel_gains();
+                                                    let _ = audio_sonar::play_wasapi_signal_gains(
+                                                        id.clone(),
+                                                        Some(gains),
+                                                        40.0,
+                                                        1800,
+                                                        false,
+                                                        sh_cfg_rum.summary_effective_pct() / 100.0,
+                                                    );
+                                                    this.backend.set_toast(format!(
+                                                        "40Hz rumble @ SimHub {:.0}% → {sh_nm4}",
+                                                        sh_cfg_rum.summary_effective_pct()
+                                                    ));
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                pill_btn(
+                                    "shaker-kerb-burst",
+                                    if direct_mode {
+                                        format!("〰 Direct Kerb Test ({direct_pct}% · 42Hz)")
                                     } else {
+                                        format!(
+                                            "〰 SimHub Kerb Test (~{:.0}% · {:.0}Hz)",
+                                            simhub_eff_pct, simhub_freq
+                                        )
+                                    },
+                                    true,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let Some(id) = &sh_all else {
                                         this.backend.set_toast("SimHub shaker output not found — check ShakeIt device");
+                                        cx.notify();
+                                        return;
+                                    };
+                                    if direct_mode {
+                                        let g = direct_pct as f32 / 100.0;
+                                        let _ = audio_sonar::play_wasapi_signal(
+                                            id.clone(),
+                                            None,
+                                            42.0,
+                                            1600,
+                                            true,
+                                            g,
+                                        );
+                                        this.backend.set_toast(format!(
+                                            "Direct kerb 42Hz @ {direct_pct}% → {sh_nm1}"
+                                        ));
+                                    } else if sh_cfg_all.is_muted {
+                                        this.backend.set_toast("SimHub ShakeIt is MUTED — unmute in SimHub or switch to Direct Device");
+                                    } else {
+                                        let gains = sh_cfg_all.all_channel_gains();
+                                        let _ = audio_sonar::play_wasapi_signal_gains(
+                                            id.clone(),
+                                            Some(gains),
+                                            simhub_freq,
+                                            1600,
+                                            true,
+                                            sh_cfg_all.summary_effective_pct() / 100.0,
+                                        );
+                                        this.backend.set_toast(format!(
+                                            "SimHub kerb {:.0}Hz @ {:.0}% (Global {:.0}% × Ch) → {sh_nm1}",
+                                            simhub_freq,
+                                            sh_cfg_all.summary_effective_pct(),
+                                            sh_cfg_all.global_gain_pct
+                                        ));
                                     }
                                     cx.notify();
                                 })),
-                        ),
+                            )
+                    },
                 ))),
         )
         .child(modular_card(
