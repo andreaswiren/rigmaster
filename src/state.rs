@@ -4,6 +4,7 @@ use crate::backend::{
     audio_sonar::SonarStatus,
     autostart::StartupMode,
     config_timeline::ConfigTimelineSnapshot,
+    fov_calculator::FovRigConfig,
     game_watchdog::{GameWatchdogSnapshot, SimGameEntry},
     hardware_inputs::{FanatecWriteCmd, HardwareTelemetrySnapshot, MozaHandbrakeConfig, WheelMouseConfig},
     headset_battery::HeadsetBatterySnapshot,
@@ -51,7 +52,7 @@ impl ActiveWorkspace {
     pub fn label(&self) -> &'static str {
         match self {
             Self::Cockpit => "Cockpit",
-            Self::Displays => "Displays & NV",
+            Self::Displays => "Monitor Setup",
             Self::Audio => "Audio & Overlay",
             Self::Hardware => "Hardware Live",
             Self::Compliance => "Marvin & SimHub",
@@ -270,6 +271,8 @@ pub struct PersistedSettings {
     #[serde(default)]
     pub rig_controller: RigControllerConfig,
     #[serde(default)]
+    pub fov: FovRigConfig,
+    #[serde(default)]
     pub startup_mode: StartupMode,
     #[serde(default = "default_true")]
     pub bigscreen_always_on_top: bool,
@@ -296,6 +299,7 @@ impl Default for PersistedSettings {
             osd: OsdSettings::default(),
             brand: BrandThemeConfig::default(),
             rig_controller: RigControllerConfig::recommended(),
+            fov: FovRigConfig::default(),
             startup_mode: StartupMode::MinimizedToTray,
             bigscreen_always_on_top: true,
             bigscreen_pause_on_game: true,

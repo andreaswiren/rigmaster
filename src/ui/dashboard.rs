@@ -161,45 +161,133 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
             .child(sim_chip_row),
     );
 
-    // --- CARD 2: EMBEDDED NVIDIA SURROUND TOPOLOGY MINI-MAP ---
-    let mut disp_boxes = div().flex().flex_wrap().items_center().justify_center().gap(px(6.0));
+    // --- CARD 2: MONITOR SETUP (AUTO-SCALING FULL-SIZE SCREEN PREVIEW + FOV READOUT) ---
+    let fov_cfg = shell.backend.settings.read().fov.clone();
+    let fov_calc = crate::backend::fov_calculator::calculate_fov(&fov_cfg);
+    let disp_count = snap.displays.live_displays.len().max(1);
+
+    let mut disp_boxes = div()
+        .w_full()
+        .flex_1()
+        .flex()
+        .items_stretch()
+        .justify_center()
+        .gap(px(10.0));
     for (idx, d) in snap.displays.live_displays.iter().enumerate() {
-        let w_px = if d.is_surround_span { 196.0 } else { 112.0 };
+        let aspect_lbl = crate::backend::fov_calculator::format_aspect_label(d.width, d.height);
+        let conn = if d.connector.is_empty() {
+            "Digital"
+        } else {
+            d.connector.as_str()
+        };
+        let model = if d.friendly_name.is_empty() {
+            format!("Display {}", idx + 1)
+        } else {
+            d.friendly_name.clone()
+        };
+        let mode_badge = if d.is_surround_span {
+            format!("NVIDIA SURROUND · {conn}")
+        } else if d.is_primary {
+            format!("★ PRIMARY · {conn}")
+        } else {
+            conn.to_string()
+        };
         disp_boxes = disp_boxes.child(
             div()
-                .w(px(w_px))
-                .h(px(56.0))
-                .rounded(px(6.0))
-                .bg(if d.is_surround_span { T::accent_bg() } else { T::ok_bg() })
-                .border_1()
-                .border_color(if d.is_surround_span { T::accent() } else { T::ok() })
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .items_center()
-                .justify_center()
+                .gap(px(4.0))
+                // Realistic scaled monitor bezel filling the entire card container
                 .child(
                     div()
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(T::text())
-                        .child(format!(
-                            "D{}{}",
-                            idx + 1,
-                            if d.is_primary { " ★" } else { "" }
-                        )),
+                        .w_full()
+                        .flex_1()
+                        .min_h(px(116.0))
+                        .p(px(12.0))
+                        .rounded(px(10.0))
+                        .bg(if d.is_surround_span { T::accent_bg() } else { T::ok_bg() })
+                        .border_2()
+                        .border_color(if d.is_surround_span { T::accent() } else { T::ok() })
+                        .flex()
+                        .flex_col()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .font_family("Consolas")
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(T::text())
+                                        .child(format!("D{} · {model}", idx + 1)),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(1.5))
+                                        .rounded(px(999.0))
+                                        .bg(T::surface())
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(if d.is_surround_span { T::accent() } else { T::ok() })
+                                        .child(mode_badge),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .font_family("Consolas")
+                                        .text_size(px(if disp_count == 1 { 24.0 } else { 16.0 }))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(T::text())
+                                        .child(format!("{} × {}", d.width, d.height)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(T::cyan())
+                                        .child(format!("{} Hz  ·  {aspect_lbl}", d.refresh_hz)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .font_family("Consolas")
+                                .text_size(px(9.5))
+                                .text_color(T::text_sec())
+                                .child(format!(
+                                    "FOV: h{:.0}° / v{:.0}° ({:.0}\" {} @ {:.0}cm)",
+                                    fov_calc.total_hfov_deg,
+                                    fov_calc.vfov_deg,
+                                    fov_cfg.diagonal_inches,
+                                    if fov_cfg.curvature_r_mm == 0 {
+                                        "Flat".into()
+                                    } else {
+                                        format!("{}R", fov_cfg.curvature_r_mm)
+                                    },
+                                    fov_cfg.eye_distance_cm
+                                ))
+                                .child(format!("Pos ({},{})", d.x, d.y)),
+                        ),
                 )
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(T::text())
-                        .child(format!("{}×{}", d.width, d.height)),
-                )
-                .child(
-                    div()
-                        .text_size(px(10.0))
-                        .text_color(T::text_sec())
-                        .child(format!("{} Hz", d.refresh_hz)),
-                ),
+                // Subtle monitor stand neck + base
+                .child(div().w(px(22.0)).h(px(5.0)).bg(T::border_strong()))
+                .child(div().w(px(76.0)).h(px(3.5)).rounded(px(2.0)).bg(T::border_strong())),
         );
     }
 
@@ -211,47 +299,61 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
     let first_prof = snap.displays.saved_profiles.first().cloned();
 
     let surround_card = modular_card(
-        "NVIDIA Surround Topology",
+        "Monitor Setup",
         edit,
         div()
-            .id("cockpit-expand-displays")
-            .text_size(px(11.0))
-            .text_color(T::accent())
-            .cursor_pointer()
-            .child("Expand ↗")
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.workspace = ActiveWorkspace::Displays;
-                cx.notify();
-            })),
-            div()
-                .h_full()
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .p(px(12.0))
-                        .rounded(px(6.0))
-                        .bg(T::well())
-                        .border_1()
-                        .border_color(T::border())
-                        .min_h(px(118.0))
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_size(px(10.0))
-                            .text_color(T::text_sec())
-                            .child(format!(
-                                "{} · NVAPI {}",
-                                snap.displays.gpu_name,
-                                if snap.displays.nvapi_present { "Ready" } else { "N/A" }
-                            )),
-                    )
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .font_family("Consolas")
+                    .text_size(px(10.0))
+                    .text_color(T::text_sec())
+                    .child(format!(
+                        "{} · {}",
+                        snap.displays.gpu_name.replace("NVIDIA GeForce ", ""),
+                        if snap.displays.surround_active {
+                            "NVIDIA Surround"
+                        } else if disp_count > 1 {
+                            "Extended"
+                        } else {
+                            "Single"
+                        }
+                    )),
+            )
+            .child(
+                div()
+                    .id("cockpit-expand-displays")
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(T::accent())
+                    .cursor_pointer()
+                    .child("FOV & Setup ↗")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.workspace = ActiveWorkspace::Displays;
+                        cx.notify();
+                    })),
+            ),
+        div()
+            .h_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex_1()
+                    .w_full()
+                    .p(px(12.0))
+                    .rounded(px(8.0))
+                    .bg(T::well())
+                    .border_1()
+                    .border_color(T::border())
+                    .min_h(px(150.0))
+                    .flex()
+                    .flex_col()
+                    .items_stretch()
+                    .justify_center()
                     .child(disp_boxes),
             )
             .child(

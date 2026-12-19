@@ -496,7 +496,7 @@ impl Render for RigmasterShell {
                             .border_color(T::border())
                             .text_size(px(9.5))
                             .text_color(T::accent())
-                            .child(format!("v3.1 · {}", brand.preset.label())),
+                            .child(format!("v3.2 · {}", brand.preset.label())),
                     ),
             )
             .child(
