@@ -68,13 +68,12 @@ impl Render for SoundOverlayView {
         let overlay = self.backend.settings.read().overlay.clone();
 
         let op = overlay.opacity.clamp(0.15, 1.0);
-        let alpha_bg = ((op * 235.0) as u32) & 0xFF;
-        let alpha_card = ((op * 210.0) as u32) & 0xFF;
-        let alpha_bar = ((op * 245.0).min(255.0) as u32) & 0xFF;
-        let bg = rgba((0x0E0D0Cu32 << 8) | alpha_bg);
-        let card_bg = rgba((0x181716u32 << 8) | alpha_card);
-        let header_bg = rgba((0x161514u32 << 8) | alpha_bar);
-        let sub_bg = rgba((0x121110u32 << 8) | alpha_card);
+        // Base glass surface alphas; `.opacity(op)` on the root element scales the entire
+        // overlay uniformly — backgrounds, borders, text, icons, LED meters, and buttons!
+        let bg = rgba(0x0E0D0CEB);
+        let card_bg = rgba(0x181716D6);
+        let header_bg = rgba(0x161514F2);
+        let sub_bg = rgba(0x121110D6);
 
         let devices = meter.devices.clone();
         let cur_idx = devices
@@ -98,6 +97,7 @@ impl Render for SoundOverlayView {
             return div()
                 .id("sound-overlay-compact")
                 .size_full()
+                .opacity(op)
                 .bg(bg)
                 .border_1()
                 .border_color(rgba(0xFFF8EB28))
@@ -858,6 +858,7 @@ impl Render for SoundOverlayView {
         div()
             .id("sound-overlay-full")
             .size_full()
+            .opacity(op)
             .bg(bg)
             .border_1()
             .border_color(rgba(0xFFF8EB2C))

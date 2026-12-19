@@ -301,7 +301,7 @@ impl Render for RigmasterShell {
                             .bg(T::elevated())
                             .text_size(px(10.0))
                             .text_color(T::text_sec())
-                            .child("v2.11 · Rust GPUI"),
+                            .child("v2.11.1 · Rust GPUI"),
                     ),
             )
             .child(

@@ -290,9 +290,10 @@ impl Render for OsdPopupView {
             return div().size_full();
         };
         let osd_cfg = self.backend.settings.read().osd.clone();
-        let base_op = osd_cfg.opacity.clamp(0.25, 1.0);
-        let eff_bg = (base_op * 0.90 * fade).clamp(0.0, 1.0);
-        let eff_fg = fade.clamp(0.0, 1.0);
+        let base_op = osd_cfg.opacity.clamp(0.20, 1.0);
+        let eff_op = (base_op * fade).clamp(0.0, 1.0);
+        let eff_bg = 0.90;
+        let eff_fg = 1.0;
 
         let (accent_hex, icon) = match notif.category {
             OsdCategory::Fanatec => (0xFF7A1A, "◎"),
@@ -398,6 +399,7 @@ impl Render for OsdPopupView {
 
         div()
             .size_full()
+            .opacity(eff_op)
             .p(px(4.0))
             .child(
                 div()
