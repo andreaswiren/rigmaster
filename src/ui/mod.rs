@@ -1,5 +1,6 @@
 pub mod app_shell;
 pub mod audio_view;
+pub mod big_screen;
 pub mod compliance_view;
 pub mod dashboard;
 pub mod displays_view;
@@ -37,33 +38,42 @@ pub fn status_pill(ok: bool, ok_label: &str, warn_label: &str) -> Div {
         (T::warn_bg(), T::warn(), format!("▲ {warn_label}"))
     };
     div()
-        .px(px(7.0))
-        .py(px(2.0))
-        .rounded(px(4.0))
+        .px(px(8.0))
+        .py(px(2.5))
+        .rounded(px(999.0))
         .bg(bg)
         .text_color(fg)
-        .text_size(px(10.5))
+        .text_size(px(10.0))
         .font_weight(FontWeight::SEMIBOLD)
         .child(txt)
 }
 
 pub fn pill_btn(id: impl Into<ElementId>, label: impl Into<SharedString>, primary: bool) -> Stateful<Div> {
+    let br = T::btn_radius().min(999.0);
     let base = div()
         .id(id)
-        .px(px(10.0))
-        .py(px(4.0))
-        .rounded(px(6.0))
-        .text_size(px(11.5))
+        .px(px(11.0))
+        .py(px(4.5))
+        .rounded(px(br))
+        .text_size(px(11.0))
         .cursor_pointer()
         .flex()
         .items_center()
         .justify_center();
 
     if primary {
+        // Use dark ink on bright lime/gold/cyan accents for crisp readability
+        let pal = crate::theme::current_palette();
+        let r = ((pal.accent_cta >> 16) & 0xFF) as f32;
+        let g = ((pal.accent_cta >> 8) & 0xFF) as f32;
+        let b = (pal.accent_cta & 0xFF) as f32;
+        let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+        let fg = if luma > 155.0 { rgb(0x06090F) } else { rgb(0xFFFFFF) };
+
         base.bg(T::accent_cta())
-            .text_color(rgb(0xFFFFFF))
-            .font_weight(FontWeight::SEMIBOLD)
-            .hover(|s| s.bg(rgb(0xF97316)))
+            .text_color(fg)
+            .font_weight(FontWeight::BOLD)
+            .hover(|s| s.bg(T::accent()))
             .child(label.into())
     } else {
         base.bg(T::elevated())
@@ -71,18 +81,19 @@ pub fn pill_btn(id: impl Into<ElementId>, label: impl Into<SharedString>, primar
             .border_color(T::border_strong())
             .text_color(T::text())
             .font_weight(FontWeight::MEDIUM)
-            .hover(|s| s.bg(T::hover()))
+            .hover(|s| s.bg(T::hover()).border_color(T::accent_border()))
             .child(label.into())
     }
 }
 
-/// Concept C Modular Card frame with 28px `#24221F` titlebar, drag grip, and optional Edit Layout dashed border.
+/// Apex Glass Modular Surface with luminous specular top rim & generous spatial breathing room.
 pub fn modular_card(
     title: impl Into<SharedString>,
     edit_mode: bool,
     header_right: impl IntoElement,
     body: impl IntoElement,
 ) -> Div {
+    let rad = T::radius();
     div()
         .h_full()
         .flex()
@@ -90,12 +101,15 @@ pub fn modular_card(
         .bg(T::surface())
         .border_1()
         .border_color(if edit_mode { T::accent() } else { T::border() })
-        .rounded(px(9.0))
+        .border_t_1()
+        .rounded(px(rad))
         .overflow_hidden()
+        // Subtle Apex Glass specular top-rim highlight
+        .child(div().w_full().h(px(1.0)).bg(T::specular_top()))
         .child(
             div()
-                .h(px(30.0))
-                .px(px(10.0))
+                .h(px(34.0))
+                .px(px(12.0))
                 .bg(T::elevated())
                 .border_b_1()
                 .border_color(T::border())

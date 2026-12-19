@@ -1,6 +1,6 @@
 [package]
 name = "rigmaster"
-version = "2.12.1"
+version = "3.0.0"
 edition = "2024"
 description = "Rigmaster v2 — Sim-racing rig cockpit, NVIDIA Surround validator, 7.1 Sound Overlay, Fanatec/Moza live telemetry, Marvin FFB & SimHub compliance, and multi-sim config timeline (Rust + GPUI Kit)"
 

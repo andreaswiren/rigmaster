@@ -13,7 +13,7 @@ use std::sync::mpsc;
 use ui::app_shell::RigmasterShell;
 
 #[cfg(windows)]
-fn register_window_icon_and_tray_hook(start_minimized: bool) {
+fn register_window_icon_and_tray_hook(start_minimized: bool, start_bigscreen: bool, bs_topmost: bool) {
     // Applies embedded app.ico (ID 1) to ICON_BIG/ICON_SMALL, registers the main HWND
     // with the system tray controller, and hides immediately to tray if `--minimized` was passed.
     std::thread::spawn(move || {
@@ -81,7 +81,9 @@ fn register_window_icon_and_tray_hook(start_minimized: bool) {
                 let _ = EnumWindows(Some(enum_cb), windows::Win32::Foundation::LPARAM(&mut ctx as *mut Ctx as isize));
                 if ctx.found_hwnd != 0 {
                     tray::register_main_hwnd(ctx.found_hwnd);
-                    if start_minimized {
+                    if start_bigscreen {
+                        tray::set_bigscreen_window_mode(true, bs_topmost);
+                    } else if start_minimized {
                         tray::hide_main_window();
                     }
                     break;
@@ -93,7 +95,9 @@ fn register_window_icon_and_tray_hook(start_minimized: bool) {
 
 fn main() {
     let start_minimized = std::env::args().any(|a| a == "--minimized");
+    let start_bigscreen = std::env::args().any(|a| a == "--bigscreen");
     let backend = AppBackend::start();
+    let bs_topmost = backend.settings.read().bigscreen_always_on_top;
     let (tray_tx, tray_rx) = mpsc::channel();
     tray::spawn_tray_icon(tray_tx);
 
@@ -107,7 +111,7 @@ fn main() {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Rigmaster v2 — Modular Pitwall".into()),
+                    title: Some("Rigmaster v3 — Apex Glass Pitwall".into()),
                     appears_transparent: true,
                     ..Default::default()
                 }),
@@ -120,9 +124,9 @@ fn main() {
             let rx_holder = std::rc::Rc::new(std::cell::RefCell::new(Some(tray_rx)));
             gpui_kit::open_window(options, cx, move |window, cx| {
                 #[cfg(windows)]
-                register_window_icon_and_tray_hook(start_minimized);
+                register_window_icon_and_tray_hook(start_minimized, start_bigscreen, bs_topmost);
                 let rx = rx_holder.borrow_mut().take().unwrap_or_else(|| mpsc::channel().1);
-                cx.new(|cx| RigmasterShell::new(b.clone(), rx, window, cx))
+                cx.new(|cx| RigmasterShell::new(b.clone(), rx, start_bigscreen, window, cx))
             })
             .detach_and_log_err(cx);
         });

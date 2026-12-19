@@ -1,16 +1,21 @@
-use crate::backend::{autostart, config_timeline, marvin_ffb, nvidia_surround, system_health, tray};
+use crate::backend::{
+    autostart, config_timeline, marvin_ffb, nvidia_surround,
+    rig_controller::{RigControllerEngine, RigControllerVisualState, RigNavAction},
+    system_health, tray,
+};
 use crate::state::{ActiveWorkspace, AppBackend, OsdPosition};
 use crate::theme::PitwallTheme as T;
 use crate::ui::osd_popup::OsdPopupView;
 use crate::ui::sound_overlay::SoundOverlayView;
 use crate::ui::{
-    audio_view, compliance_view, dashboard, displays_view, hardware_view, installer_view, pill_btn,
-    render_led_meters, settings_view, timeline_view,
+    audio_view, big_screen, compliance_view, dashboard, displays_view, hardware_view,
+    installer_view, pill_btn, render_led_meters, settings_view, timeline_view,
 };
 use gpui_kit::component::input::{EditorState, InputState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::collections::HashSet;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
@@ -25,6 +30,8 @@ pub struct RigmasterShell {
     pub selected_diff_event: Option<u64>,
     pub config_search_input: Entity<InputState>,
     pub config_editor: Entity<EditorState>,
+    pub brand_name_input: Entity<InputState>,
+    pub brand_tagline_input: Entity<InputState>,
     pub config_edit_mode: bool,
     pub editing_config_path: Option<String>,
     pub selected_marvin_idx: usize,
@@ -33,6 +40,15 @@ pub struct RigmasterShell {
     pub selected_fanatec_slot: Option<u8>, // None = follow active base slot, Some(1..=6) = inspect S_1..S_5 / A_S
     pub installer_filter: u8, // 0 = All, 1 = Missing, 2 = SimCore, 3 = Hardware, 4 = Utilities
     pub installer_selected: HashSet<String>,
+    // Fullscreen Big Screen Cockpit Mode & Driving-Rig Navigation State
+    pub big_screen_mode: bool,
+    pub bs_sim_idx: usize,
+    pub bs_row_idx: u8,
+    pub bs_drawer_open: bool,
+    bs_needs_window_sync: bool,
+    pub rig_engine: RigControllerEngine,
+    pub rig_visual: RigControllerVisualState,
+    last_watchdog_running: bool,
     overlay_window: Option<AnyWindowHandle>,
     osd_window: Option<AnyWindowHandle>,
     osd_opening: bool,
@@ -63,6 +79,7 @@ impl RigmasterShell {
     pub fn new(
         backend: AppBackend,
         tray_rx: mpsc::Receiver<tray::TrayCommand>,
+        start_bigscreen: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -75,8 +92,22 @@ impl RigmasterShell {
                 .line_number(true)
                 .searchable(true)
         });
+        let (init_brand_name, init_brand_tag) = {
+            let b = &backend.settings.read().brand;
+            (b.brand_name.clone(), b.brand_tagline.clone())
+        };
+        let brand_name_input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx).placeholder("Brand Name (e.g. RIGMASTER)");
+            st.set_value(init_brand_name, window, cx);
+            st
+        });
+        let brand_tagline_input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx).placeholder("Tagline (e.g. APEX GLASS PITWALL)");
+            st.set_value(init_brand_tag, window, cx);
+            st
+        });
         let rx = Arc::new(Mutex::new(tray_rx));
-        // 30Hz UI repaint + tray command pump
+        // 30Hz UI repaint + tray command pump + game-aware watchdog + Big Screen rig controller
         cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_millis(33)).await;
             let mut cmds = Vec::new();
@@ -90,12 +121,16 @@ impl RigmasterShell {
                     for cmd in cmds {
                         match cmd {
                             tray::TrayCommand::ToggleWindow => tray::toggle_main_window_visibility(),
+                            tray::TrayCommand::ToggleBigScreen => {
+                                let next = !shell.big_screen_mode;
+                                shell.set_big_screen(next, cx);
+                            }
                             tray::TrayCommand::ToggleOverlay => shell.toggle_sound_overlay(cx),
                             tray::TrayCommand::FixAll => shell.run_fix_all(),
                             tray::TrayCommand::ToggleAutostart => {
                                 let cur = autostart::is_autostart_enabled();
-                                let min = shell.backend.settings.read().start_minimized;
-                                match autostart::set_autostart(!cur, min) {
+                                let mode = shell.backend.settings.read().startup_mode;
+                                match autostart::set_autostart_mode(!cur, mode) {
                                     Ok(m) => shell.backend.set_toast(m),
                                     Err(e) => shell.backend.set_toast(e),
                                 }
@@ -103,8 +138,13 @@ impl RigmasterShell {
                             tray::TrayCommand::Quit => std::process::exit(0),
                         }
                     }
+                    shell.backend.hud_open_flag.store(shell.overlay_window.is_some(), Ordering::Relaxed);
+                    shell.pump_watchdog_and_rig(cx);
                     shell.sync_osd_popup(cx);
-                    cx.notify();
+                    // Skip heavy full UI repaint while game is running paused & Big Screen is hidden
+                    if !shell.backend.game_paused_flag.load(Ordering::Relaxed) {
+                        cx.notify();
+                    }
                 })
                 .is_ok();
             if !ok {
@@ -122,6 +162,8 @@ impl RigmasterShell {
             selected_diff_event: None,
             config_search_input,
             config_editor,
+            brand_name_input,
+            brand_tagline_input,
             config_edit_mode: false,
             editing_config_path: None,
             selected_marvin_idx: 0,
@@ -130,10 +172,136 @@ impl RigmasterShell {
             selected_fanatec_slot: None,
             installer_filter: 0,
             installer_selected: HashSet::new(),
+            big_screen_mode: start_bigscreen,
+            bs_sim_idx: 0,
+            bs_row_idx: 0,
+            bs_drawer_open: false,
+            bs_needs_window_sync: start_bigscreen,
+            rig_engine: RigControllerEngine::new(),
+            rig_visual: RigControllerVisualState::default(),
+            last_watchdog_running: false,
             overlay_window: None,
             osd_window: None,
             osd_opening: false,
             osd_last_placement: None,
+        }
+    }
+
+    pub fn set_big_screen(&mut self, enable: bool, cx: &mut Context<Self>) {
+        self.big_screen_mode = enable;
+        self.bs_drawer_open = false;
+        self.bs_needs_window_sync = true;
+        let topmost = self.backend.settings.read().bigscreen_always_on_top;
+        if enable {
+            self.rig_engine.reset_safety_gate();
+            tray::set_bigscreen_window_mode(true, topmost);
+            self.backend.set_toast("Entered Big Screen Cockpit (Fullscreen)");
+        } else {
+            tray::set_bigscreen_window_mode(false, false);
+            self.backend.set_toast("Returned to Desktop Pitwall");
+        }
+        cx.notify();
+    }
+
+    fn pump_watchdog_and_rig(&mut self, cx: &mut Context<Self>) {
+        let (wd_running, hw, sims_len, active_slot) = {
+            let snap = self.backend.snapshot.read();
+            (
+                snap.watchdog.phase.is_game_running(),
+                snap.hardware.clone(),
+                snap.watchdog.sims.len(),
+                snap.hardware.fanatec.setup_index.clamp(1, 6),
+            )
+        };
+        let (bs_topmost, pause_on_game, rig_cfg) = {
+            let s = self.backend.settings.read();
+            (
+                s.bigscreen_always_on_top,
+                s.bigscreen_pause_on_game,
+                s.rig_controller.clone(),
+            )
+        };
+
+        // Game-Aware Always-On-Top & Pause transitions
+        if wd_running && !self.last_watchdog_running {
+            if self.big_screen_mode && pause_on_game {
+                tray::set_main_window_topmost(false);
+                tray::hide_main_window();
+            }
+        } else if !wd_running && self.last_watchdog_running {
+            if self.big_screen_mode && pause_on_game {
+                self.rig_engine.reset_safety_gate();
+                tray::set_bigscreen_window_mode(true, bs_topmost);
+                self.backend.force_refresh_slow();
+                self.backend.set_toast("Sim exited · Big Screen Cockpit restored");
+            }
+        }
+        self.last_watchdog_running = wd_running;
+
+        // Driving-Rig Controller Navigation (active ONLY in Big Screen when no game is running)
+        let actions = self
+            .rig_engine
+            .update(&hw, &rig_cfg, self.big_screen_mode && !wd_running);
+        self.rig_visual = self.rig_engine.visual.clone();
+
+        for act in actions {
+            match act {
+                RigNavAction::Left => {
+                    if sims_len > 0 {
+                        self.bs_sim_idx = (self.bs_sim_idx + sims_len - 1) % sims_len;
+                    }
+                }
+                RigNavAction::Right => {
+                    if sims_len > 0 {
+                        self.bs_sim_idx = (self.bs_sim_idx + 1) % sims_len;
+                    }
+                }
+                RigNavAction::RowUp => {
+                    self.bs_row_idx = 0;
+                }
+                RigNavAction::RowDown => {
+                    self.bs_row_idx = 1;
+                }
+                RigNavAction::TogglePitwallDrawer => {
+                    if self.bs_drawer_open {
+                        // Pulling Handbrake again inside Drawer triggers 1-click Fix All!
+                        self.run_fix_all();
+                        self.bs_drawer_open = false;
+                    } else {
+                        self.bs_drawer_open = true;
+                    }
+                }
+                RigNavAction::BackOrCancel => {
+                    if self.bs_drawer_open {
+                        self.bs_drawer_open = false;
+                    } else if self.bs_row_idx == 1 {
+                        self.bs_row_idx = 0;
+                    }
+                }
+                RigNavAction::TriggerFixAll => {
+                    self.run_fix_all();
+                }
+                RigNavAction::Confirm | RigNavAction::LaunchSelectedSim => {
+                    let sim_opt = {
+                        let snap = self.backend.snapshot.read();
+                        snap.watchdog.sims.get(self.bs_sim_idx % sims_len.max(1)).cloned()
+                    };
+                    if let Some(sim) = sim_opt {
+                        self.backend.launch_sim_entry(&sim);
+                    }
+                }
+                RigNavAction::CycleSlotPrev => {
+                    let prev = if active_slot <= 1 { 6 } else { active_slot - 1 };
+                    self.backend.request_fanatec_select_slot(prev);
+                }
+                RigNavAction::CycleSlotNext => {
+                    let next = if active_slot >= 6 { 1 } else { active_slot + 1 };
+                    self.backend.request_fanatec_select_slot(next);
+                }
+                RigNavAction::TogglePitwallHud => {
+                    self.toggle_sound_overlay(cx);
+                }
+            }
         }
     }
 
@@ -252,13 +420,36 @@ impl RigmasterShell {
 }
 
 impl Render for RigmasterShell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Keep GPUI's DirectX/DirectComposition swapchain size synchronized with Win32 fullscreen / desktop transitions
+        if self.bs_needs_window_sync {
+            self.bs_needs_window_sync = false;
+            if self.big_screen_mode {
+                let target_size = window
+                    .display(cx)
+                    .or_else(|| cx.primary_display())
+                    .map(|d| d.bounds().size)
+                    .unwrap_or_else(|| size(px(1920.0), px(1080.0)));
+                window.resize(target_size);
+                let topmost = self.backend.settings.read().bigscreen_always_on_top;
+                tray::set_bigscreen_window_mode(true, topmost);
+            } else {
+                window.resize(size(px(1480.0), px(900.0)));
+                tray::set_bigscreen_window_mode(false, false);
+            }
+        }
+
+        if self.big_screen_mode {
+            return big_screen::render_big_screen(self, cx);
+        }
+
         let snap = self.backend.snapshot.read().clone();
+        let brand = self.backend.settings.read().brand.clone();
         let drifts = snap.total_drifts();
 
-        // Top 36px Win11 frameless titlebar (drag region separated from clickable controls)
+        // Top 38px Apex Glass frameless titlebar (drag region separated from clickable controls)
         let titlebar = div()
-            .h(px(36.0))
+            .h(px(38.0))
             .px(px(12.0))
             .bg(T::bg())
             .border_b_1()
@@ -276,58 +467,83 @@ impl Render for RigmasterShell {
                     .window_control_area(WindowControlArea::Drag)
                     .child(
                         div()
-                            .w(px(22.0))
-                            .h(px(22.0))
-                            .rounded(px(5.0))
+                            .w(px(23.0))
+                            .h(px(23.0))
+                            .rounded(px(7.0))
                             .bg(T::accent_cta())
                             .flex()
                             .items_center()
                             .justify_center()
                             .text_size(px(12.0))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(0xFFFFFF))
-                            .child("R"),
+                            .text_color(rgb(0x06090F))
+                            .child(brand.brand_monogram.clone()),
                     )
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(px(13.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(T::text())
-                            .child("RIGMASTER"),
+                            .child(brand.brand_name.clone()),
                     )
                     .child(
                         div()
-                            .px(px(6.0))
+                            .px(px(7.0))
                             .py(px(1.5))
-                            .rounded(px(4.0))
+                            .rounded(px(999.0))
                             .bg(T::elevated())
-                            .text_size(px(10.0))
-                            .text_color(T::text_sec())
-                            .child("v2.12.1 · Rust GPUI"),
+                            .border_1()
+                            .border_color(T::border())
+                            .text_size(px(9.5))
+                            .text_color(T::accent())
+                            .child(format!("v3.0 · {}", brand.preset.label())),
                     ),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
                     .child(
                         div()
-                            .px(px(8.0))
+                            .px(px(9.0))
                             .py(px(2.5))
-                            .rounded(px(5.0))
+                            .rounded(px(999.0))
                             .bg(T::surface())
                             .border_1()
                             .border_color(T::border())
-                            .text_size(px(11.0))
+                            .font_family("Consolas")
+                            .text_size(px(10.5))
                             .text_color(T::text_sec())
                             .child(format!(
-                                "CPU {:.0}% · RAM {:.1}/{:.0}G · C: {:.0}G free",
+                                "CPU {:.0}% · RAM {:.1}/{:.0}G · C: {:.0}G",
                                 snap.system.cpu_pct,
                                 snap.system.ram_used_gb,
                                 snap.system.ram_total_gb,
                                 snap.system.disk_free_gb
                             )),
+                    )
+                    .child(
+                        pill_btn(
+                            "title-stealth-btn",
+                            if snap.social.stealth_active {
+                                "🕶 Stealth ON"
+                            } else {
+                                "● Social Online"
+                            },
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.backend.toggle_stealth_mode();
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        pill_btn("title-bigscreen-btn", "⤢ Big Screen", true).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.set_big_screen(true, cx);
+                            },
+                        )),
                     )
                     .child(
                         pill_btn(
@@ -351,7 +567,7 @@ impl Render for RigmasterShell {
                             } else {
                                 "✓ Ready".into()
                             },
-                            drifts > 0,
+                            false,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.run_fix_all();

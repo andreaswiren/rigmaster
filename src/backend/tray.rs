@@ -4,6 +4,7 @@ use std::sync::mpsc;
 #[derive(Clone, Copy, Debug)]
 pub enum TrayCommand {
     ToggleWindow,
+    ToggleBigScreen,
     ToggleOverlay,
     FixAll,
     ToggleAutostart,
@@ -11,6 +12,9 @@ pub enum TrayCommand {
 }
 
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+#[cfg(windows)]
+static SAVED_DESKTOP_RECT: parking_lot::Mutex<Option<(i32, i32, i32, i32)>> =
+    parking_lot::Mutex::new(None);
 
 pub fn register_main_hwnd(hwnd_raw: isize) {
     if hwnd_raw != 0 {
@@ -50,6 +54,108 @@ pub fn show_main_window() {
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 let _ = ShowWindow(hwnd, SW_RESTORE);
                 let _ = SetForegroundWindow(hwnd);
+            }
+        }
+    }
+}
+
+pub fn set_main_window_topmost(topmost: bool) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+        };
+        let h = MAIN_HWND.load(Ordering::Relaxed);
+        if h != 0 {
+            unsafe {
+                let _ = SetWindowPos(
+                    HWND(h as *mut _),
+                    Some(if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST }),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+}
+
+/// Switches Rigmaster's main HWND cleanly between borderless Fullscreen Big Screen Cockpit
+/// (`HWND_TOPMOST`, spanning primary monitor) and saved Desktop Pitwall window bounds.
+pub fn set_bigscreen_window_mode(enter: bool, always_on_top: bool) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{HWND, RECT};
+        use windows::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED,
+            SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow,
+        };
+
+        let h = MAIN_HWND.load(Ordering::Relaxed);
+        if h == 0 {
+            return;
+        }
+        let hwnd = HWND(h as *mut _);
+        unsafe {
+            if enter {
+                let mut r = RECT::default();
+                if GetWindowRect(hwnd, &mut r).is_ok() {
+                    let mut saved = SAVED_DESKTOP_RECT.lock();
+                    if saved.is_none() && (r.right - r.left) < 2600 {
+                        *saved = Some((r.left, r.top, r.right - r.left, r.bottom - r.top));
+                    }
+                }
+                let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                let (x, y, w, bh) = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                    (
+                        mi.rcMonitor.left,
+                        mi.rcMonitor.top,
+                        mi.rcMonitor.right - mi.rcMonitor.left,
+                        mi.rcMonitor.bottom - mi.rcMonitor.top,
+                    )
+                } else {
+                    (0, 0, 1920, 1080)
+                };
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(if always_on_top {
+                        HWND_TOPMOST
+                    } else {
+                        HWND_NOTOPMOST
+                    }),
+                    x,
+                    y,
+                    w,
+                    bh,
+                    SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                );
+                let _ = SetForegroundWindow(hwnd);
+            } else {
+                let (x, y, w, bh) = SAVED_DESKTOP_RECT
+                    .lock()
+                    .take()
+                    .unwrap_or((160, 90, 1480, 900));
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_NOTOPMOST),
+                    x,
+                    y,
+                    w,
+                    bh,
+                    SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                );
             }
         }
     }
@@ -97,6 +203,7 @@ pub fn spawn_tray_icon(tx: mpsc::Sender<TrayCommand>) {
 
         const WM_TRAY: u32 = WM_APP + 42;
         const ID_SHOW: u32 = 1001;
+        const ID_BIGSCREEN: u32 = 1005;
         const ID_OVERLAY: u32 = 1002;
         const ID_FIXALL: u32 = 1003;
         const ID_AUTOSTART: u32 = 1004;
@@ -161,7 +268,9 @@ pub fn spawn_tray_icon(tx: mpsc::Sender<TrayCommand>) {
                             MF_STRING | MF_UNCHECKED
                         };
 
+                        let s_bs: Vec<u16> = "Toggle Big Screen Cockpit (Fullscreen)\0".encode_utf16().collect();
                         let _ = AppendMenuW(menu, MF_STRING, ID_SHOW as usize, PCWSTR(s_show.as_ptr()));
+                        let _ = AppendMenuW(menu, MF_STRING, ID_BIGSCREEN as usize, PCWSTR(s_bs.as_ptr()));
                         let _ = AppendMenuW(menu, MF_STRING, ID_OVERLAY as usize, PCWSTR(s_ov.as_ptr()));
                         let _ = AppendMenuW(menu, MF_STRING, ID_FIXALL as usize, PCWSTR(s_fix.as_ptr()));
                         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -188,6 +297,10 @@ pub fn spawn_tray_icon(tx: mpsc::Sender<TrayCommand>) {
                             match cmd.0 as u32 {
                                 ID_SHOW => {
                                     toggle_main_window_visibility();
+                                }
+                                ID_BIGSCREEN => {
+                                    show_main_window();
+                                    let _ = sender.send(TrayCommand::ToggleBigScreen);
                                 }
                                 ID_OVERLAY => {
                                     let _ = sender.send(TrayCommand::ToggleOverlay);

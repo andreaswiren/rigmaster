@@ -1,0 +1,1058 @@
+use crate::backend::fanatec_hid_tuning::slot_index_to_label;
+use crate::backend::social_status::{DiscordStatus, SteamStatus};
+use crate::backend::system_health;
+use crate::theme::PitwallTheme as T;
+use crate::ui::app_shell::RigmasterShell;
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+
+/// Fullscreen 10-Foot "Apex Glass" Big Screen Cockpit Mode.
+/// Designed for 3440×1440 ultrawide (and center-anchored automatically on triple-screen Surround),
+/// navigated seamlessly with Steering Wheel, Throttle, Brake, Clutch, Moza HBP Handbrake,
+/// Moza SGP Shifter, Fanatec Paddles, FunkySwitch, or Mouse/Keyboard.
+pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) -> Div {
+    let snap = shell.backend.snapshot.read().clone();
+    let sets = shell.backend.settings.read().clone();
+    let brand = &sets.brand;
+    let hw = &snap.hardware;
+    let f = &hw.fanatec;
+    let batt = &snap.headset_battery;
+    let disp = &snap.displays;
+    let social = &snap.social;
+    let sims = &snap.watchdog.sims;
+
+    let sim_idx = if sims.is_empty() {
+        0
+    } else {
+        shell.bs_sim_idx % sims.len()
+    };
+    let active_sim = sims.get(sim_idx);
+
+    let sim_accent_hex = active_sim.map(|s| s.accent_hex).unwrap_or(0x38BDF8);
+    let sim_accent = rgb(sim_accent_hex);
+    let sim_glow_bg = rgba((sim_accent_hex << 8) | 0x22);
+    let sim_glow_border = rgba((sim_accent_hex << 8) | 0x7A);
+
+    let total_drifts = snap.total_drifts();
+    let stopped_req = snap
+        .system
+        .apps
+        .iter()
+        .filter(|a| a.enabled && !a.running)
+        .count();
+    let ready = total_drifts == 0;
+
+    let active_slot_lbl = slot_index_to_label(f.setup_index.clamp(1, 6));
+    let disp_summary = disp
+        .live_displays
+        .first()
+        .map(|d| format!("{}×{} @ {}Hz", d.width, d.height, d.refresh_hz))
+        .unwrap_or_else(|| "Display".into());
+    let clock_str = chrono::Local::now().format("%H:%M").to_string();
+
+    let hs_str = match (batt.headset_online, batt.headset_pct, batt.dock_battery_pct) {
+        (true, Some(p), Some(d)) => format!("🎧 {p}% · Dock {d}%"),
+        (false, _, Some(d)) => format!("🎧 Standby · Dock {d}%"),
+        _ => "🎧 --".into(),
+    };
+
+    let ig_pct = (shell.rig_visual.throttle_ignition_01 * 100.0).round() as u32;
+    let waiting_neutral = shell.rig_visual.waiting_neutral_pedals;
+    let hud_open = shell.has_overlay();
+
+    // ===================== 1. FLOATING VISIONOS TOP CAPSULE BAR =====================
+    let top_bar = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        // Left Brand + Readiness Capsule
+        .child(
+            div()
+                .px(px(16.0))
+                .py(px(9.0))
+                .rounded(px(999.0))
+                .bg(T::surface())
+                .border_1()
+                .border_color(T::border_strong())
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .rounded(px(8.0))
+                        .bg(T::accent_cta())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(0x06090F))
+                        .child(brand.brand_monogram.clone()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(T::text())
+                                .child(brand.brand_name.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .text_color(T::muted())
+                                .child(brand.brand_tagline.clone()),
+                        ),
+                )
+                .child(div().w(px(1.0)).h(px(20.0)).bg(T::border()))
+                .child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(3.5))
+                        .rounded(px(999.0))
+                        .bg(if ready { T::ok_bg() } else { T::warn_bg() })
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(if ready { T::ok() } else { T::warn() })
+                        .child(if ready {
+                            "● ALL SYSTEMS NOMINAL".into()
+                        } else {
+                            format!("▲ {total_drifts} DRIFT(S) — PULL HANDBRAKE TO FIX")
+                        }),
+                ),
+        )
+        // Right Telemetry + Social Privacy + Exit Capsule
+        .child(
+            div()
+                .px(px(14.0))
+                .py(px(7.0))
+                .rounded(px(999.0))
+                .bg(T::surface())
+                .border_1()
+                .border_color(T::border_strong())
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .text_size(px(11.5))
+                .child(
+                    div()
+                        .font_family("Consolas")
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(T::accent())
+                        .child(format!("DD2 {active_slot_lbl} · FF {}% · BRF {}%", f.ff, f.brf)),
+                )
+                .child(div().w(px(1.0)).h(px(16.0)).bg(T::border()))
+                .child(
+                    div()
+                        .font_family("Consolas")
+                        .text_color(T::text_sec())
+                        .child(disp_summary),
+                )
+                .child(div().w(px(1.0)).h(px(16.0)).bg(T::border()))
+                .child(
+                    div()
+                        .font_family("Consolas")
+                        .text_color(T::cyan())
+                        .child(hs_str),
+                )
+                .child(div().w(px(1.0)).h(px(16.0)).bg(T::border()))
+                // One-Click Stealth (Steam Invisible + Discord Offline)
+                .child(
+                    div()
+                        .id("bs-stealth-btn")
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .rounded(px(999.0))
+                        .bg(if social.stealth_active {
+                            T::warn_bg()
+                        } else {
+                            T::elevated()
+                        })
+                        .border_1()
+                        .border_color(if social.stealth_active {
+                            T::warn()
+                        } else {
+                            T::border()
+                        })
+                        .hover(|s| s.bg(T::hover()))
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(if social.stealth_active {
+                            T::warn()
+                        } else {
+                            T::text_sec()
+                        })
+                        .cursor_pointer()
+                        .child(if social.stealth_active {
+                            "🕶 STEALTH ON"
+                        } else {
+                            "● ONLINE"
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.backend.toggle_stealth_mode();
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .font_family("Consolas")
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(T::text())
+                        .child(clock_str),
+                )
+                .child(
+                    div()
+                        .id("bs-exit-desktop")
+                        .px(px(11.0))
+                        .py(px(4.5))
+                        .rounded(px(999.0))
+                        .bg(T::elevated())
+                        .border_1()
+                        .border_color(T::border_strong())
+                        .hover(|s| s.bg(T::hover()).border_color(T::accent()))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(T::text())
+                        .cursor_pointer()
+                        .child("⤡ Desktop")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_big_screen(false, cx);
+                        })),
+                ),
+        );
+
+    // ===================== 2. PANORAMIC APEX GLASS HERO STAGE =====================
+    let sim_name = active_sim
+        .map(|s| s.name.clone())
+        .unwrap_or_else(|| "iRacing".into());
+    let sim_ffb = active_sim
+        .map(|s| s.ffb_summary.clone())
+        .unwrap_or_default();
+    let sim_slot_num = active_sim.map(|s| s.default_slot).unwrap_or(1);
+    let sim_slot_lbl = slot_index_to_label(sim_slot_num);
+    let sim_apps_str = active_sim
+        .map(|s| s.companion_apps.join(" · "))
+        .unwrap_or_default();
+    let sim_installed = active_sim.map(|s| s.installed).unwrap_or(false);
+    let sim_to_launch = active_sim.cloned();
+
+    let hero_stage = div()
+        .flex_1()
+        .min_h(px(280.0))
+        .rounded(px(22.0))
+        .bg(T::surface())
+        .border_1()
+        .border_color(sim_glow_border)
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        // Specular top rim highlight
+        .child(div().w_full().h(px(2.0)).bg(sim_accent))
+        .child(
+            div()
+                .flex_1()
+                .p(px(28.0))
+                .bg(sim_glow_bg)
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(28.0))
+                // Left Hero Info & Giant CTAs
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .px(px(10.0))
+                                        .py(px(3.5))
+                                        .rounded(px(999.0))
+                                        .bg(T::elevated())
+                                        .border_1()
+                                        .border_color(T::border_strong())
+                                        .font_family("Consolas")
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(sim_accent)
+                                        .child(format!("BOUND DD2 SLOT: {sim_slot_lbl}")),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(10.0))
+                                        .py(px(3.5))
+                                        .rounded(px(999.0))
+                                        .bg(if sim_installed { T::ok_bg() } else { T::warn_bg() })
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(if sim_installed { T::ok() } else { T::warn() })
+                                        .child(if sim_installed {
+                                            "● STEAM INSTALLED"
+                                        } else {
+                                            "○ NOT DETECTED"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(10.0))
+                                        .py(px(3.5))
+                                        .rounded(px(999.0))
+                                        .bg(if ready { T::ok_bg() } else { T::warn_bg() })
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(if ready { T::ok() } else { T::warn() })
+                                        .child(if ready {
+                                            "✓ READY TO RACE".into()
+                                        } else {
+                                            format!("▲ {total_drifts} DRIFTS ({stopped_req} APP STOPPED)")
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(48.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(T::text())
+                                .child(sim_name.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(14.0))
+                                .text_color(T::text_sec())
+                                .child(format!("{sim_ffb}  ·  Stack: {sim_apps_str}")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(12.0))
+                                .pt(px(8.0))
+                                // Primary Launch Pill
+                                .child(
+                                    div()
+                                        .id("bs-hero-launch")
+                                        .px(px(24.0))
+                                        .py(px(13.0))
+                                        .rounded(px(999.0))
+                                        .bg(if ig_pct > 0 { T::ok() } else { T::accent_cta() })
+                                        .hover(|s| s.bg(T::accent()))
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(0x06090F))
+                                        .cursor_pointer()
+                                        .child(if ig_pct > 0 {
+                                            format!("▶ IGNITION {ig_pct}% — HOLD THROTTLE…")
+                                        } else {
+                                            format!("▶ LAUNCH {} (OR HOLD THROTTLE)", sim_name.to_uppercase())
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(ref s) = sim_to_launch {
+                                                this.backend.launch_sim_entry(s);
+                                                cx.notify();
+                                            }
+                                        })),
+                                )
+                                // Handbrake Fixes Pill
+                                .child(
+                                    div()
+                                        .id("bs-hero-fixes")
+                                        .px(px(20.0))
+                                        .py(px(13.0))
+                                        .rounded(px(999.0))
+                                        .bg(if ready { T::elevated() } else { T::warn_bg() })
+                                        .border_1()
+                                        .border_color(if ready { T::border_strong() } else { T::warn() })
+                                        .hover(|s| s.bg(T::hover()))
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if ready { T::text() } else { T::warn() })
+                                        .cursor_pointer()
+                                        .child(if ready {
+                                            "⚡ Pitwall Fixes & Apps (Pull HBP)".into()
+                                        } else {
+                                            format!("⚡ Fix {total_drifts} Issue(s) · Pull Handbrake")
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.bs_drawer_open = !this.bs_drawer_open;
+                                            cx.notify();
+                                        })),
+                                )
+                                // Pitwall HUD Armed Toggle
+                                .child(
+                                    div()
+                                        .id("bs-hero-hud")
+                                        .px(px(16.0))
+                                        .py(px(13.0))
+                                        .rounded(px(999.0))
+                                        .bg(if hud_open { T::accent_bg() } else { T::elevated() })
+                                        .border_1()
+                                        .border_color(if hud_open { T::accent() } else { T::border_strong() })
+                                        .hover(|s| s.bg(T::hover()))
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if hud_open { T::accent() } else { T::text_sec() })
+                                        .cursor_pointer()
+                                        .child(if hud_open {
+                                            "◰ Pitwall HUD: ACTIVE"
+                                        } else {
+                                            "◰ Pitwall HUD: OFF (0% CPU in game)"
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_sound_overlay(cx);
+                                        })),
+                                ),
+                        ),
+                )
+                // Right Liquid Ignition & Live Driving-Rig Telemetry Pod
+                .child(
+                    div()
+                        .w(px(330.0))
+                        .p(px(18.0))
+                        .rounded(px(18.0))
+                        .bg(T::well())
+                        .border_1()
+                        .border_color(T::border_strong())
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(T::text_sec())
+                                        .child("THROTTLE IGNITION & RIG LIVE"),
+                                )
+                                .child(
+                                    div()
+                                        .font_family("Consolas")
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(if waiting_neutral { T::warn() } else { T::ok() })
+                                        .child(if waiting_neutral {
+                                            "RELEASE PEDALS"
+                                        } else if ig_pct > 0 {
+                                            "IGNITING"
+                                        } else {
+                                            "● ARMED"
+                                        }),
+                                ),
+                        )
+                        // Liquid Ignition Progress Bar
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .justify_between()
+                                        .font_family("Consolas")
+                                        .text_size(px(11.5))
+                                        .child(div().text_color(T::text_sec()).child("Launch Ignition (Hold Gas >70%)"))
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(if ig_pct > 0 { T::ok() } else { T::accent() })
+                                                .child(format!("{ig_pct}%")),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(10.0))
+                                        .rounded(px(999.0))
+                                        .bg(T::elevated())
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(relative((ig_pct as f32 / 100.0).max(0.03)))
+                                                .rounded(px(999.0))
+                                                .bg(if ig_pct > 75 { T::ok() } else { T::accent() }),
+                                        ),
+                                ),
+                        )
+                        // Live Axis Bars (Steer, Gas, Brake, Clutch, Handbrake)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .font_family("Consolas")
+                                .text_size(px(11.0))
+                                .child(rig_mini_bar(
+                                    "STEER",
+                                    &format!("{:+.1}°", hw.steer_deg),
+                                    ((hw.steer_deg + 90.0) / 180.0).clamp(0.0, 1.0),
+                                    T::accent(),
+                                ))
+                                .child(rig_mini_bar(
+                                    "GAS",
+                                    &format!("{:.0}%", hw.throttle_pct),
+                                    (hw.throttle_pct / 100.0).clamp(0.0, 1.0),
+                                    T::ok(),
+                                ))
+                                .child(rig_mini_bar(
+                                    "BRAKE",
+                                    &format!("{:.0}%", hw.brake_pct),
+                                    (hw.brake_pct / 100.0).clamp(0.0, 1.0),
+                                    T::err(),
+                                ))
+                                .child(rig_mini_bar(
+                                    "CLUTCH",
+                                    &format!("{:.0}%", hw.clutch_pct),
+                                    (hw.clutch_pct / 100.0).clamp(0.0, 1.0),
+                                    T::cyan(),
+                                ))
+                                .child(rig_mini_bar(
+                                    "HBP",
+                                    &format!("{:.0}%", hw.moza_hb_out * 100.0),
+                                    hw.moza_hb_out.clamp(0.0, 1.0),
+                                    T::warn(),
+                                )),
+                        )
+                        .when_some(shell.rig_visual.last_input_hint.clone(), |d, hint| {
+                            d.child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(3.5))
+                                    .rounded(px(6.0))
+                                    .bg(T::accent_bg())
+                                    .font_family("Consolas")
+                                    .text_size(px(10.0))
+                                    .text_color(T::accent())
+                                    .child(format!("Last Rig Input: {hint}")),
+                            )
+                        }),
+                ),
+        );
+
+    // ===================== 3. BOTTOM 2-ROW DOCK (SIMS OR PITWALL SERVICE DECK) =====================
+    let row_header = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .id("bs-row-sims")
+                        .px(px(12.0))
+                        .py(px(4.0))
+                        .rounded(px(999.0))
+                        .bg(if shell.bs_row_idx == 0 { T::accent_bg() } else { T::surface() })
+                        .border_1()
+                        .border_color(if shell.bs_row_idx == 0 { T::accent() } else { T::border() })
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(if shell.bs_row_idx == 0 { T::accent() } else { T::text_sec() })
+                        .cursor_pointer()
+                        .child("ROW 1 · RACING SIMS (6)")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.bs_row_idx = 0;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .id("bs-row-pitwall")
+                        .px(px(12.0))
+                        .py(px(4.0))
+                        .rounded(px(999.0))
+                        .bg(if shell.bs_row_idx == 1 { T::accent_bg() } else { T::surface() })
+                        .border_1()
+                        .border_color(if shell.bs_row_idx == 1 { T::accent() } else { T::border() })
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(if shell.bs_row_idx == 1 { T::accent() } else { T::text_sec() })
+                        .cursor_pointer()
+                        .child("ROW 2 · PITWALL APPS, DD2 SLOTS & STEAM/DISCORD")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.bs_row_idx = 1;
+                            cx.notify();
+                        })),
+                ),
+        )
+        .child(
+            div()
+                .font_family("Consolas")
+                .text_size(px(10.5))
+                .text_color(T::muted())
+                .child("MOZA SGP SHIFTER ▲▼ TO SWITCH ROW"),
+        );
+
+    let dock_content = if shell.bs_row_idx == 0 {
+        let mut sim_row = div().flex().gap(px(10.0));
+        for (idx, sim) in sims.iter().enumerate() {
+            let selected = idx == sim_idx;
+            let accent = rgb(sim.accent_hex);
+            let slot_s = slot_index_to_label(sim.default_slot);
+            sim_row = sim_row.child(
+                div()
+                    .id(SharedString::from(format!("bs-sim-card-{idx}")))
+                    .flex_1()
+                    .min_w_0()
+                    .p(px(14.0))
+                    .rounded(px(16.0))
+                    .bg(if selected { T::elevated() } else { T::surface() })
+                    .border_1()
+                    .border_color(if selected { accent } else { T::border() })
+                    .hover(|s| s.bg(T::hover()))
+                    .cursor_pointer()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(div().w_full().h(px(3.0)).rounded(px(2.0)).bg(accent))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .font_family("Consolas")
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(accent)
+                                    .child(sim.short_name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(8.0))
+                                    .h(px(8.0))
+                                    .rounded_full()
+                                    .bg(if sim.installed { T::ok() } else { T::muted() }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(T::text())
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(sim.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .font_family("Consolas")
+                            .text_size(px(10.0))
+                            .text_color(T::text_sec())
+                            .child(format!("Slot {slot_s}")),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.bs_sim_idx = idx;
+                        cx.notify();
+                    })),
+            );
+        }
+        sim_row
+    } else {
+        // Row 2: Pitwall Service Lane (Fix All + DD2 Slots + Steam/Discord Status + Companion Apps)
+        let mut slot_btns = div().flex().gap(px(5.0));
+        for s_idx in 1u8..=6 {
+            let lbl = slot_index_to_label(s_idx);
+            let active = f.setup_index == s_idx;
+            slot_btns = slot_btns.child(
+                div()
+                    .id(SharedString::from(format!("bs-slot-{s_idx}")))
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(8.0))
+                    .bg(if active { T::accent_cta() } else { T::well() })
+                    .border_1()
+                    .border_color(if active { T::accent() } else { T::border() })
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(if active { rgb(0x06090F) } else { T::text() })
+                    .cursor_pointer()
+                    .child(lbl)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.backend.request_fanatec_select_slot(s_idx);
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let mut steam_btns = div().flex().gap(px(4.0));
+        for &st in SteamStatus::all() {
+            let active = social.steam_status == st;
+            steam_btns = steam_btns.child(
+                div()
+                    .id(SharedString::from(format!("bs-steam-{:?}", st)))
+                    .px(px(9.0))
+                    .py(px(5.0))
+                    .rounded(px(7.0))
+                    .bg(if active { T::accent_cta() } else { T::well() })
+                    .border_1()
+                    .border_color(if active { T::accent() } else { T::border() })
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if active { rgb(0x06090F) } else { T::text_sec() })
+                    .cursor_pointer()
+                    .child(st.label())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.backend.set_steam_status(st);
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let mut disc_btns = div().flex().gap(px(4.0));
+        for &st in DiscordStatus::all() {
+            let active = social.discord_status == st;
+            disc_btns = disc_btns.child(
+                div()
+                    .id(SharedString::from(format!("bs-disc-{:?}", st)))
+                    .px(px(9.0))
+                    .py(px(5.0))
+                    .rounded(px(7.0))
+                    .bg(if active { T::accent_cta() } else { T::well() })
+                    .border_1()
+                    .border_color(if active { T::accent() } else { T::border() })
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if active { rgb(0x06090F) } else { T::text_sec() })
+                    .cursor_pointer()
+                    .child(st.label())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.backend.set_discord_status(st);
+                        cx.notify();
+                    })),
+            );
+        }
+
+        div()
+            .flex()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .id("bs-row2-fixall")
+                    .w(px(230.0))
+                    .p(px(14.0))
+                    .rounded(px(16.0))
+                    .bg(if ready { T::surface() } else { T::warn_bg() })
+                    .border_1()
+                    .border_color(if ready { T::border() } else { T::warn() })
+                    .cursor_pointer()
+                    .flex()
+                    .flex_col()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(if ready { T::ok() } else { T::warn() })
+                            .child(format!("⚡ FIX ALL ({total_drifts})")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(T::text_sec())
+                            .child("Start missing apps & sync profiles"),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.run_fix_all();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .p(px(14.0))
+                    .rounded(px(16.0))
+                    .bg(T::surface())
+                    .border_1()
+                    .border_color(T::border())
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(T::text())
+                            .child("◎ Fanatec DD2 Active Slot"),
+                    )
+                    .child(slot_btns),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .p(px(14.0))
+                    .rounded(px(16.0))
+                    .bg(T::surface())
+                    .border_1()
+                    .border_color(T::border())
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(T::text())
+                            .child("Steam Status"),
+                    )
+                    .child(steam_btns),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .p(px(14.0))
+                    .rounded(px(16.0))
+                    .bg(T::surface())
+                    .border_1()
+                    .border_color(T::border())
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(T::text())
+                            .child("Discord Status"),
+                    )
+                    .child(disc_btns),
+            )
+    };
+
+    // ===================== 4. HANDBRAKE PITWALL FIXES & APPS DRAWER =====================
+    let mut drawer_apps = div().flex().flex_wrap().gap(px(8.0));
+    for (idx, app) in snap.system.apps.iter().enumerate() {
+        let app_clone = app.clone();
+        let is_run = app.running;
+        drawer_apps = drawer_apps.child(
+            div()
+                .id(SharedString::from(format!("bs-drw-app-{idx}")))
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(px(10.0))
+                .bg(if is_run { T::ok_bg() } else { T::warn_bg() })
+                .border_1()
+                .border_color(if is_run { T::ok() } else { T::warn() })
+                .hover(|s| s.bg(T::hover()))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .text_size(px(11.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(T::text())
+                .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(if is_run { T::ok() } else { T::warn() }))
+                .child(app.name.clone())
+                .child(
+                    div()
+                        .font_family("Consolas")
+                        .text_size(px(10.5))
+                        .text_color(if is_run { T::accent() } else { T::ok() })
+                        .child(if is_run { "↻ Restart" } else { "▶ Launch" }),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let res = if app_clone.running {
+                        system_health::restart_app_minimized(&app_clone)
+                    } else {
+                        system_health::launch_app_minimized(
+                            &app_clone.launch_path,
+                            &app_clone.launch_args,
+                            &app_clone.kill_match,
+                        )
+                    };
+                    match res {
+                        Ok(m) => this.backend.set_toast(m),
+                        Err(e) => this.backend.set_toast(e),
+                    }
+                    this.backend.force_refresh_slow();
+                    cx.notify();
+                })),
+        );
+    }
+
+    let handbrake_drawer = div()
+        .p(px(16.0))
+        .rounded(px(18.0))
+        .bg(T::elevated())
+        .border_1()
+        .border_color(T::accent())
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(2.5))
+                                .rounded(px(999.0))
+                                .bg(T::warn_bg())
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(T::warn())
+                                .child("MOZA HBP HANDBRAKE DRAWER"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(T::text())
+                                .child("Pitwall Quick Fixes, Companion Apps & Stealth Privacy"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("bs-drw-fixall")
+                                .px(px(14.0))
+                                .py(px(6.0))
+                                .rounded(px(999.0))
+                                .bg(T::accent_cta())
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(0x06090F))
+                                .cursor_pointer()
+                                .child(format!("⚡ FIX ALL ({total_drifts})"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.run_fix_all();
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("bs-drw-close")
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .rounded(px(999.0))
+                                .bg(T::surface())
+                                .border_1()
+                                .border_color(T::border_strong())
+                                .text_size(px(11.0))
+                                .text_color(T::text())
+                                .cursor_pointer()
+                                .child("Brake / Close")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.bs_drawer_open = false;
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+        )
+        .child(drawer_apps);
+
+    // ===================== 5. RECOMMENDED RIG CONTROLLER FOOTER LEGEND =====================
+    let footer_legend = div()
+        .px(px(14.0))
+        .py(px(8.0))
+        .rounded(px(999.0))
+        .bg(T::surface())
+        .border_1()
+        .border_color(T::border())
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .font_family("Consolas")
+        .text_size(px(10.5))
+        .text_color(T::text_sec())
+        .child("◄► STEER (±20°): Select Sim   ·   HOLD GAS (>70%): Launch   ·   BRAKE: Back")
+        .child("HBP HANDBRAKE: Pitwall Fixes   ·   SGP ▲▼: Row   ·   PADDLES: DD2 Slot   ·   CLUTCH: HUD");
+
+    // Outer full-bleed Apex Glass canvas with Surround-safe centered cockpit container
+    div()
+        .size_full()
+        .bg(T::bg())
+        .p(px(28.0))
+        .flex()
+        .flex_col()
+        .items_center()
+        .child(
+            div()
+                .w_full()
+                .max_w(px(2560.0))
+                .flex_1()
+                .flex()
+                .flex_col()
+                .justify_between()
+                .gap(px(18.0))
+                .child(top_bar)
+                .child(hero_stage)
+                .when(shell.bs_drawer_open, |d| d.child(handbrake_drawer))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(row_header)
+                        .child(dock_content),
+                )
+                .child(footer_legend),
+        )
+}
+
+fn rig_mini_bar(label: &str, val_str: &str, frac: f32, color: Rgba) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .child(div().w(px(46.0)).text_color(T::muted()).child(label.to_string()))
+        .child(
+            div()
+                .flex_1()
+                .h(px(6.0))
+                .rounded(px(999.0))
+                .bg(T::elevated())
+                .overflow_hidden()
+                .child(
+                    div()
+                        .h_full()
+                        .w(relative(frac.clamp(0.0, 1.0)))
+                        .rounded(px(999.0))
+                        .bg(color),
+                ),
+        )
+        .child(
+            div()
+                .w(px(44.0))
+                .text_color(color)
+                .child(val_str.to_string()),
+        )
+}

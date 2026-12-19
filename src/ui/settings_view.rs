@@ -1,66 +1,104 @@
-use crate::backend::{autostart, paths, tray};
+use crate::backend::autostart::{self, StartupMode};
+use crate::backend::rig_controller::RigControllerConfig;
+use crate::backend::social_status::{DiscordStatus, SteamStatus};
+use crate::backend::{paths, tray};
 use crate::state::OsdPosition;
-use crate::theme::PitwallTheme as T;
+use crate::theme::{PitwallTheme as T, ThemePreset};
 use crate::ui::app_shell::RigmasterShell;
 use crate::ui::osd_popup;
 use crate::ui::{modular_card, pill_btn, status_pill};
+use gpui_kit::component::Sizable;
+use gpui_kit::component::input::Input;
 use gpui_kit::*;
 
 pub fn render_settings(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) -> Div {
     let sets = shell.backend.settings.read().clone();
     let snap = shell.backend.snapshot.read().clone();
     let autostart_on = autostart::is_autostart_enabled();
-    let reg_cmd = autostart::autostart_command(sets.start_minimized);
+    let reg_cmd = autostart::autostart_command_for_mode(sets.startup_mode);
+
+    let mut startup_mode_pills = div().flex().flex_wrap().gap(px(5.0));
+    for &mode in StartupMode::all() {
+        let active = sets.startup_mode == mode;
+        startup_mode_pills = startup_mode_pills.child(
+            div()
+                .id(SharedString::from(format!("set-smode-{:?}", mode)))
+                .px(px(9.0))
+                .py(px(5.0))
+                .rounded(px(7.0))
+                .bg(if active { T::accent_cta() } else { T::surface() })
+                .border_1()
+                .border_color(if active { T::accent() } else { T::border_strong() })
+                .text_size(px(10.5))
+                .font_weight(FontWeight::BOLD)
+                .text_color(if active { rgb(0x06090F) } else { T::text_sec() })
+                .cursor_pointer()
+                .child(mode.label())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    {
+                        let mut s = this.backend.settings.write();
+                        s.startup_mode = mode;
+                        s.start_minimized = mode == StartupMode::MinimizedToTray;
+                        s.save();
+                    }
+                    if autostart::is_autostart_enabled() {
+                        match autostart::set_autostart_mode(true, mode) {
+                            Ok(m) => this.backend.set_toast(m),
+                            Err(e) => this.backend.set_toast(e),
+                        }
+                    } else {
+                        this.backend.set_toast(format!("Startup mode set to {}", mode.label()));
+                    }
+                    cx.notify();
+                })),
+        );
+    }
 
     let startup_card = modular_card(
-        "Windows Startup & System Tray",
+        "Windows Startup, Autostart Mode & System Tray",
         shell.edit_layout,
         status_pill(autostart_on, "AUTOSTART ON", "MANUAL"),
         div()
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(9.0))
             .child(setting_toggle_row(
                 "set-autostart",
                 "Start Rigmaster with Windows",
-                "Registers HKCU\\...\\CurrentVersion\\Run\\Rigmaster",
+                "Registers HKCU\\...\\CurrentVersion\\Run\\Rigmaster using the startup mode below",
                 autostart_on,
                 cx.listener(move |this, _, _, cx| {
-                    let min = this.backend.settings.read().start_minimized;
-                    match autostart::set_autostart(!autostart_on, min) {
+                    let mode = this.backend.settings.read().startup_mode;
+                    match autostart::set_autostart_mode(!autostart_on, mode) {
                         Ok(m) => this.backend.set_toast(m),
                         Err(e) => this.backend.set_toast(e),
                     }
                     cx.notify();
                 }),
             ))
-            .child(setting_toggle_row(
-                "set-start-min",
-                "Launch minimized to system tray",
-                "Passes --minimized at Windows login so Rigmaster starts quietly in the tray",
-                sets.start_minimized,
-                cx.listener(move |this, _, _, cx| {
-                    let new_min = {
-                        let mut s = this.backend.settings.write();
-                        s.start_minimized = !s.start_minimized;
-                        s.save();
-                        s.start_minimized
-                    };
-                    if autostart::is_autostart_enabled() {
-                        let _ = autostart::set_autostart(true, new_min);
-                    }
-                    this.backend.set_toast(if new_min {
-                        "Autostart will launch minimized to tray (--minimized)"
-                    } else {
-                        "Autostart will open full window"
-                    });
-                    cx.notify();
-                }),
-            ))
+            .child(
+                div()
+                    .p(px(9.0))
+                    .rounded(px(7.0))
+                    .bg(T::elevated())
+                    .border_1()
+                    .border_color(T::border())
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(T::text())
+                            .child("Windows Login Startup Mode (Supports Fullscreen Big Screen)"),
+                    )
+                    .child(startup_mode_pills),
+            )
             .child(setting_toggle_row(
                 "set-close-tray",
                 "Close button (✕) minimizes to tray",
-                "Keeps monitoring & Sound Overlay active in background; exit from tray menu or below",
+                "Keeps monitoring, Watchdog & Pitwall HUD active in background",
                 sets.close_to_tray,
                 cx.listener(|this, _, _, cx| {
                     let mut s = this.backend.settings.write();
@@ -72,7 +110,7 @@ pub fn render_settings(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
             .child(
                 div()
                     .p(px(8.0))
-                    .rounded(px(5.0))
+                    .rounded(px(6.0))
                     .bg(T::well())
                     .border_1()
                     .border_color(T::border())
@@ -80,13 +118,19 @@ pub fn render_settings(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                     .flex_col()
                     .gap(px(2.0))
                     .child(div().text_size(px(10.0)).text_color(T::muted()).child("Windows Run Command"))
-                    .child(div().text_size(px(10.5)).text_color(T::cyan()).child(reg_cmd)),
+                    .child(
+                        div()
+                            .font_family("Consolas")
+                            .text_size(px(10.0))
+                            .text_color(T::cyan())
+                            .child(reg_cmd),
+                    ),
             )
             .child(
                 div()
                     .flex()
                     .gap(px(8.0))
-                    .pt(px(4.0))
+                    .pt(px(2.0))
                     .child(
                         pill_btn("set-hide-tray", "Hide to System Tray Now", false).on_click(|_, _, _| {
                             tray::hide_main_window();
@@ -531,10 +575,378 @@ pub fn render_settings(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
         .clone()
         .unwrap_or_else(|| "Not detected".into());
 
+    // ===================== BRANDING & THEME ENGINE STUDIO CARD =====================
+    let mut theme_pills = div().flex().flex_wrap().gap(px(6.0));
+    for &preset in ThemePreset::all() {
+        let active = sets.brand.preset == preset && sets.brand.custom_accent_hex.is_none();
+        let pal = preset.palette();
+        theme_pills = theme_pills.child(
+            div()
+                .id(SharedString::from(format!("set-theme-{:?}", preset)))
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(8.0))
+                .bg(if active { T::accent_bg() } else { T::elevated() })
+                .border_1()
+                .border_color(if active { T::accent() } else { T::border() })
+                .hover(|s| s.bg(T::hover()))
+                .cursor_pointer()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(div().w(px(9.0)).h(px(9.0)).rounded_full().bg(rgb(pal.accent)))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(if active { T::accent() } else { T::text() })
+                                .child(preset.label()),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(9.5))
+                        .text_color(T::muted())
+                        .child(preset.subtitle()),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let mut b = this.backend.settings.read().brand.clone();
+                    b.preset = preset;
+                    b.custom_accent_hex = None;
+                    b.custom_cta_hex = None;
+                    this.backend.apply_and_save_brand(b);
+                    this.backend.set_toast(format!("Applied theme: {}", preset.label()));
+                    cx.notify();
+                })),
+        );
+    }
+
+    let swatches: [(&str, Option<u32>); 7] = [
+        ("Theme Default", None),
+        ("Taycan Cyan", Some(0x38BDF8)),
+        ("Porsche Orange", Some(0xFF5500)),
+        ("GT7 Gold", Some(0xE5B869)),
+        ("F1 Lime", Some(0xC4F82A)),
+        ("Scuderia Red", Some(0xEF4444)),
+        ("AMR Emerald", Some(0x10B981)),
+    ];
+    let mut swatch_row = div().flex().flex_wrap().items_center().gap(px(5.0));
+    for (idx, (lbl, hex_opt)) in swatches.iter().enumerate() {
+        let active = sets.brand.custom_accent_hex == *hex_opt;
+        let hex_val = *hex_opt;
+        swatch_row = swatch_row.child(
+            div()
+                .id(SharedString::from(format!("set-swatch-{idx}")))
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(999.0))
+                .bg(if active { T::accent_bg() } else { T::well() })
+                .border_1()
+                .border_color(if active { T::accent() } else { T::border() })
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .text_size(px(10.0))
+                .text_color(T::text())
+                .child(
+                    div()
+                        .w(px(8.0))
+                        .h(px(8.0))
+                        .rounded_full()
+                        .bg(rgb(hex_val.unwrap_or_else(|| sets.brand.preset.palette().accent))),
+                )
+                .child(*lbl)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let mut b = this.backend.settings.read().brand.clone();
+                    b.custom_accent_hex = hex_val;
+                    b.custom_cta_hex = hex_val;
+                    this.backend.apply_and_save_brand(b);
+                    cx.notify();
+                })),
+        );
+    }
+
+    let brand_card = modular_card(
+        "White-Label Branding & Live Theme Engine (All 5 v3 Skins + Custom Pack)",
+        shell.edit_layout,
+        div()
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .child(pill_btn("set-theme-export", "Export Theme JSON", false).on_click(cx.listener(
+                |this, _, _, cx| {
+                    match this.backend.export_theme_pack() {
+                        Ok(m) => this.backend.set_toast(m),
+                        Err(e) => this.backend.set_toast(e),
+                    }
+                    cx.notify();
+                },
+            )))
+            .child(pill_btn("set-theme-import", "Import Theme JSON", false).on_click(cx.listener(
+                |this, _, _, cx| {
+                    match this.backend.import_theme_pack() {
+                        Ok(m) => this.backend.set_toast(m),
+                        Err(e) => this.backend.set_toast(e),
+                    }
+                    cx.notify();
+                },
+            ))),
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(9.0))
+            .child(theme_pills)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .w(px(220.0))
+                            .child(Input::new(&shell.brand_name_input).small()),
+                    )
+                    .child(
+                        div()
+                            .w(px(260.0))
+                            .child(Input::new(&shell.brand_tagline_input).small()),
+                    )
+                    .child(pill_btn("set-brand-apply", "✓ Apply Brand Name & Tagline", true).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            let nm = this.brand_name_input.read(cx).value().trim().to_string();
+                            let tg = this.brand_tagline_input.read(cx).value().trim().to_string();
+                            let mut b = this.backend.settings.read().brand.clone();
+                            if !nm.is_empty() {
+                                b.brand_monogram = nm.chars().next().unwrap_or('R').to_uppercase().to_string();
+                                b.brand_name = nm;
+                            }
+                            if !tg.is_empty() {
+                                b.brand_tagline = tg;
+                            }
+                            this.backend.apply_and_save_brand(b);
+                            this.backend.set_toast("Updated custom cockpit branding ✓");
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(swatch_row),
+    );
+
+    // ===================== BIG SCREEN COCKPIT & RECOMMENDED RIG CONTROLLER CARD =====================
+    let rig = &sets.rig_controller;
+    let bigscreen_card = modular_card(
+        "Big Screen Cockpit Mode, Game Watchdog & Recommended Driving Rig Layout",
+        shell.edit_layout,
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                pill_btn("set-rig-rec", "↺ Apply Recommended Rig Layout", false).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        let mut s = this.backend.settings.write();
+                        s.rig_controller = RigControllerConfig::recommended();
+                        s.save();
+                        this.backend.set_toast("Applied Recommended Driving Rig Layout (DD2 + V3 + HBP + SGP)");
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(pill_btn("set-enter-bs", "⤢ Launch Big Screen Now", true).on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.set_big_screen(true, cx);
+                },
+            ))),
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.0))
+                    .child(div().flex_1().child(setting_toggle_row(
+                        "set-bs-topmost",
+                        "Always-On-Top in Big Screen",
+                        "Keeps Big Screen above companion popups until a racing game launches",
+                        sets.bigscreen_always_on_top,
+                        cx.listener(|this, _, _, cx| {
+                            let mut s = this.backend.settings.write();
+                            s.bigscreen_always_on_top = !s.bigscreen_always_on_top;
+                            s.save();
+                            cx.notify();
+                        }),
+                    )))
+                    .child(div().flex_1().child(setting_toggle_row(
+                        "set-bs-pause",
+                        "Auto-Pause on Sim Launch",
+                        "Hides Big Screen & pauses heavy polling (~0% CPU) unless Pitwall HUD is active",
+                        sets.bigscreen_pause_on_game,
+                        cx.listener(|this, _, _, cx| {
+                            let mut s = this.backend.settings.write();
+                            s.bigscreen_pause_on_game = !s.bigscreen_pause_on_game;
+                            s.save();
+                            cx.notify();
+                        }),
+                    ))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .child(rig_map_chip("DD2 Wheel Steer (±20°)", "Browse Sims L/R", rig.use_wheel_steer, "set-rm-steer", cx.listener(|this, _, _, cx| {
+                        let mut s = this.backend.settings.write(); s.rig_controller.use_wheel_steer = !s.rig_controller.use_wheel_steer; s.save(); cx.notify();
+                    })))
+                    .child(rig_map_chip("V3 Throttle Hold (>70%)", "Launch Selected Sim", rig.use_throttle_launch, "set-rm-gas", cx.listener(|this, _, _, cx| {
+                        let mut s = this.backend.settings.write(); s.rig_controller.use_throttle_launch = !s.rig_controller.use_throttle_launch; s.save(); cx.notify();
+                    })))
+                    .child(rig_map_chip("V3 Brake (>35%)", "Back / Cancel", rig.use_brake_back, "set-rm-brk", cx.listener(|this, _, _, cx| {
+                        let mut s = this.backend.settings.write(); s.rig_controller.use_brake_back = !s.rig_controller.use_brake_back; s.save(); cx.notify();
+                    })))
+                    .child(rig_map_chip("Moza HBP Handbrake (>55%)", "Pitwall Fixes Drawer / Fix All", rig.use_handbrake_drawer, "set-rm-hb", cx.listener(|this, _, _, cx| {
+                        let mut s = this.backend.settings.write(); s.rig_controller.use_handbrake_drawer = !s.rig_controller.use_handbrake_drawer; s.save(); cx.notify();
+                    })))
+                    .child(rig_map_chip("Moza SGP Shifter (▲▼)", "Switch Row (Sims ↔ Pitwall)", rig.use_shifter_rows, "set-rm-sgp", cx.listener(|this, _, _, cx| {
+                        let mut s = this.backend.settings.write(); s.rig_controller.use_shifter_rows = !s.rig_controller.use_shifter_rows; s.save(); cx.notify();
+                    })))
+                    .child(rig_map_chip("V3 Clutch (>55%)", "Toggle Pitwall HUD", rig.use_clutch_hud, "set-rm-clu", cx.listener(|this, _, _, cx| {
+                        let mut s = this.backend.settings.write(); s.rig_controller.use_clutch_hud = !s.rig_controller.use_clutch_hud; s.save(); cx.notify();
+                    })))
+                    .child(rig_map_chip("PBME Paddles (B5 / B6)", "Cycle DD2 Slot S_1..S_5", rig.enabled, "set-rm-all", cx.listener(|this, _, _, cx| {
+                        let mut s = this.backend.settings.write(); s.rig_controller.enabled = !s.rig_controller.enabled; s.save(); cx.notify();
+                    }))),
+            ),
+    );
+
+    // ===================== STEAM & DISCORD STATUS CONTROL CARD =====================
+    let social = &snap.social;
+    let mut steam_row = div().flex().gap(px(5.0));
+    for &st in SteamStatus::all() {
+        let active = social.steam_status == st;
+        steam_row = steam_row.child(
+            pill_btn(SharedString::from(format!("set-steam-{:?}", st)), st.label(), active).on_click(
+                cx.listener(move |this, _, _, cx| {
+                    this.backend.set_steam_status(st);
+                    cx.notify();
+                }),
+            ),
+        );
+    }
+    let mut discord_row = div().flex().gap(px(5.0));
+    for &st in DiscordStatus::all() {
+        let active = social.discord_status == st;
+        discord_row = discord_row.child(
+            pill_btn(SharedString::from(format!("set-disc-{:?}", st)), st.label(), active).on_click(
+                cx.listener(move |this, _, _, cx| {
+                    this.backend.set_discord_status(st);
+                    cx.notify();
+                }),
+            ),
+        );
+    }
+
+    let social_card = modular_card(
+        "Steam & Discord Presence Control (Go Offline / Stealth Race Mode)",
+        shell.edit_layout,
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(status_pill(
+                !social.stealth_active,
+                &format!("Steam: {} · Discord: {}", social.steam_status.label(), social.discord_status.label()),
+                "STEALTH RACE MODE",
+            ))
+            .child(
+                pill_btn(
+                    "set-stealth-toggle",
+                    if social.stealth_active {
+                        "● Go Online (Restore Both)"
+                    } else {
+                        "🕶 Go Stealth (Steam Invisible + Discord Offline)"
+                    },
+                    true,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.backend.toggle_stealth_mode();
+                    cx.notify();
+                })),
+            ),
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .p(px(9.0))
+                            .rounded(px(7.0))
+                            .bg(T::elevated())
+                            .border_1()
+                            .border_color(T::border())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(div().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).child("Steam Friends & Chat Status"))
+                                    .child(div().text_size(px(9.5)).text_color(T::muted()).child("Uses native steam://friends/status/<mode>")),
+                            )
+                            .child(steam_row),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .p(px(9.0))
+                            .rounded(px(7.0))
+                            .bg(T::elevated())
+                            .border_1()
+                            .border_color(T::border())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(div().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).child("Discord Status & Availability"))
+                                    .child(div().text_size(px(9.5)).text_color(T::muted()).child("Offline closes cleanly; Online launches minimized")),
+                            )
+                            .child(discord_row),
+                    ),
+            )
+            .child(setting_toggle_row(
+                "set-auto-stealth",
+                "Auto-Stealth when launching a racing sim",
+                "Automatically switches Steam → Invisible & Discord → Offline while racing, and restores Online on exit",
+                sets.auto_stealth_on_game,
+                cx.listener(|this, _, _, cx| {
+                    let mut s = this.backend.settings.write();
+                    s.auto_stealth_on_game = !s.auto_stealth_on_game;
+                    s.save();
+                    cx.notify();
+                }),
+            )),
+    );
+
     let paths_card = modular_card(
         "Detected Paths, Storage & Diagnostics",
         shell.edit_layout,
-        div().text_size(px(10.5)).text_color(T::muted()).child("v2.12.1 · Rust GPUI"),
+        div().text_size(px(10.5)).text_color(T::muted()).child("v3.0.0 · Apex Glass Rust GPUI"),
         div()
             .flex()
             .flex_col()
@@ -589,8 +1001,47 @@ pub fn render_settings(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                 .child(div().flex_1().child(startup_card))
                 .child(div().flex_1().child(overlay_card)),
         )
+        .child(brand_card)
+        .child(bigscreen_card)
+        .child(social_card)
         .child(osd_card)
         .child(paths_card)
+}
+
+fn rig_map_chip(
+    control: &str,
+    action: &str,
+    enabled: bool,
+    id: &'static str,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px(px(9.0))
+        .py(px(6.0))
+        .rounded(px(7.0))
+        .bg(if enabled { T::accent_bg() } else { T::well() })
+        .border_1()
+        .border_color(if enabled { T::accent() } else { T::border() })
+        .cursor_pointer()
+        .flex()
+        .flex_col()
+        .gap(px(1.5))
+        .child(
+            div()
+                .font_family("Consolas")
+                .text_size(px(10.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(if enabled { T::accent() } else { T::muted() })
+                .child(format!("{} {control}", if enabled { "✓" } else { "○" })),
+        )
+        .child(
+            div()
+                .text_size(px(10.0))
+                .text_color(T::text_sec())
+                .child(action.to_string()),
+        )
+        .on_click(on_click)
 }
 
 fn setting_toggle_row(

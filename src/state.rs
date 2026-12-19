@@ -2,19 +2,25 @@ use crate::backend::{
     app_installer::{self, InstallerSnapshot},
     audio_meter::AudioMeterSnapshot,
     audio_sonar::SonarStatus,
+    autostart::StartupMode,
     config_timeline::ConfigTimelineSnapshot,
+    game_watchdog::{GameWatchdogSnapshot, SimGameEntry},
     hardware_inputs::{FanatecWriteCmd, HardwareTelemetrySnapshot, MozaHandbrakeConfig, WheelMouseConfig},
     headset_battery::HeadsetBatterySnapshot,
     marvin_ffb::MarvinComplianceSnapshot,
     nvidia_surround::DisplayComplianceReport,
     osd_watcher::OsdNotification,
     paths,
+    rig_controller::RigControllerConfig,
     simhub::SimHubComplianceSnapshot,
+    social_status::{self, DiscordStatus, SocialStatusSnapshot, SteamStatus},
     system_health::SystemHealthSnapshot,
 };
+use crate::theme::BrandThemeConfig;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ActiveWorkspace {
@@ -259,6 +265,18 @@ pub struct PersistedSettings {
     pub overlay: OverlaySettings,
     #[serde(default)]
     pub osd: OsdSettings,
+    #[serde(default)]
+    pub brand: BrandThemeConfig,
+    #[serde(default)]
+    pub rig_controller: RigControllerConfig,
+    #[serde(default)]
+    pub startup_mode: StartupMode,
+    #[serde(default = "default_true")]
+    pub bigscreen_always_on_top: bool,
+    #[serde(default = "default_true")]
+    pub bigscreen_pause_on_game: bool,
+    #[serde(default)]
+    pub auto_stealth_on_game: bool,
     pub cockpit_cards_visible: Vec<String>,
     #[serde(default = "default_true")]
     pub start_minimized: bool,
@@ -276,6 +294,12 @@ impl Default for PersistedSettings {
             wheel_mouse: WheelMouseConfig::default(),
             overlay: OverlaySettings::default(),
             osd: OsdSettings::default(),
+            brand: BrandThemeConfig::default(),
+            rig_controller: RigControllerConfig::recommended(),
+            startup_mode: StartupMode::MinimizedToTray,
+            bigscreen_always_on_top: true,
+            bigscreen_pause_on_game: true,
+            auto_stealth_on_game: false,
             cockpit_cards_visible: vec![
                 "health".into(),
                 "surround".into(),
@@ -318,6 +342,8 @@ pub struct SharedSnapshot {
     pub timeline: ConfigTimelineSnapshot,
     pub marvin: MarvinComplianceSnapshot,
     pub simhub: SimHubComplianceSnapshot,
+    pub social: SocialStatusSnapshot,
+    pub watchdog: GameWatchdogSnapshot,
     pub last_toast: Option<String>,
 }
 
@@ -348,18 +374,27 @@ pub struct AppBackend {
     pub reset_tested_btns_flag: Arc<RwLock<bool>>,
     pub fanatec_write_queue: Arc<RwLock<Vec<FanatecWriteCmd>>>,
     pub mouse_learn_target: Arc<RwLock<Option<u8>>>, // 1 = Left Click, 2 = Right Click
+    pub hud_open_flag: Arc<AtomicBool>,
+    pub game_paused_flag: Arc<AtomicBool>,
+    pub pending_launch_sim: Arc<RwLock<Option<String>>>,
 }
 
 impl AppBackend {
     pub fn start() -> Self {
         let mut loaded = PersistedSettings::load();
+        crate::theme::apply_brand_theme(&loaded.brand);
         if !loaded.autostart_initialized {
-            let _ = crate::backend::autostart::set_autostart(true, loaded.start_minimized);
+            let _ = crate::backend::autostart::set_autostart_mode(true, loaded.startup_mode);
             loaded.autostart_initialized = true;
             loaded.save();
         }
         let settings = Arc::new(RwLock::new(loaded));
-        let snapshot = Arc::new(RwLock::new(SharedSnapshot::default()));
+        let mut init_snap = SharedSnapshot::default();
+        init_snap.watchdog.sims = crate::backend::game_watchdog::build_sim_library();
+        if let Some(st) = social_status::detect_steam_status_hint() {
+            init_snap.social.steam_status = st;
+        }
+        let snapshot = Arc::new(RwLock::new(init_snap));
         let osd_state = Arc::new(RwLock::new(OsdState::default()));
         let installer = Arc::new(RwLock::new(InstallerSnapshot::default()));
         let audio_device_request = Arc::new(RwLock::new(None));
@@ -367,6 +402,9 @@ impl AppBackend {
         let reset_tested_btns_flag = Arc::new(RwLock::new(false));
         let fanatec_write_queue = Arc::new(RwLock::new(Vec::<FanatecWriteCmd>::new()));
         let mouse_learn_target = Arc::new(RwLock::new(None));
+        let hud_open_flag = Arc::new(AtomicBool::new(false));
+        let game_paused_flag = Arc::new(AtomicBool::new(false));
+        let pending_launch_sim = Arc::new(RwLock::new(None));
 
         let backend = Self {
             snapshot: snapshot.clone(),
@@ -378,6 +416,9 @@ impl AppBackend {
             reset_tested_btns_flag: reset_tested_btns_flag.clone(),
             fanatec_write_queue: fanatec_write_queue.clone(),
             mouse_learn_target: mouse_learn_target.clone(),
+            hud_open_flag: hud_open_flag.clone(),
+            game_paused_flag: game_paused_flag.clone(),
+            pending_launch_sim: pending_launch_sim.clone(),
         };
 
         // Initial background catalog scan for Apps & Installer
@@ -399,6 +440,8 @@ impl AppBackend {
             let reset_btns = reset_tested_btns_flag.clone();
             let f_writes = fanatec_write_queue.clone();
             let learn_tgt = mouse_learn_target.clone();
+            let paused_flg = game_paused_flag.clone();
+            let hud_flg = hud_open_flag.clone();
             std::thread::spawn(move || {
                 #[cfg(windows)]
                 let mut meter = {
@@ -420,6 +463,12 @@ impl AppBackend {
                 }
 
                 loop {
+                    // When a racing sim is running AND Pitwall HUD is closed, sleep gently to guarantee ~0% CPU/GPU impact
+                    if paused_flg.load(Ordering::Relaxed) && !hud_flg.load(Ordering::Relaxed) {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                        continue;
+                    }
+
                     #[cfg(windows)]
                     {
                         if let Some(req) = dev_req.write().take() {
@@ -740,6 +789,55 @@ impl AppBackend {
             });
         }
 
+        // Game-Aware Always-On-Top & Auto-Pause Watchdog thread (2.0s lightweight PID scan)
+        {
+            let snap = snapshot.clone();
+            let sets = settings.clone();
+            let hud_flg = hud_open_flag.clone();
+            let paused_flg = game_paused_flag.clone();
+            let launch_req = pending_launch_sim.clone();
+            std::thread::spawn(move || {
+                let mut wd = crate::backend::game_watchdog::GameWatchdog::new();
+                let mut was_running = false;
+                loop {
+                    if let Some(sim_name) = launch_req.write().take() {
+                        wd.notify_launching(sim_name);
+                    }
+                    let hud_open = hud_flg.load(Ordering::Relaxed);
+                    let wd_snap = wd.poll(hud_open);
+                    let pause_enabled = sets.read().bigscreen_pause_on_game;
+                    let is_paused = pause_enabled && wd_snap.phase.is_paused();
+                    paused_flg.store(is_paused, Ordering::Relaxed);
+
+                    let now_running = wd_snap.phase.is_game_running();
+                    if now_running && !was_running {
+                        // Optional Auto-Stealth when a sim launches
+                        if sets.read().auto_stealth_on_game {
+                            let _ = social_status::set_steam_status(SteamStatus::Invisible);
+                            let _ = social_status::set_discord_status(DiscordStatus::Offline);
+                            let mut w = snap.write();
+                            w.social.steam_status = SteamStatus::Invisible;
+                            w.social.discord_status = DiscordStatus::Offline;
+                            w.social.stealth_active = true;
+                        }
+                    } else if !now_running && was_running {
+                        if sets.read().auto_stealth_on_game {
+                            let _ = social_status::set_steam_status(SteamStatus::Online);
+                            let _ = social_status::set_discord_status(DiscordStatus::Online);
+                            let mut w = snap.write();
+                            w.social.steam_status = SteamStatus::Online;
+                            w.social.discord_status = DiscordStatus::Online;
+                            w.social.stealth_active = false;
+                        }
+                    }
+                    was_running = now_running;
+
+                    snap.write().watchdog = wd_snap;
+                    std::thread::sleep(std::time::Duration::from_millis(if now_running { 2500 } else { 1500 }));
+                }
+            });
+        }
+
         // Dedicated 100ms Windows Core Audio volume & device switch OSD watcher
         #[cfg(windows)]
         {
@@ -816,6 +914,94 @@ impl AppBackend {
         }) {
             Ok(msg) => self.set_toast(msg),
             Err(err) => self.set_toast(err),
+        }
+    }
+
+    pub fn apply_and_save_brand(&self, brand: BrandThemeConfig) {
+        crate::theme::apply_brand_theme(&brand);
+        let mut s = self.settings.write();
+        s.brand = brand;
+        s.save();
+    }
+
+    pub fn export_theme_pack(&self) -> Result<String, String> {
+        let cfg = self.settings.read().brand.clone();
+        let path = paths::app_data_dir().join("rigmaster-theme-pack.json");
+        let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+        std::fs::write(&path, json).map_err(|e| e.to_string())?;
+        Ok(format!("Exported theme pack → {}", path.display()))
+    }
+
+    pub fn import_theme_pack(&self) -> Result<String, String> {
+        let path = paths::app_data_dir().join("rigmaster-theme-pack.json");
+        let text = std::fs::read_to_string(&path)
+            .map_err(|_| format!("Place theme JSON at {} first", path.display()))?;
+        let cfg: BrandThemeConfig = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        let name = cfg.brand_name.clone();
+        self.apply_and_save_brand(cfg);
+        Ok(format!("Imported theme pack ({name}) ✓"))
+    }
+
+    pub fn set_steam_status(&self, status: SteamStatus) {
+        match social_status::set_steam_status(status) {
+            Ok(msg) => {
+                let mut w = self.snapshot.write();
+                w.social.steam_status = status;
+                w.social.stealth_active =
+                    w.social.steam_status == SteamStatus::Invisible && w.social.discord_status == DiscordStatus::Offline;
+                w.social.last_action = Some(msg.clone());
+                w.last_toast = Some(msg);
+            }
+            Err(e) => self.set_toast(e),
+        }
+    }
+
+    pub fn set_discord_status(&self, status: DiscordStatus) {
+        match social_status::set_discord_status(status) {
+            Ok(msg) => {
+                let mut w = self.snapshot.write();
+                w.social.discord_status = status;
+                w.social.stealth_active =
+                    w.social.steam_status == SteamStatus::Invisible && w.social.discord_status == DiscordStatus::Offline;
+                w.social.last_action = Some(msg.clone());
+                w.last_toast = Some(msg);
+            }
+            Err(e) => self.set_toast(e),
+        }
+    }
+
+    pub fn toggle_stealth_mode(&self) {
+        let enable = !self.snapshot.read().social.stealth_active;
+        if enable {
+            let _ = social_status::set_steam_status(SteamStatus::Invisible);
+            let _ = social_status::set_discord_status(DiscordStatus::Offline);
+            let mut w = self.snapshot.write();
+            w.social.steam_status = SteamStatus::Invisible;
+            w.social.discord_status = DiscordStatus::Offline;
+            w.social.stealth_active = true;
+            w.last_toast = Some("Stealth Race Mode ON · Steam Invisible + Discord Offline".into());
+        } else {
+            let _ = social_status::set_steam_status(SteamStatus::Online);
+            let _ = social_status::set_discord_status(DiscordStatus::Online);
+            let mut w = self.snapshot.write();
+            w.social.steam_status = SteamStatus::Online;
+            w.social.discord_status = DiscordStatus::Online;
+            w.social.stealth_active = false;
+            w.last_toast = Some("Stealth Race Mode OFF · Steam & Discord Online".into());
+        }
+    }
+
+    pub fn launch_sim_entry(&self, sim: &SimGameEntry) {
+        // Switch Fanatec DD2 to the sim's bound slot first
+        if (1..=6).contains(&sim.default_slot) {
+            self.request_fanatec_select_slot(sim.default_slot);
+        }
+        // Notify watchdog immediately so Big Screen drops topmost & suspends HID before sim starts
+        *self.pending_launch_sim.write() = Some(sim.name.clone());
+        crate::backend::tray::set_main_window_topmost(false);
+        match crate::backend::game_watchdog::launch_sim_game(sim) {
+            Ok(msg) => self.set_toast(msg),
+            Err(e) => self.set_toast(e),
         }
     }
 

@@ -65,15 +65,18 @@ impl Render for SoundOverlayView {
         let hw = snap.hardware;
         let disp = snap.displays;
         let sys = snap.system;
-        let overlay = self.backend.settings.read().overlay.clone();
+        let (overlay, brand_name) = {
+            let s = self.backend.settings.read();
+            (s.overlay.clone(), s.brand.brand_name.clone())
+        };
 
         let op = overlay.opacity.clamp(0.15, 1.0);
-        // Base glass surface alphas; `.opacity(op)` on the root element scales the entire
-        // overlay uniformly — backgrounds, borders, text, icons, LED meters, and buttons!
-        let bg = rgba(0x0E0D0CEB);
-        let card_bg = rgba(0x181716D6);
-        let header_bg = rgba(0x161514F2);
-        let sub_bg = rgba(0x121110D6);
+        // Base glass surface alphas tied to the active theme palette; `.opacity(op)` scales the entire overlay uniformly!
+        let pal = crate::theme::current_palette();
+        let bg = rgba((pal.bg << 8) | 0xEB);
+        let card_bg = rgba((pal.surface << 8) | 0xD8);
+        let header_bg = rgba((pal.elevated << 8) | 0xF2);
+        let sub_bg = rgba((pal.rail << 8) | 0xD8);
 
         let devices = meter.devices.clone();
         let cur_idx = devices
@@ -920,7 +923,7 @@ impl Render for SoundOverlayView {
                                     .text_size(px(11.0))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(T::text())
-                                    .child("RIGMASTER PITWALL HUD"),
+                                    .child(format!("{brand_name} PITWALL HUD")),
                             )
                             .child(
                                 div()
