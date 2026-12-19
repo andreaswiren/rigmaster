@@ -305,17 +305,35 @@ pub fn render_displays(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
         .cloned()
         .unwrap_or_default();
 
-    // Deduplicate to top 8 distinct (width, height, max_hz) or key refresh variants for clean pills
-    let mut mode_pills_data: Vec<nvidia_surround::SupportedDisplayMode> = Vec::new();
-    for m in &sel_modes {
-        let same_res_count = mode_pills_data
-            .iter()
-            .filter(|x| x.width == m.width && x.height == m.height)
-            .count();
-        if same_res_count < 2 && mode_pills_data.len() < 8 {
-            mode_pills_data.push(m.clone());
-        }
-    }
+    // Separate unique hardware-supported Resolutions from hardware-validated Refresh Rates (Hz)
+    let distinct_res = nvidia_surround::distinct_resolutions(&sel_modes);
+    let sel_is_portrait = sel_disp
+        .as_ref()
+        .map(|d| d.orientation_deg % 360 == 90 || d.orientation_deg % 360 == 270)
+        .unwrap_or(false);
+    let supported_hz: Vec<u32> = sel_disp
+        .as_ref()
+        .map(|d| {
+            nvidia_surround::supported_refresh_rates_for_resolution(
+                &sel_modes,
+                d.width,
+                d.height,
+                d.orientation_deg,
+            )
+        })
+        .unwrap_or_default();
+    let mode_validation = sel_disp
+        .as_ref()
+        .map(|d| {
+            nvidia_surround::validate_display_mode(
+                &sel_modes,
+                d.width,
+                d.height,
+                d.refresh_hz,
+                d.orientation_deg,
+            )
+        })
+        .unwrap_or(Ok(()));
 
     let mut step_pills = div().flex().items_center().gap(px(3.0));
     for st in [1i32, 10, 50, 100] {
@@ -363,19 +381,22 @@ pub fn render_displays(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
         );
     }
 
-    let mut res_mode_pills = div().flex().flex_wrap().items_center().gap(px(4.0));
-    for (m_idx, m) in mode_pills_data.iter().enumerate() {
+    // Dedicated Resolution pills (unique resolutions only — refresh rate chosen separately below)
+    let mut res_pills = div().flex().flex_wrap().items_center().gap(px(4.0));
+    for (r_idx, &(raw_w, raw_h)) in distinct_res.iter().take(10).enumerate() {
+        let (disp_w, disp_h) = if sel_is_portrait {
+            (raw_h, raw_w)
+        } else {
+            (raw_w, raw_h)
+        };
         let is_cur = sel_disp
             .as_ref()
-            .map(|d| d.width == m.width && d.height == m.height && d.refresh_hz == m.refresh_hz)
+            .map(|d| d.width == disp_w && d.height == disp_h)
             .unwrap_or(false);
-        let mw = m.width;
-        let mh = m.height;
-        let mhz = m.refresh_hz;
-        res_mode_pills = res_mode_pills.child(
+        res_pills = res_pills.child(
             pill_btn(
-                SharedString::from(format!("disp-mode-{m_idx}")),
-                format!("{mw}×{mh} @ {mhz}Hz"),
+                SharedString::from(format!("disp-res-{r_idx}")),
+                format!("{disp_w}×{disp_h}"),
                 is_cur,
             )
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -383,20 +404,129 @@ pub fn render_displays(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                 let idx = this
                     .selected_display_idx
                     .min(this.display_draft.len().saturating_sub(1));
+                let dev_name = this
+                    .display_draft
+                    .get(idx)
+                    .map(|d| d.device_name.clone())
+                    .unwrap_or_default();
+                let cached_modes = this
+                    .display_modes_cache
+                    .get(&dev_name)
+                    .cloned()
+                    .unwrap_or_default();
                 if let Some(d) = this.display_draft.get_mut(idx) {
-                    d.width = mw;
-                    d.height = mh;
-                    d.refresh_hz = mhz;
+                    let prev_hz = d.refresh_hz;
+                    d.width = disp_w;
+                    d.height = disp_h;
+                    // Validate current refresh rate against what this screen actually supports at the new resolution
+                    let msg = if let Some(valid_hz) =
+                        nvidia_surround::pick_best_refresh_for_resolution(
+                            &cached_modes,
+                            disp_w,
+                            disp_h,
+                            prev_hz,
+                            d.orientation_deg,
+                        )
+                    {
+                        d.refresh_hz = valid_hz;
+                        if valid_hz == prev_hz {
+                            format!(
+                                "Staged D{} → {disp_w}×{disp_h} (kept validated {valid_hz} Hz ✓)",
+                                idx + 1
+                            )
+                        } else {
+                            format!(
+                                "Staged D{} → {disp_w}×{disp_h} (frequency auto-adjusted {prev_hz} Hz → {valid_hz} Hz — max supported)",
+                                idx + 1
+                            )
+                        }
+                    } else {
+                        format!("Staged D{} → {disp_w}×{disp_h}", idx + 1)
+                    };
                     this.display_draft_dirty = true;
-                    this.backend.set_toast(format!(
-                        "Staged D{} → {mw}×{mh} @ {mhz}Hz — click Apply Live to commit",
-                        idx + 1
-                    ));
+                    this.backend.set_toast(msg);
                 }
                 cx.notify();
             })),
         );
     }
+
+    // Dedicated Frequency (Refresh Rate) pills — strictly filtered to what the screen supports at the selected resolution!
+    let mut hz_pills = div().flex().flex_wrap().items_center().gap(px(4.0));
+    if supported_hz.is_empty() {
+        hz_pills = hz_pills.child(
+            div()
+                .font_family("Consolas")
+                .text_size(px(10.0))
+                .text_color(T::muted())
+                .child("No hardware refresh modes reported for this resolution"),
+        );
+    } else {
+        for (h_idx, &hz) in supported_hz.iter().enumerate() {
+            let is_cur = sel_disp.as_ref().map(|d| d.refresh_hz == hz).unwrap_or(false);
+            hz_pills = hz_pills.child(
+                pill_btn(
+                    SharedString::from(format!("disp-hz-{h_idx}")),
+                    format!("{hz} Hz"),
+                    is_cur,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.ensure_display_draft();
+                    let idx = this
+                        .selected_display_idx
+                        .min(this.display_draft.len().saturating_sub(1));
+                    if let Some(d) = this.display_draft.get_mut(idx) {
+                        d.refresh_hz = hz;
+                        this.display_draft_dirty = true;
+                        this.backend.set_toast(format!(
+                            "Staged D{} frequency → {hz} Hz (validated for {}×{} ✓) — click Apply Live",
+                            idx + 1,
+                            d.width,
+                            d.height
+                        ));
+                    }
+                    cx.notify();
+                })),
+            );
+        }
+    }
+
+    let hz_validation_badge = match &mode_validation {
+        Ok(()) => {
+            let res_txt = sel_disp
+                .as_ref()
+                .map(|d| format!("{}×{}", d.width, d.height))
+                .unwrap_or_default();
+            div()
+                .px(px(7.0))
+                .py(px(2.0))
+                .rounded(px(999.0))
+                .bg(T::ok_bg())
+                .border_1()
+                .border_color(T::ok())
+                .font_family("Consolas")
+                .text_size(px(9.5))
+                .font_weight(FontWeight::BOLD)
+                .text_color(T::ok())
+                .child(format!(
+                    "✓ Verified for {res_txt} ({} rate{})",
+                    supported_hz.len(),
+                    if supported_hz.len() == 1 { "" } else { "s" }
+                ))
+        }
+        Err(err) => div()
+            .px(px(7.0))
+            .py(px(2.0))
+            .rounded(px(999.0))
+            .bg(T::warn_bg())
+            .border_1()
+            .border_color(T::warn())
+            .font_family("Consolas")
+            .text_size(px(9.5))
+            .font_weight(FontWeight::BOLD)
+            .text_color(T::warn())
+            .child(format!("⚠ {err}")),
+    };
 
     let layout_controls = div()
         .flex()
@@ -761,7 +891,24 @@ pub fn render_displays(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                                 ),
                         ),
                 )
-                // Supported Resolutions & Apply/Save Bar
+                // Row B2: Dedicated Resolution Selector (hardware-reported resolutions only)
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .w(px(74.0))
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(T::text_sec())
+                                .child("Resolution:"),
+                        )
+                        .child(res_pills),
+                )
+                // Row B3: Separate Hardware-Validated Refresh Rate (Frequency) Selector + Apply/Save Actions
                 .child(
                     div()
                         .flex()
@@ -774,14 +921,17 @@ pub fn render_displays(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                                 .flex()
                                 .flex_wrap()
                                 .items_center()
-                                .gap(px(5.0))
+                                .gap(px(6.0))
                                 .child(
                                     div()
+                                        .w(px(74.0))
                                         .text_size(px(10.0))
-                                        .text_color(T::muted())
-                                        .child("Resolution:"),
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(T::text_sec())
+                                        .child("Frequency:"),
                                 )
-                                .child(res_mode_pills),
+                                .child(hz_pills)
+                                .child(hz_validation_badge),
                         )
                         .child(
                             div()
@@ -804,6 +954,27 @@ pub fn render_displays(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                                     pill_btn("disp-draft-save", "💾 Save to Config", false).on_click(
                                         cx.listener(|this, _, _, cx| {
                                             this.ensure_display_draft();
+                                            for d in &this.display_draft {
+                                                let modes = this
+                                                    .display_modes_cache
+                                                    .get(&d.device_name)
+                                                    .cloned()
+                                                    .unwrap_or_default();
+                                                if let Err(err) = nvidia_surround::validate_display_mode(
+                                                    &modes,
+                                                    d.width,
+                                                    d.height,
+                                                    d.refresh_hz,
+                                                    d.orientation_deg,
+                                                ) {
+                                                    this.backend.set_toast(format!(
+                                                        "Cannot save — {}: {err}",
+                                                        short_dev(&d.device_name)
+                                                    ));
+                                                    cx.notify();
+                                                    return;
+                                                }
+                                            }
                                             let locked = this.backend.settings.read().displays_locked;
                                             let surround = this.display_draft.iter().any(|d| d.is_surround_span);
                                             match nvidia_surround::save_layout_as_profile(

@@ -385,14 +385,38 @@ pub fn build_compliance_report(active_profile_name: Option<&str>) -> DisplayComp
                     ));
                 }
 
-                let hz_ok = live.refresh_hz == exp.refresh_hz;
+                let modes = enumerate_supported_modes(&live.device_name);
+                let mode_validation = validate_display_mode(
+                    &modes,
+                    exp.width,
+                    exp.height,
+                    exp.refresh_hz,
+                    exp.orientation_deg,
+                );
+                let hz_ok = live.refresh_hz == exp.refresh_hz && mode_validation.is_ok();
+                let supported_rates = supported_refresh_rates_for_resolution(
+                    &modes,
+                    live.width,
+                    live.height,
+                    live.orientation_deg,
+                );
+                let actual_hz_label = if let Some(&max_hz) = supported_rates.first() {
+                    format!("{} Hz (panel max {} Hz)", live.refresh_hz, max_hz)
+                } else {
+                    format!("{} Hz", live.refresh_hz)
+                };
                 checks.push(ComplianceCheckRow {
                     label: format!("{tag} Refresh Rate"),
-                    expected: format!("{} Hz", exp.refresh_hz),
-                    actual: format!("{} Hz", live.refresh_hz),
+                    expected: match &mode_validation {
+                        Ok(()) => format!("{} Hz", exp.refresh_hz),
+                        Err(_) => format!("{} Hz (⚠ unsupported by panel)", exp.refresh_hz),
+                    },
+                    actual: actual_hz_label,
                     passed: hz_ok,
                 });
-                if !hz_ok {
+                if let Err(err) = &mode_validation {
+                    issues.push(format!("{}: {err}", short_dev(&live.device_name)));
+                } else if live.refresh_hz != exp.refresh_hz {
                     issues.push(format!(
                         "{}: refresh {} Hz (expected {} Hz)",
                         live.device_name, live.refresh_hz, exp.refresh_hz
@@ -550,6 +574,101 @@ pub fn enumerate_supported_modes(device_name: &str) -> Vec<SupportedDisplayMode>
             .then(b.refresh_hz.cmp(&a.refresh_hz))
     });
     modes
+}
+
+/// Normalizes `(width, height)` for display mode lookups so portrait-rotated displays (`90°`/`270°`)
+/// still match the monitor's native landscape driver modes reported by `EnumDisplaySettingsExW`.
+fn matches_mode_dimensions(mode: &SupportedDisplayMode, width: u32, height: u32, orientation_deg: u32) -> bool {
+    if mode.width == width && mode.height == height {
+        return true;
+    }
+    let is_portrait = orientation_deg % 360 == 90 || orientation_deg % 360 == 270;
+    is_portrait && mode.width == height && mode.height == width
+}
+
+/// Extracts unique hardware-supported `(width, height)` resolutions (sorted highest pixel area first)
+/// without mixing refresh rates into the resolution selector.
+pub fn distinct_resolutions(modes: &[SupportedDisplayMode]) -> Vec<(u32, u32)> {
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for m in modes {
+        let pair = (m.width, m.height);
+        if !out.contains(&pair) {
+            out.push(pair);
+        }
+    }
+    out.sort_by(|a, b| (b.0 as u64 * b.1 as u64).cmp(&(a.0 as u64 * a.1 as u64)));
+    out
+}
+
+/// Returns ONLY the exact refresh rates (Hz) that the display actually reports as supported
+/// for the given `(width, height)` and orientation, sorted highest Hz first.
+pub fn supported_refresh_rates_for_resolution(
+    modes: &[SupportedDisplayMode],
+    width: u32,
+    height: u32,
+    orientation_deg: u32,
+) -> Vec<u32> {
+    let mut rates: Vec<u32> = modes
+        .iter()
+        .filter(|m| matches_mode_dimensions(m, width, height, orientation_deg))
+        .map(|m| m.refresh_hz)
+        .collect();
+    rates.sort_by(|a, b| b.cmp(a));
+    rates.dedup();
+    rates
+}
+
+/// Picks the best valid refresh rate when switching resolutions:
+/// - Keeps `desired_hz` if the new resolution supports it
+/// - Otherwise selects the highest supported rate `<= desired_hz`, or the highest supported rate overall.
+pub fn pick_best_refresh_for_resolution(
+    modes: &[SupportedDisplayMode],
+    width: u32,
+    height: u32,
+    desired_hz: u32,
+    orientation_deg: u32,
+) -> Option<u32> {
+    let rates = supported_refresh_rates_for_resolution(modes, width, height, orientation_deg);
+    if rates.contains(&desired_hz) {
+        return Some(desired_hz);
+    }
+    rates
+        .iter()
+        .copied()
+        .find(|&hz| hz <= desired_hz)
+        .or_else(|| rates.first().copied())
+}
+
+/// Validates that `(width, height, refresh_hz)` is genuinely supported by the display's hardware modes.
+/// If `modes` is empty (e.g. disconnected/headless virtual device), returns `Ok(())`.
+pub fn validate_display_mode(
+    modes: &[SupportedDisplayMode],
+    width: u32,
+    height: u32,
+    refresh_hz: u32,
+    orientation_deg: u32,
+) -> Result<(), String> {
+    if modes.is_empty() {
+        return Ok(());
+    }
+    let rates = supported_refresh_rates_for_resolution(modes, width, height, orientation_deg);
+    if rates.is_empty() {
+        return Err(format!(
+            "Resolution {width}×{height} is not supported by this display"
+        ));
+    }
+    if rates.contains(&refresh_hz) {
+        Ok(())
+    } else {
+        let supported_list = rates
+            .iter()
+            .map(|r| format!("{r}Hz"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Err(format!(
+            "{width}×{height} @ {refresh_hz}Hz is not supported by this display (supported: {supported_list})"
+        ))
+    }
 }
 
 /// Rotates a display cleanly to `0°`, `90°`, `180°`, or `270°`, swapping pixel `width` and `height`
@@ -735,6 +854,20 @@ pub fn apply_display_layout(displays: &[DisplayInfo]) -> Result<String, String> 
         };
         use windows::core::PCWSTR;
 
+        // Pre-validate every display's (resolution, refresh_hz) against what the screen actually supports
+        for disp in displays {
+            let modes = enumerate_supported_modes(&disp.device_name);
+            if let Err(msg) = validate_display_mode(
+                &modes,
+                disp.width,
+                disp.height,
+                disp.refresh_hz,
+                disp.orientation_deg,
+            ) {
+                return Err(format!("{}: {msg}", short_dev(&disp.device_name)));
+            }
+        }
+
         let mut applied = 0usize;
         for disp in displays {
             let dev_w: Vec<u16> = disp.device_name.encode_utf16().chain(Some(0)).collect();
@@ -867,5 +1000,46 @@ mod tests {
         snap_displays_horizontal(&mut ds);
         assert_eq!(ds[0].x, 0);
         assert_eq!(ds[1].x, 3440);
+    }
+
+    #[test]
+    fn test_separate_resolution_and_validated_frequency() {
+        let modes = vec![
+            SupportedDisplayMode { width: 3440, height: 1440, refresh_hz: 240 },
+            SupportedDisplayMode { width: 3440, height: 1440, refresh_hz: 144 },
+            SupportedDisplayMode { width: 3440, height: 1440, refresh_hz: 60 },
+            SupportedDisplayMode { width: 2560, height: 1440, refresh_hz: 144 },
+            SupportedDisplayMode { width: 2560, height: 1440, refresh_hz: 120 },
+            SupportedDisplayMode { width: 1920, height: 1080, refresh_hz: 60 },
+        ];
+
+        let res = distinct_resolutions(&modes);
+        assert_eq!(res, vec![(3440, 1440), (2560, 1440), (1920, 1080)]);
+
+        // Exact rates for 3440x1440 landscape AND portrait (1440x3440 @ 90°)
+        assert_eq!(
+            supported_refresh_rates_for_resolution(&modes, 3440, 1440, 0),
+            vec![240, 144, 60]
+        );
+        assert_eq!(
+            supported_refresh_rates_for_resolution(&modes, 1440, 3440, 90),
+            vec![240, 144, 60]
+        );
+
+        // Validation accepts supported pairs and rejects unsupported frequency for a resolution
+        assert!(validate_display_mode(&modes, 3440, 1440, 240, 0).is_ok());
+        assert!(validate_display_mode(&modes, 2560, 1440, 240, 0).is_err());
+        assert!(validate_display_mode(&modes, 5120, 2160, 60, 0).is_err());
+
+        // Switching resolution from 3440x1440@240Hz -> 2560x1440 clamps cleanly to 144Hz
+        assert_eq!(
+            pick_best_refresh_for_resolution(&modes, 2560, 1440, 240, 0),
+            Some(144)
+        );
+        // Switching resolution from 3440x1440@144Hz -> 2560x1440 keeps 144Hz
+        assert_eq!(
+            pick_best_refresh_for_resolution(&modes, 2560, 1440, 144, 0),
+            Some(144)
+        );
     }
 }
