@@ -8,6 +8,7 @@ use crate::backend::{
     game_watchdog::{GameWatchdogSnapshot, SimGameEntry},
     hardware_inputs::{FanatecWriteCmd, HardwareTelemetrySnapshot, MozaHandbrakeConfig, WheelMouseConfig},
     headset_battery::HeadsetBatterySnapshot,
+    iracing_quickrace::{GameProfilesConfig, QuickRaceStatus},
     marvin_ffb::MarvinComplianceSnapshot,
     nvidia_surround::DisplayComplianceReport,
     osd_watcher::OsdNotification,
@@ -309,6 +310,8 @@ pub struct PersistedSettings {
     #[serde(default)]
     pub fov: FovRigConfig,
     #[serde(default)]
+    pub game_profiles: GameProfilesConfig,
+    #[serde(default)]
     pub startup_mode: StartupMode,
     #[serde(default = "default_true")]
     pub bigscreen_always_on_top: bool,
@@ -337,6 +340,7 @@ impl Default for PersistedSettings {
             brand: BrandThemeConfig::default(),
             rig_controller: RigControllerConfig::recommended(),
             fov: FovRigConfig::default(),
+            game_profiles: GameProfilesConfig::default(),
             startup_mode: StartupMode::MinimizedToTray,
             bigscreen_always_on_top: true,
             bigscreen_pause_on_game: true,
@@ -421,6 +425,11 @@ pub struct AppBackend {
     /// Remembers headset_online state when user manually overrides to speakers/headset,
     /// so auto-routing won't fight manual choice until headset power toggles.
     pub sonar_override_state: Arc<RwLock<Option<bool>>>,
+    /// Live Quick AI Race worker status & cancel flag
+    pub quick_race_status: Arc<RwLock<QuickRaceStatus>>,
+    pub quick_race_cancel: Arc<AtomicBool>,
+    /// User-dismissed flag for current launcher session (clears automatically when launcher closes)
+    pub launcher_overlay_dismissed: Arc<AtomicBool>,
 }
 
 impl AppBackend {
@@ -450,6 +459,9 @@ impl AppBackend {
         let game_paused_flag = Arc::new(AtomicBool::new(false));
         let pending_launch_sim = Arc::new(RwLock::new(None));
         let sonar_override_state: Arc<RwLock<Option<bool>>> = Arc::new(RwLock::new(None));
+        let quick_race_status = Arc::new(RwLock::new(QuickRaceStatus::default()));
+        let quick_race_cancel = Arc::new(AtomicBool::new(false));
+        let launcher_overlay_dismissed = Arc::new(AtomicBool::new(false));
 
         let backend = Self {
             snapshot: snapshot.clone(),
@@ -465,6 +477,9 @@ impl AppBackend {
             game_paused_flag: game_paused_flag.clone(),
             pending_launch_sim: pending_launch_sim.clone(),
             sonar_override_state: sonar_override_state.clone(),
+            quick_race_status: quick_race_status.clone(),
+            quick_race_cancel: quick_race_cancel.clone(),
+            launcher_overlay_dismissed: launcher_overlay_dismissed.clone(),
         };
 
         // Initial background catalog scan for Apps & Installer
@@ -1224,17 +1239,58 @@ impl AppBackend {
     }
 
     pub fn launch_sim_entry(&self, sim: &SimGameEntry) {
-        // Switch Fanatec DD2 to the sim's bound slot first
-        if (1..=6).contains(&sim.default_slot) {
-            self.request_fanatec_select_slot(sim.default_slot);
+        // Respect Game Profile bound DD2 Setup & custom native launcher path
+        let (slot_num, custom_launcher) = {
+            let s = self.settings.read();
+            if let Some(p) = s.game_profiles.get(&sim.id) {
+                (p.default_dd2_slot, p.custom_launcher_path.clone())
+            } else {
+                (sim.default_slot, sim.native_launcher_exe.clone())
+            }
+        };
+        if (1..=6).contains(&slot_num) {
+            self.request_fanatec_select_slot(slot_num);
         }
+        // Reset dismissal so the Game Launcher Overlay appears cleanly for the new launcher session
+        self.launcher_overlay_dismissed.store(false, Ordering::Relaxed);
         // Notify watchdog immediately so Big Screen drops topmost & suspends HID before sim starts
         *self.pending_launch_sim.write() = Some(sim.name.clone());
         crate::backend::tray::set_main_window_topmost(false);
-        match crate::backend::game_watchdog::launch_sim_game(sim) {
+        match crate::backend::game_watchdog::launch_sim_game(sim, custom_launcher.as_deref()) {
             Ok(msg) => self.set_toast(msg),
             Err(e) => self.set_toast(e),
         }
+    }
+
+    pub fn trigger_quick_ai_race(&self, sim_id: &str, source: Option<&str>) {
+        let profile = {
+            let s = self.settings.read();
+            s.game_profiles
+                .get(sim_id)
+                .cloned()
+                .unwrap_or_else(|| {
+                    crate::backend::iracing_quickrace::GameProfileConfig::default_for(sim_id)
+                })
+        };
+        if let Some(src) = source {
+            self.set_toast(format!("Quick AI Race triggered ({src})…"));
+        }
+        crate::backend::iracing_quickrace::trigger_iracing_quick_ai_race(
+            profile,
+            self.quick_race_status.clone(),
+            self.quick_race_cancel.clone(),
+        );
+    }
+
+    pub fn cancel_quick_ai_race(&self) {
+        self.quick_race_cancel.store(true, Ordering::Relaxed);
+        let mut st = self.quick_race_status.write();
+        st.running = false;
+        st.message = "Quick AI Race cancelled".into();
+    }
+
+    pub fn dismiss_launcher_overlay(&self) {
+        self.launcher_overlay_dismissed.store(true, Ordering::Relaxed);
     }
 
     pub fn set_toast(&self, msg: impl Into<String>) {

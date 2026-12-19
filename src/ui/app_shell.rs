@@ -1,5 +1,7 @@
 use crate::backend::{
-    autostart, config_timeline, marvin_ffb, nvidia_surround,
+    autostart, config_timeline,
+    iracing_quickrace::{QuickRaceBindEvent, QuickRaceBindingWatcher, scan_iracing_ai_presets},
+    marvin_ffb, nvidia_surround,
     rig_controller::{
         BigScreenMinimizeAction, BigScreenToggleEvent, BigScreenToggleWatcher,
         RigControllerEngine, RigControllerVisualState, RigNavAction, vk_name,
@@ -8,6 +10,7 @@ use crate::backend::{
 };
 use crate::state::{ActiveWorkspace, AppBackend, OsdPosition};
 use crate::theme::PitwallTheme as T;
+use crate::ui::launcher_overlay::GameLauncherOverlayView;
 use crate::ui::osd_popup::OsdPopupView;
 use crate::ui::sound_overlay::SoundOverlayView;
 use crate::ui::{
@@ -55,6 +58,12 @@ pub struct RigmasterShell {
     pub rig_engine: RigControllerEngine,
     pub rig_visual: RigControllerVisualState,
     pub bs_toggle_watcher: BigScreenToggleWatcher,
+    pub qr_watcher: QuickRaceBindingWatcher,
+    pub selected_game_profile: String,
+    pub cached_iracing_ai_presets: Vec<String>,
+    pub launcher_overlay_window: Option<AnyWindowHandle>,
+    pub launcher_overlay_opening: bool,
+    pub launcher_overlay_manual_preview: bool,
     last_watchdog_running: bool,
     overlay_window: Option<AnyWindowHandle>,
     osd_window: Option<AnyWindowHandle>,
@@ -189,6 +198,12 @@ impl RigmasterShell {
             rig_engine: RigControllerEngine::new(),
             rig_visual: RigControllerVisualState::default(),
             bs_toggle_watcher: BigScreenToggleWatcher::new(),
+            qr_watcher: QuickRaceBindingWatcher::new(),
+            selected_game_profile: "iracing".into(),
+            cached_iracing_ai_presets: scan_iracing_ai_presets(),
+            launcher_overlay_window: None,
+            launcher_overlay_opening: false,
+            launcher_overlay_manual_preview: false,
             last_watchdog_running: false,
             overlay_window: None,
             osd_window: None,
@@ -253,23 +268,81 @@ impl RigmasterShell {
     }
 
     fn pump_watchdog_and_rig(&mut self, cx: &mut Context<Self>) {
-        let (wd_running, hw, sims_len, active_slot) = {
+        let (wd_running, active_launcher_sim, hw, sims_len, active_slot) = {
             let snap = self.backend.snapshot.read();
             (
                 snap.watchdog.phase.is_game_running(),
+                snap.watchdog.active_launcher_sim.clone(),
                 snap.hardware.clone(),
                 snap.watchdog.sims.len(),
                 snap.hardware.fanatec.setup_index.clamp(1, 6),
             )
         };
-        let (bs_topmost, pause_on_game, rig_cfg) = {
+        let (bs_topmost, pause_on_game, rig_cfg, game_profiles) = {
             let s = self.backend.settings.read();
             (
                 s.bigscreen_always_on_top,
                 s.bigscreen_pause_on_game,
                 s.rig_controller.clone(),
+                s.game_profiles.clone(),
             )
         };
+
+        // Sync compact floating Game Launcher Overlay automatically when iRacing UI (or preview) is active
+        self.sync_launcher_overlay(active_launcher_sim.as_deref(), cx);
+
+        // Quick Race Button / Hotkey Binding Learn Mode & Live Trigger inside active Game Launcher
+        let qr_sim_active = if self.launcher_overlay_manual_preview {
+            Some(self.selected_game_profile.as_str())
+        } else {
+            active_launcher_sim.as_deref()
+        };
+        match self.qr_watcher.poll(&hw, &game_profiles, qr_sim_active) {
+            QuickRaceBindEvent::None => {}
+            QuickRaceBindEvent::BoundHid { sim_id, binding } => {
+                let lbl = binding.short_label();
+                {
+                    let mut s = self.backend.settings.write();
+                    if let Some(p) = s.game_profiles.get_mut(&sim_id) {
+                        p.quick_race_hid = Some(binding);
+                    }
+                    s.save();
+                }
+                self.backend
+                    .set_toast(format!("Bound {sim_id} Quick AI Race button → {lbl}"));
+                cx.notify();
+            }
+            QuickRaceBindEvent::BoundKey { sim_id, vk } => {
+                let kn = vk_name(vk);
+                {
+                    let mut s = self.backend.settings.write();
+                    if let Some(p) = s.game_profiles.get_mut(&sim_id) {
+                        p.quick_race_vk = Some(vk);
+                    }
+                    s.save();
+                }
+                self.backend
+                    .set_toast(format!("Bound {sim_id} Quick AI Race hotkey → {kn}"));
+                cx.notify();
+            }
+            QuickRaceBindEvent::LearnTimedOut => {
+                self.backend
+                    .set_toast("Quick Race button bind timed out");
+                cx.notify();
+            }
+            QuickRaceBindEvent::LearnCancelled => {
+                self.backend.set_toast("Quick Race button bind cancelled");
+                cx.notify();
+            }
+            QuickRaceBindEvent::TriggerQuickRace {
+                sim_id,
+                source_label,
+            } => {
+                self.backend
+                    .trigger_quick_ai_race(&sim_id, Some(&source_label));
+                cx.notify();
+            }
+        }
 
         // Game-Aware Always-On-Top & Pause transitions
         if wd_running && !self.last_watchdog_running {
@@ -392,6 +465,89 @@ impl RigmasterShell {
                 RigNavAction::TogglePitwallHud => {
                     self.toggle_sound_overlay(cx);
                 }
+            }
+        }
+    }
+
+    pub fn toggle_launcher_overlay_preview(&mut self, cx: &mut Context<Self>) {
+        if self.launcher_overlay_manual_preview || self.launcher_overlay_window.is_some() {
+            self.launcher_overlay_manual_preview = false;
+            if let Some(handle) = self.launcher_overlay_window.take() {
+                let _ = handle.update(cx, |_, window, _| {
+                    window.remove_window();
+                });
+            }
+            self.backend.set_toast("Game Launcher Overlay closed");
+        } else {
+            self.launcher_overlay_manual_preview = true;
+            self.backend
+                .launcher_overlay_dismissed
+                .store(false, Ordering::Relaxed);
+            self.backend.set_toast("Opened Game Launcher Overlay preview");
+        }
+        cx.notify();
+    }
+
+    pub fn sync_launcher_overlay(
+        &mut self,
+        active_launcher_sim: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if active_launcher_sim.is_none() && !self.launcher_overlay_manual_preview {
+            self.backend
+                .launcher_overlay_dismissed
+                .store(false, Ordering::Relaxed);
+        }
+
+        let dismissed = self
+            .backend
+            .launcher_overlay_dismissed
+            .load(Ordering::Relaxed);
+
+        let want_sim: Option<String> = if self.launcher_overlay_manual_preview && !dismissed {
+            Some(self.selected_game_profile.clone())
+        } else if let Some(sim_id) = active_launcher_sim {
+            let enabled = self
+                .backend
+                .settings
+                .read()
+                .game_profiles
+                .get(sim_id)
+                .map(|p| p.show_launcher_overlay)
+                .unwrap_or(false);
+            if enabled && !dismissed {
+                Some(sim_id.to_string())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(sim_id) = want_sim {
+            if self.launcher_overlay_window.is_none() && !self.launcher_overlay_opening {
+                self.launcher_overlay_opening = true;
+                let backend = self.backend.clone();
+                let task = GameLauncherOverlayView::open_window(backend, sim_id, cx);
+                cx.spawn(async move |this, cx| {
+                    let res = task.await;
+                    let _ = this.update(cx, |shell, _| {
+                        shell.launcher_overlay_opening = false;
+                        if let Ok(handle) = res {
+                            shell.launcher_overlay_window = Some(handle);
+                        }
+                    });
+                })
+                .detach();
+            }
+        } else {
+            if dismissed {
+                self.launcher_overlay_manual_preview = false;
+            }
+            if let Some(handle) = self.launcher_overlay_window.take() {
+                let _ = handle.update(cx, |_, window, _| {
+                    window.remove_window();
+                });
             }
         }
     }

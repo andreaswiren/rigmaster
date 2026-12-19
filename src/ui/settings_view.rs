@@ -1,4 +1,9 @@
 use crate::backend::autostart::{self, StartupMode};
+use crate::backend::fanatec_hid_tuning::slot_index_to_label;
+use crate::backend::iracing_quickrace::{
+    GameProfileConfig, QuickRaceClickStep, capture_cursor_relative_to_iracing,
+    detect_iracing_ui_exe, scan_iracing_ai_presets,
+};
 use crate::backend::rig_controller::{BigScreenMinimizeAction, RigControllerConfig, vk_name};
 use crate::backend::social_status::{DiscordStatus, SteamStatus};
 use crate::backend::{paths, tray};
@@ -779,6 +784,599 @@ pub fn render_settings(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
             .child(swatch_row),
     );
 
+    // ===================== GAME PROFILES, NATIVE iRACING LAUNCHER & QUICK AI RACE CARD =====================
+    let gp_card = {
+        let sel_sim = shell.selected_game_profile.clone();
+        let prof = sets
+            .game_profiles
+            .get(&sel_sim)
+            .cloned()
+            .unwrap_or_else(|| GameProfileConfig::default_for(&sel_sim));
+        let learn_qr_hid = shell.qr_watcher.is_learning_hid(&sel_sim);
+        let learn_qr_key = shell.qr_watcher.is_learning_key(&sel_sim);
+        let qr_hid_lbl = prof
+            .quick_race_hid
+            .as_ref()
+            .map(|b| b.short_label())
+            .unwrap_or_else(|| "Unbound".into());
+        let qr_vk_lbl = prof
+            .quick_race_vk
+            .map(vk_name)
+            .unwrap_or_else(|| "Unbound".into());
+        let detected_iracing = detect_iracing_ui_exe()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| "Not found".into());
+        let is_iracing = sel_sim == "iracing";
+        let overlay_open = shell.launcher_overlay_window.is_some();
+
+        let sim_tabs_list: &[(&str, &str)] = &[
+            ("iracing", "iRacing"),
+            ("lmu", "Le Mans Ultimate"),
+            ("r3e", "RaceRoom"),
+            ("ace", "Assetto Corsa Evo"),
+            ("acr", "Assetto Corsa Rally"),
+            ("ams2", "Automobilista 2"),
+        ];
+        let mut sim_tabs = div().flex().flex_wrap().gap(px(5.0));
+        for &(sid, sname) in sim_tabs_list {
+            let active = sel_sim == sid;
+            let sid_owned = sid.to_string();
+            sim_tabs = sim_tabs.child(
+                pill_btn(SharedString::from(format!("gp-tab-{sid}")), sname, active).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.selected_game_profile = sid_owned.clone();
+                        this.qr_watcher.cancel_learn();
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+
+        let mut dd2_slot_pills = div().flex().flex_wrap().gap(px(4.0));
+        for s_idx in 1u8..=6 {
+            let active = prof.default_dd2_slot == s_idx;
+            let s_lbl = slot_index_to_label(s_idx);
+            let sid = sel_sim.clone();
+            dd2_slot_pills = dd2_slot_pills.child(
+                pill_btn(
+                    SharedString::from(format!("gp-slot-{s_idx}")),
+                    s_lbl,
+                    active,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let mut s = this.backend.settings.write();
+                    if let Some(p) = s.game_profiles.get_mut(&sid) {
+                        p.default_dd2_slot = s_idx;
+                    }
+                    s.save();
+                    cx.notify();
+                })),
+            );
+        }
+
+        let mut qr_quick_keys = div().flex().items_center().gap(px(4.0));
+        for (vk, lbl) in [(0x74u32, "F5"), (0x75, "F6"), (0x76, "F7"), (0x77, "F8")] {
+            let active = prof.quick_race_vk == Some(vk);
+            let sid = sel_sim.clone();
+            qr_quick_keys = qr_quick_keys.child(
+                pill_btn(SharedString::from(format!("gp-qr-vk-{vk}")), lbl, active).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.qr_watcher.cancel_learn();
+                        let mut s = this.backend.settings.write();
+                        if let Some(p) = s.game_profiles.get_mut(&sid) {
+                            p.quick_race_vk = Some(vk);
+                        }
+                        s.save();
+                        this.backend
+                            .set_toast(format!("Bound {sid} Quick AI Race hotkey → {lbl}"));
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+
+        let mut ai_preset_pills = div().flex().flex_wrap().gap(px(4.0));
+        for (idx, preset) in shell.cached_iracing_ai_presets.iter().take(10).enumerate() {
+            let active = prof.ai_preset_name == *preset;
+            let pname = preset.clone();
+            let sid = sel_sim.clone();
+            ai_preset_pills = ai_preset_pills.child(
+                pill_btn(
+                    SharedString::from(format!("gp-ai-pre-{idx}")),
+                    pname.clone(),
+                    active,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let mut s = this.backend.settings.write();
+                    if let Some(p) = s.game_profiles.get_mut(&sid) {
+                        p.ai_preset_name = pname.clone();
+                    }
+                    s.save();
+                    cx.notify();
+                })),
+            );
+        }
+
+        let sid_ov = sel_sim.clone();
+        let sid_bind_hid = sel_sim.clone();
+        let sid_clr_hid = sel_sim.clone();
+        let sid_bind_key = sel_sim.clone();
+        let sid_clr_key = sel_sim.clone();
+        let sid_rec_step = sel_sim.clone();
+        let sid_clr_step = sel_sim.clone();
+        let sid_launch = sel_sim.clone();
+        let step_count = prof.custom_click_steps.len();
+
+        modular_card(
+            "Game Profiles, Native iRacing Launcher & Quick AI Race Bindings",
+            shell.edit_layout,
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    pill_btn(
+                        "gp-preview-overlay",
+                        if overlay_open {
+                            "✕ Hide Launcher Overlay"
+                        } else {
+                            "◰ Preview Launcher Overlay"
+                        },
+                        overlay_open,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_launcher_overlay_preview(cx);
+                    })),
+                )
+                .child(
+                    pill_btn(
+                        "gp-launch-now",
+                        if is_iracing {
+                            "▶ Launch iRacing UI (No Steam)"
+                        } else {
+                            "▶ Launch Selected Sim"
+                        },
+                        true,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let sim_opt = this
+                            .backend
+                            .snapshot
+                            .read()
+                            .watchdog
+                            .sims
+                            .iter()
+                            .find(|s| s.id == sid_launch)
+                            .cloned();
+                        if let Some(sim) = sim_opt {
+                            this.backend.launch_sim_entry(&sim);
+                        }
+                        cx.notify();
+                    })),
+                ),
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(sim_tabs)
+                // Launcher mode + DD2 setup row
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .p(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(T::elevated())
+                        .border_1()
+                        .border_color(T::border())
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(if is_iracing { T::ok() } else { T::text() })
+                                        .child(if is_iracing {
+                                            "✓ Native iRacing Launcher (iRacingUI.exe · Never Steam)"
+                                        } else {
+                                            "Launcher & Auto-Selected Fanatec Setup"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .font_family("Consolas")
+                                        .text_size(px(9.5))
+                                        .text_color(T::muted())
+                                        .child(if is_iracing {
+                                            prof.custom_launcher_path
+                                                .clone()
+                                                .unwrap_or(detected_iracing)
+                                        } else {
+                                            "Launches via Steam / configured launcher".into()
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(T::text_sec())
+                                        .child("DD2 Setup:"),
+                                )
+                                .child(dd2_slot_pills),
+                        ),
+                )
+                // Game Launcher Overlay toggle + AI Preset selector
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .p(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(T::elevated())
+                        .border_1()
+                        .border_color(T::border())
+                        .child(setting_toggle_row(
+                            "gp-show-launcher-ov",
+                            "Show Floating \"Game Launcher Overlay\" when Launcher is Open",
+                            "Displays a compact Quick AI Race overlay while iRacing UI is open and auto-hides when entering track",
+                            prof.show_launcher_overlay,
+                            cx.listener(move |this, _, _, cx| {
+                                let mut s = this.backend.settings.write();
+                                if let Some(p) = s.game_profiles.get_mut(&sid_ov) {
+                                    p.show_launcher_overlay = !p.show_launcher_overlay;
+                                }
+                                s.save();
+                                cx.notify();
+                            }),
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(T::text_sec())
+                                                .child(format!(
+                                                    "Quick AI Race Preset (Selected: {})",
+                                                    if prof.ai_preset_name.is_empty() {
+                                                        "Single Race"
+                                                    } else {
+                                                        &prof.ai_preset_name
+                                                    }
+                                                )),
+                                        )
+                                        .child(
+                                            pill_btn("gp-rescan-ai", "↻ Rescan AI Seasons", false)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.cached_iracing_ai_presets =
+                                                        scan_iracing_ai_presets();
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                                .child(ai_preset_pills),
+                        ),
+                )
+                // Quick Race Wheel/Rig Button & Keyboard Binding rows
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .p(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(T::elevated())
+                        .border_1()
+                        .border_color(if learn_qr_hid { T::warn() } else { T::border() })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(T::text_sec())
+                                        .child("Quick Race Wheel / Rig Button:"),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(9.0))
+                                        .py(px(3.0))
+                                        .rounded(px(999.0))
+                                        .bg(if learn_qr_hid {
+                                            T::warn_bg()
+                                        } else if prof.quick_race_hid.is_some() {
+                                            T::accent_bg()
+                                        } else {
+                                            T::surface()
+                                        })
+                                        .border_1()
+                                        .border_color(if learn_qr_hid {
+                                            T::warn()
+                                        } else if prof.quick_race_hid.is_some() {
+                                            T::accent_border()
+                                        } else {
+                                            T::border()
+                                        })
+                                        .font_family("Consolas")
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(if learn_qr_hid {
+                                            T::warn()
+                                        } else if prof.quick_race_hid.is_some() {
+                                            T::accent()
+                                        } else {
+                                            T::muted()
+                                        })
+                                        .child(if learn_qr_hid {
+                                            "● Listening… Press any wheel / rig button (Esc cancels)"
+                                                .into()
+                                        } else {
+                                            format!("🎮 {qr_hid_lbl}")
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(
+                                    pill_btn(
+                                        "gp-qr-bind-hid",
+                                        if learn_qr_hid {
+                                            "✕ Cancel"
+                                        } else {
+                                            "🎯 Bind Quick Race Button"
+                                        },
+                                        !learn_qr_hid,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.qr_watcher.is_learning_hid(&sid_bind_hid) {
+                                            this.qr_watcher.cancel_learn();
+                                        } else {
+                                            let hw = this.backend.snapshot.read().hardware.clone();
+                                            this.qr_watcher.start_learn_hid(&sid_bind_hid, &hw);
+                                            this.backend.set_toast(
+                                                "Press any wheel, shifter, or button-box button for Quick AI Race…",
+                                            );
+                                        }
+                                        cx.notify();
+                                    })),
+                                )
+                                .child(pill_btn("gp-qr-clear-hid", "Clear", false).on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.qr_watcher.cancel_learn();
+                                        let mut s = this.backend.settings.write();
+                                        if let Some(p) = s.game_profiles.get_mut(&sid_clr_hid) {
+                                            p.quick_race_hid = None;
+                                        }
+                                        s.save();
+                                        cx.notify();
+                                    }),
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .p(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(T::elevated())
+                        .border_1()
+                        .border_color(if learn_qr_key { T::warn() } else { T::border() })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(T::text_sec())
+                                        .child("Quick Race Keyboard Key:"),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(9.0))
+                                        .py(px(3.0))
+                                        .rounded(px(999.0))
+                                        .bg(if learn_qr_key {
+                                            T::warn_bg()
+                                        } else if prof.quick_race_vk.is_some() {
+                                            T::accent_bg()
+                                        } else {
+                                            T::surface()
+                                        })
+                                        .border_1()
+                                        .border_color(if learn_qr_key {
+                                            T::warn()
+                                        } else if prof.quick_race_vk.is_some() {
+                                            T::accent_border()
+                                        } else {
+                                            T::border()
+                                        })
+                                        .font_family("Consolas")
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(if learn_qr_key {
+                                            T::warn()
+                                        } else if prof.quick_race_vk.is_some() {
+                                            T::accent()
+                                        } else {
+                                            T::muted()
+                                        })
+                                        .child(if learn_qr_key {
+                                            "● Listening… Press any key (Esc cancels)".into()
+                                        } else {
+                                            format!("⌨ {qr_vk_lbl}")
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(qr_quick_keys)
+                                .child(
+                                    pill_btn(
+                                        "gp-qr-bind-key",
+                                        if learn_qr_key { "✕ Cancel" } else { "⌨ Bind Key" },
+                                        false,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.qr_watcher.is_learning_key(&sid_bind_key) {
+                                            this.qr_watcher.cancel_learn();
+                                        } else {
+                                            this.qr_watcher.start_learn_key(&sid_bind_key);
+                                            this.backend
+                                                .set_toast("Press any key for Quick AI Race…");
+                                        }
+                                        cx.notify();
+                                    })),
+                                )
+                                .child(pill_btn("gp-qr-clear-key", "Clear", false).on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.qr_watcher.cancel_learn();
+                                        let mut s = this.backend.settings.write();
+                                        if let Some(p) = s.game_profiles.get_mut(&sid_clr_key) {
+                                            p.quick_race_vk = None;
+                                        }
+                                        s.save();
+                                        cx.notify();
+                                    }),
+                                )),
+                        ),
+                )
+                // Optional Custom Click Macro Steps (for 100% deterministic iRacing UI clicks)
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(T::well())
+                        .border_1()
+                        .border_color(T::border())
+                        .child(
+                            div()
+                                .font_family("Consolas")
+                                .text_size(px(10.0))
+                                .text_color(T::text_sec())
+                                .child(if step_count == 0 {
+                                    "Quick AI Race Mode: Auto UI Automation (optional: record custom click steps on iRacing UI)".into()
+                                } else {
+                                    format!(
+                                        "Quick AI Race Mode: Custom Click Macro ({step_count} step(s) saved)"
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(
+                                    pill_btn("gp-rec-step", "📍 Add Cursor Step (3s)", false)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let sets = this.backend.settings.clone();
+                                            let snap = this.backend.snapshot.clone();
+                                            let sid = sid_rec_step.clone();
+                                            this.backend.set_toast(
+                                                "Hover mouse over target button in iRacing UI — capturing in 3s…",
+                                            );
+                                            std::thread::spawn(move || {
+                                                std::thread::sleep(std::time::Duration::from_secs(3));
+                                                match capture_cursor_relative_to_iracing() {
+                                                    Ok((rx, ry)) => {
+                                                        let mut s = sets.write();
+                                                        let n = if let Some(p) =
+                                                            s.game_profiles.get_mut(&sid)
+                                                        {
+                                                            let idx = p.custom_click_steps.len() + 1;
+                                                            p.custom_click_steps.push(
+                                                                QuickRaceClickStep {
+                                                                    label: format!("Click #{idx}"),
+                                                                    rel_x: rx,
+                                                                    rel_y: ry,
+                                                                    delay_ms: 900,
+                                                                },
+                                                            );
+                                                            idx
+                                                        } else {
+                                                            0
+                                                        };
+                                                        s.save();
+                                                        snap.write().last_toast = Some(format!(
+                                                            "Saved Quick Race click #{n} ({:.0}%, {:.0}%) ✓",
+                                                            rx * 100.0,
+                                                            ry * 100.0
+                                                        ));
+                                                    }
+                                                    Err(e) => {
+                                                        snap.write().last_toast = Some(e);
+                                                    }
+                                                }
+                                            });
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    pill_btn("gp-clear-steps", "Use Auto UI", false).on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            let mut s = this.backend.settings.write();
+                                            if let Some(p) = s.game_profiles.get_mut(&sid_clr_step)
+                                            {
+                                                p.custom_click_steps.clear();
+                                            }
+                                            s.save();
+                                            this.backend.set_toast(
+                                                "Cleared custom click steps (using Auto UI Automation)",
+                                            );
+                                            cx.notify();
+                                        }),
+                                    ),
+                                ),
+                        ),
+                ),
+        )
+    };
+
     // ===================== BIG SCREEN COCKPIT & RECOMMENDED RIG CONTROLLER CARD =====================
     let rig = &sets.rig_controller;
     let bigscreen_card = modular_card(
@@ -1408,6 +2006,7 @@ pub fn render_settings(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                 .child(div().flex_1().child(overlay_card)),
         )
         .child(brand_card)
+        .child(gp_card)
         .child(bigscreen_card)
         .child(social_card)
         .child(osd_card)

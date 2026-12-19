@@ -258,8 +258,15 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
     let sim_ffb = active_sim
         .map(|s| s.ffb_summary.clone())
         .unwrap_or_default();
-    let sim_slot_num = active_sim.map(|s| s.default_slot).unwrap_or(1);
+    let sim_slot_num = sets
+        .game_profiles
+        .get(&sim_id)
+        .map(|p| p.default_dd2_slot)
+        .unwrap_or_else(|| active_sim.map(|s| s.default_slot).unwrap_or(1));
     let sim_slot_lbl = slot_index_to_label(sim_slot_num);
+    let sim_uses_native_launcher = active_sim
+        .map(|s| s.id == "iracing" || s.native_launcher_exe.is_some())
+        .unwrap_or(false);
     let sim_apps_str = active_sim
         .map(|s| s.companion_apps.join(" · "))
         .unwrap_or_default();
@@ -372,7 +379,9 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
                                                 .text_size(px(11.0))
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(if sim_installed { T::ok() } else { T::warn() })
-                                                .child(if sim_installed {
+                                                .child(if sim_installed && sim_uses_native_launcher {
+                                                    "● NATIVE LAUNCHER (NO STEAM)"
+                                                } else if sim_installed {
                                                     "● STEAM INSTALLED"
                                                 } else {
                                                     "○ NOT DETECTED"

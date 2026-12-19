@@ -10,8 +10,14 @@ pub struct SimGameEntry {
     pub name: String,
     pub short_name: String,
     pub steam_app_id: Option<u32>,
+    /// Native launcher executable path (used instead of Steam — e.g. `iRacingUI.exe`)
+    #[serde(default)]
+    pub native_launcher_exe: Option<String>,
+    /// Launcher process names that trigger the compact Game Launcher Overlay (e.g. `iracingui`)
+    #[serde(default)]
+    pub launcher_process_names: Vec<String>,
     pub process_names: Vec<String>,
-    pub default_slot: u8, // 1..=5 = S_1..S_5
+    pub default_slot: u8, // 1..=5 = Setup 1..5
     pub ffb_summary: String,
     pub companion_apps: Vec<String>,
     pub installed: bool,
@@ -22,6 +28,7 @@ pub struct SimGameEntry {
 pub enum WatchdogPhase {
     Idle,
     Launching { sim_name: String },
+    LauncherOpen { sim_id: String, sim_name: String },
     GameRunningPaused { sim_name: String },
     GameRunningHudOnly { sim_name: String },
     PostRaceDebounce { sim_name: String },
@@ -38,6 +45,7 @@ impl WatchdogPhase {
         matches!(
             self,
             Self::Launching { .. }
+                | Self::LauncherOpen { .. }
                 | Self::GameRunningPaused { .. }
                 | Self::GameRunningHudOnly { .. }
                 | Self::PostRaceDebounce { .. }
@@ -48,10 +56,18 @@ impl WatchdogPhase {
         matches!(self, Self::GameRunningPaused { .. })
     }
 
+    pub fn active_launcher_sim_id(&self) -> Option<&str> {
+        match self {
+            Self::LauncherOpen { sim_id, .. } => Some(sim_id.as_str()),
+            _ => None,
+        }
+    }
+
     pub fn active_sim_name(&self) -> Option<&str> {
         match self {
             Self::Idle => None,
             Self::Launching { sim_name }
+            | Self::LauncherOpen { sim_name, .. }
             | Self::GameRunningPaused { sim_name }
             | Self::GameRunningHudOnly { sim_name }
             | Self::PostRaceDebounce { sim_name } => Some(sim_name.as_str()),
@@ -64,6 +80,7 @@ pub struct GameWatchdogSnapshot {
     pub sims: Vec<SimGameEntry>,
     pub phase: WatchdogPhase,
     pub running_process: Option<String>,
+    pub active_launcher_sim: Option<String>,
 }
 
 /// Scans Steam `libraryfolders.vdf` to detect which Steam App IDs are installed locally.
@@ -105,19 +122,21 @@ fn detect_installed_steam_app_ids() -> HashSet<u32> {
 
 pub fn build_sim_library() -> Vec<SimGameEntry> {
     let steam_ids = detect_installed_steam_app_ids();
-    let iracing_local = PathBuf::from(r"C:\Program Files (x86)\iRacing\ui\iRacingUI.exe").exists()
-        || PathBuf::from(r"C:\Program Files (x86)\iRacing\iRacingUI.exe").exists();
+    let iracing_ui_path = crate::backend::iracing_quickrace::detect_iracing_ui_exe();
+    let iracing_local = iracing_ui_path.is_some();
 
     let mut sims = vec![
         SimGameEntry {
             id: "iracing".into(),
             name: "iRacing".into(),
             short_name: "iR".into(),
-            steam_app_id: Some(266410),
+            // NEVER launch iRacing via Steam — always use the native iRacing Launcher (`iRacingUI.exe`)!
+            steam_app_id: None,
+            native_launcher_exe: iracing_ui_path.map(|p| p.to_string_lossy().to_string()),
+            launcher_process_names: vec!["iracingui".into()],
             process_names: vec![
                 "iracingsim64dx11".into(),
                 "iracingsim64".into(),
-                "iracingui".into(),
             ],
             default_slot: 1,
             ffb_summary: "Marvin AIRA 360Hz · DD2 Setup 1".into(),
@@ -127,7 +146,7 @@ pub fn build_sim_library() -> Vec<SimGameEntry> {
                 "Racelab".into(),
                 "Garage 61".into(),
             ],
-            installed: iracing_local || steam_ids.contains(&266410),
+            installed: iracing_local,
             accent_hex: 0x2D7FF9,
         },
         SimGameEntry {
@@ -135,6 +154,8 @@ pub fn build_sim_library() -> Vec<SimGameEntry> {
             name: "Le Mans Ultimate".into(),
             short_name: "LMU".into(),
             steam_app_id: Some(2399420),
+            native_launcher_exe: None,
+            launcher_process_names: Vec::new(),
             process_names: vec!["le mans ultimate".into(), "lemansultimate".into()],
             default_slot: 2,
             ffb_summary: "DD2 Native 25 Nm · Setup 2".into(),
@@ -147,6 +168,8 @@ pub fn build_sim_library() -> Vec<SimGameEntry> {
             name: "RaceRoom".into(),
             short_name: "R3E".into(),
             steam_app_id: Some(211500),
+            native_launcher_exe: None,
+            launcher_process_names: Vec::new(),
             process_names: vec!["rrre64".into(), "rrre.exe".into()],
             default_slot: 3,
             ffb_summary: "DD2 Linear · Setup 3".into(),
@@ -159,6 +182,8 @@ pub fn build_sim_library() -> Vec<SimGameEntry> {
             name: "Assetto Corsa Evo".into(),
             short_name: "ACE".into(),
             steam_app_id: Some(3058630),
+            native_launcher_exe: None,
+            launcher_process_names: Vec::new(),
             process_names: vec!["assettocorsaevo".into()],
             default_slot: 4,
             ffb_summary: "DD2 Peak · Setup 4".into(),
@@ -171,6 +196,8 @@ pub fn build_sim_library() -> Vec<SimGameEntry> {
             name: "Assetto Corsa Rally".into(),
             short_name: "ACR".into(),
             steam_app_id: Some(3917090),
+            native_launcher_exe: None,
+            launcher_process_names: Vec::new(),
             process_names: vec!["assettocorsarally".into(), "acrally".into()],
             default_slot: 5,
             ffb_summary: "DD2 Rally · HBP Handbrake · Setup 5".into(),
@@ -183,6 +210,8 @@ pub fn build_sim_library() -> Vec<SimGameEntry> {
             name: "Automobilista 2".into(),
             short_name: "AMS2".into(),
             steam_app_id: Some(1066890),
+            native_launcher_exe: None,
+            launcher_process_names: Vec::new(),
             process_names: vec!["ams2avx".into(), "ams2.exe".into()],
             default_slot: 1,
             ffb_summary: "DD2 Default+ · Setup 1".into(),
@@ -191,17 +220,89 @@ pub fn build_sim_library() -> Vec<SimGameEntry> {
             accent_hex: 0x10B981,
         },
     ];
-    // Preserve logical order (iRacing first)
     let _ = &mut sims;
     sims
 }
 
-/// Launches the chosen racing simulator via Steam protocol URI (or direct local executable).
-pub fn launch_sim_game(sim: &SimGameEntry) -> Result<String, String> {
-    let target = if let Some(app_id) = sim.steam_app_id {
+/// Launches the chosen racing simulator:
+/// - **iRacing ALWAYS launches via the native `iRacingUI.exe` launcher (NEVER Steam!)**
+/// - Other sims use custom launcher path if configured, otherwise their Steam URI.
+pub fn launch_sim_game(
+    sim: &SimGameEntry,
+    custom_launcher_override: Option<&str>,
+) -> Result<String, String> {
+    // 1. iRacing strictly uses native iRacingUI.exe (never Steam!)
+    if sim.id == "iracing" {
+        let exe_path = custom_launcher_override
+            .filter(|s| !s.trim().is_empty() && PathBuf::from(s.trim()).exists())
+            .map(PathBuf::from)
+            .or_else(|| {
+                sim.native_launcher_exe
+                    .as_deref()
+                    .map(PathBuf::from)
+                    .filter(|p| p.exists())
+            })
+            .or_else(crate::backend::iracing_quickrace::detect_iracing_ui_exe)
+            .ok_or_else(|| {
+                "iRacing Launcher (iRacingUI.exe) not found — set path in Settings → Game Profiles".to_string()
+            })?;
+
+        let exe_str = exe_path.to_string_lossy().to_string();
+        let work_dir = exe_path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_default();
+
+        #[cfg(windows)]
+        {
+            let exe_bg = exe_str.clone();
+            let dir_bg = work_dir.to_string_lossy().to_string();
+            std::thread::spawn(move || {
+                use windows::Win32::System::Com::{
+                    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx,
+                    CoUninitialize,
+                };
+                use windows::Win32::UI::Shell::ShellExecuteW;
+                use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+                use windows::core::PCWSTR;
+
+                let op: Vec<u16> = "open\0".encode_utf16().collect();
+                let wfile: Vec<u16> = exe_bg.encode_utf16().chain(std::iter::once(0)).collect();
+                let wdir: Vec<u16> = dir_bg.encode_utf16().chain(std::iter::once(0)).collect();
+                unsafe {
+                    let com_ok = CoInitializeEx(
+                        None,
+                        COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+                    )
+                    .is_ok();
+                    let _ = ShellExecuteW(
+                        None,
+                        PCWSTR(op.as_ptr()),
+                        PCWSTR(wfile.as_ptr()),
+                        PCWSTR::null(),
+                        if dir_bg.is_empty() {
+                            PCWSTR::null()
+                        } else {
+                            PCWSTR(wdir.as_ptr())
+                        },
+                        SW_SHOWNORMAL,
+                    );
+                    if com_ok {
+                        CoUninitialize();
+                    }
+                }
+            });
+        }
+        return Ok("Launching iRacing Launcher (iRacingUI.exe · direct, no Steam)…".into());
+    }
+
+    // 2. Other sims: custom EXE override if set, else Steam protocol URI
+    let target = if let Some(custom) = custom_launcher_override.filter(|s| !s.trim().is_empty()) {
+        custom.trim().to_string()
+    } else if let Some(app_id) = sim.steam_app_id {
         format!("steam://rungameid/{app_id}")
     } else {
-        return Err(format!("No launcher URI configured for {}", sim.name));
+        return Err(format!("No launcher configured for {}", sim.name));
     };
 
     #[cfg(windows)]
@@ -271,19 +372,35 @@ impl GameWatchdog {
         self.sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
 
         let mut running_sim: Option<(String, String)> = None;
-        'outer: for proc_ in self.sys.processes().values() {
+        let mut open_launcher: Option<(String, String, String)> = None;
+        for proc_ in self.sys.processes().values() {
             let pname = proc_.name().to_string_lossy().to_lowercase();
             for sim in &self.sims {
                 if sim.process_names.iter().any(|needle| pname.contains(needle)) {
                     running_sim = Some((sim.name.clone(), proc_.name().to_string_lossy().to_string()));
-                    break 'outer;
+                    break;
                 }
+                if open_launcher.is_none()
+                    && sim
+                        .launcher_process_names
+                        .iter()
+                        .any(|needle| pname.contains(needle))
+                {
+                    open_launcher = Some((
+                        sim.id.clone(),
+                        sim.name.clone(),
+                        proc_.name().to_string_lossy().to_string(),
+                    ));
+                }
+            }
+            if running_sim.is_some() {
+                break;
             }
         }
 
-        match (&self.phase, running_sim) {
-            // Game detected running -> enter GameRunningPaused or GameRunningHudOnly
-            (_, Some((sim_name, proc_name))) => {
+        match (&self.phase, running_sim, open_launcher) {
+            // Active 3D sim on track -> enter GameRunningPaused or GameRunningHudOnly (closes Launcher Overlay)
+            (_, Some((sim_name, proc_name)), _) => {
                 self.debounce_started_at = None;
                 self.launch_started_at = None;
                 self.phase = if hud_open {
@@ -295,10 +412,26 @@ impl GameWatchdog {
                     sims: self.sims.clone(),
                     phase: self.phase.clone(),
                     running_process: Some(proc_name),
+                    active_launcher_sim: None,
                 };
             }
-            // Still launching (up to 25s grace period while Steam spawns the sim EXE)
-            (WatchdogPhase::Launching { .. }, None) => {
+            // Game Launcher open (e.g. iRacingUI.exe) -> show Game Launcher Overlay & keep HID active!
+            (_, None, Some((sim_id, sim_name, proc_name))) => {
+                self.debounce_started_at = None;
+                self.launch_started_at = None;
+                self.phase = WatchdogPhase::LauncherOpen {
+                    sim_id: sim_id.clone(),
+                    sim_name,
+                };
+                return GameWatchdogSnapshot {
+                    sims: self.sims.clone(),
+                    phase: self.phase.clone(),
+                    running_process: Some(proc_name),
+                    active_launcher_sim: Some(sim_id),
+                };
+            }
+            // Still launching (up to 25s grace period while launcher/sim spawns)
+            (WatchdogPhase::Launching { .. }, None, None) => {
                 if self
                     .launch_started_at
                     .map(|t| t.elapsed().as_secs() >= 25)
@@ -308,10 +441,12 @@ impl GameWatchdog {
                     self.launch_started_at = None;
                 }
             }
-            // Game just exited -> 2.0s post-race debounce before returning Big Screen topmost
+            // Sim or Launcher just exited -> 2.0s post-race debounce before returning Big Screen topmost
             (
-                WatchdogPhase::GameRunningPaused { sim_name }
+                WatchdogPhase::LauncherOpen { sim_name, .. }
+                | WatchdogPhase::GameRunningPaused { sim_name }
                 | WatchdogPhase::GameRunningHudOnly { sim_name },
+                None,
                 None,
             ) => {
                 self.phase = WatchdogPhase::PostRaceDebounce {
@@ -319,7 +454,7 @@ impl GameWatchdog {
                 };
                 self.debounce_started_at = Some(Instant::now());
             }
-            (WatchdogPhase::PostRaceDebounce { .. }, None) => {
+            (WatchdogPhase::PostRaceDebounce { .. }, None, None) => {
                 if self
                     .debounce_started_at
                     .map(|t| t.elapsed().as_millis() >= 2000)
@@ -329,13 +464,14 @@ impl GameWatchdog {
                     self.debounce_started_at = None;
                 }
             }
-            (WatchdogPhase::Idle, None) => {}
+            (WatchdogPhase::Idle, None, None) => {}
         }
 
         GameWatchdogSnapshot {
             sims: self.sims.clone(),
             phase: self.phase.clone(),
             running_process: None,
+            active_launcher_sim: None,
         }
     }
 }

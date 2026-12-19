@@ -9,6 +9,7 @@ pub mod game_watchdog;
 pub mod hardware_catalog;
 pub mod hardware_inputs;
 pub mod headset_battery;
+pub mod iracing_quickrace;
 pub mod marvin_ffb;
 pub mod nvidia_surround;
 pub mod osd_watcher;
