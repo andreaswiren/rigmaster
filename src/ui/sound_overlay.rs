@@ -11,6 +11,7 @@ use std::time::Duration;
 /// NVIDIA Display/Surround Profile Switcher, and Rig Health independently.
 pub struct SoundOverlayView {
     backend: AppBackend,
+    last_compact_mode: Option<bool>,
 }
 
 impl SoundOverlayView {
@@ -24,12 +25,16 @@ impl SoundOverlayView {
             }
         })
         .detach();
-        Self { backend }
+        let init_compact = backend.settings.read().overlay.compact_mode;
+        Self {
+            backend,
+            last_compact_mode: Some(init_compact),
+        }
     }
 
     pub fn open_window(backend: AppBackend, cx: &mut App) -> Task<Result<AnyWindowHandle>> {
         let ov = backend.settings.read().overlay.clone();
-        let w = if ov.compact_mode { 300.0 } else { 400.0 };
+        let w = if ov.compact_mode { 320.0 } else { 400.0 };
         let h = ov.preferred_height();
         let bounds = Bounds::centered(None, size(px(w), px(h)), cx);
         let options = WindowOptions {
@@ -58,7 +63,7 @@ impl SoundOverlayView {
 }
 
 impl Render for SoundOverlayView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let snap = self.backend.snapshot.read().clone();
         let meter = snap.audio_meter;
         let batt = snap.headset_battery;
@@ -69,6 +74,14 @@ impl Render for SoundOverlayView {
             let s = self.backend.settings.read();
             (s.overlay.clone(), s.brand.brand_name.clone())
         };
+
+        // Keep window dimensions synchronized if compact_mode is toggled externally (e.g. from Settings)
+        if self.last_compact_mode != Some(overlay.compact_mode) {
+            self.last_compact_mode = Some(overlay.compact_mode);
+            let w = if overlay.compact_mode { 320.0 } else { 400.0 };
+            let h = overlay.preferred_height();
+            window.resize(size(px(w), px(h)));
+        }
 
         let op = overlay.opacity.clamp(0.15, 1.0);
         // Base glass surface alphas tied to the active theme palette; `.opacity(op)` scales the entire overlay uniformly!
@@ -109,47 +122,116 @@ impl Render for SoundOverlayView {
                 .flex()
                 .flex_col()
                 .gap(px(5.0))
-                .window_control_area(WindowControlArea::Drag)
-                .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
-                    if ev.click_count() >= 2 {
-                        let next_h = {
-                            let mut s = this.backend.settings.write();
-                            s.overlay.compact_mode = false;
-                            s.save();
-                            s.overlay.preferred_height()
-                        };
-                        window.resize(size(px(400.0), px(next_h)));
-                        cx.notify();
-                    }
-                }))
+                // Top bar: left drag handle separated from clickable Expand & Close buttons
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(T::text())
-                        .child(hs_str)
+                        .gap(px(6.0))
                         .child(
                             div()
-                                .text_color(T::accent())
-                                .child(format!(
-                                    "FF {}% · Gear {} · dbl-click",
-                                    hw.fanatec.ff, hw.moza_shifter_gear
-                                )),
+                                .flex_1()
+                                .min_w_0()
+                                .h(px(22.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(T::text())
+                                .window_control_area(WindowControlArea::Drag)
+                                .child(hs_str)
+                                .child(
+                                    div()
+                                        .text_color(T::accent())
+                                        .child(format!(
+                                            "FF {}% · G{}",
+                                            hw.fanatec.ff, hw.moza_shifter_gear
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .id("hud-expand-btn")
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .bg(T::accent_bg())
+                                        .border_1()
+                                        .border_color(T::accent_border())
+                                        .hover(|s| s.bg(T::accent()).text_color(T::cta_text()))
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(T::accent())
+                                        .cursor_pointer()
+                                        .child("⤢ Expand")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            let next_h = {
+                                                let mut s = this.backend.settings.write();
+                                                s.overlay.compact_mode = false;
+                                                s.save();
+                                                s.overlay.preferred_height()
+                                            };
+                                            this.last_compact_mode = Some(false);
+                                            window.resize(size(px(400.0), px(next_h)));
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id("hud-compact-close-btn")
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .hover(|s| {
+                                            s.bg(rgba(0xEF4444AA)).text_color(rgb(0xFFFFFF))
+                                        })
+                                        .text_size(px(11.0))
+                                        .text_color(T::text())
+                                        .cursor_pointer()
+                                        .child("✕")
+                                        .on_click(move |_, window, _| {
+                                            window.remove_window();
+                                        }),
+                                ),
                         ),
                 )
-                .child(render_led_meters(
-                    &meter.channel_labels,
-                    &meter.peaks,
-                    &meter.peak_holds,
-                    14,
-                    66.0,
-                    true,
-                    overlay.db_mode,
-                    true,
-                ))
+                // Clickable LED meter strip (double-click anywhere on meters also expands!)
+                .child(
+                    div()
+                        .id("hud-compact-meters-dblclick")
+                        .flex_1()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
+                            if ev.click_count() >= 2 {
+                                let next_h = {
+                                    let mut s = this.backend.settings.write();
+                                    s.overlay.compact_mode = false;
+                                    s.save();
+                                    s.overlay.preferred_height()
+                                };
+                                this.last_compact_mode = Some(false);
+                                window.resize(size(px(400.0), px(next_h)));
+                                cx.notify();
+                            }
+                        }))
+                        .child(render_led_meters(
+                            &meter.channel_labels,
+                            &meter.peaks,
+                            &meter.peak_holds,
+                            14,
+                            66.0,
+                            true,
+                            overlay.db_mode,
+                            true,
+                        )),
+                )
                 .into_any_element();
         }
 
@@ -955,7 +1037,8 @@ impl Render for SoundOverlayView {
                                             s.overlay.compact_mode = true;
                                             s.save();
                                         }
-                                        window.resize(size(px(300.0), px(126.0)));
+                                        this.last_compact_mode = Some(true);
+                                        window.resize(size(px(320.0), px(128.0)));
                                         cx.notify();
                                     })),
                             )
