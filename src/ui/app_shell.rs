@@ -476,7 +476,7 @@ impl Render for RigmasterShell {
                             .justify_center()
                             .text_size(px(12.0))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(0x06090F))
+                            .text_color(T::cta_text())
                             .child(brand.brand_monogram.clone()),
                     )
                     .child(
@@ -496,7 +496,7 @@ impl Render for RigmasterShell {
                             .border_color(T::border())
                             .text_size(px(9.5))
                             .text_color(T::accent())
-                            .child(format!("v3.0 · {}", brand.preset.label())),
+                            .child(format!("v3.1 · {}", brand.preset.label())),
                     ),
             )
             .child(

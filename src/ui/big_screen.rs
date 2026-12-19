@@ -90,7 +90,7 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
                         .justify_center()
                         .text_size(px(13.0))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(0x06090F))
+                        .text_color(T::cta_text())
                         .child(brand.brand_monogram.clone()),
                 )
                 .child(
@@ -355,7 +355,7 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
                                         .hover(|s| s.bg(T::accent()))
                                         .text_size(px(13.5))
                                         .font_weight(FontWeight::BOLD)
-                                        .text_color(rgb(0x06090F))
+                                        .text_color(T::cta_text())
                                         .cursor_pointer()
                                         .child(if ig_pct > 0 {
                                             format!("▶ IGNITION {ig_pct}% — HOLD THROTTLE…")
@@ -947,7 +947,7 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
                                 .bg(T::accent_cta())
                                 .text_size(px(11.5))
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(0x06090F))
+                                .text_color(T::cta_text())
                                 .cursor_pointer()
                                 .child(format!("⚡ FIX ALL ({total_drifts})"))
                                 .on_click(cx.listener(|this, _, _, cx| {

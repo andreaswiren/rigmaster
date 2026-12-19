@@ -62,16 +62,8 @@ pub fn pill_btn(id: impl Into<ElementId>, label: impl Into<SharedString>, primar
         .justify_center();
 
     if primary {
-        // Use dark ink on bright lime/gold/cyan accents for crisp readability
-        let pal = crate::theme::current_palette();
-        let r = ((pal.accent_cta >> 16) & 0xFF) as f32;
-        let g = ((pal.accent_cta >> 8) & 0xFF) as f32;
-        let b = (pal.accent_cta & 0xFF) as f32;
-        let luma = 0.299 * r + 0.587 * g + 0.114 * b;
-        let fg = if luma > 155.0 { rgb(0x06090F) } else { rgb(0xFFFFFF) };
-
         base.bg(T::accent_cta())
-            .text_color(fg)
+            .text_color(T::cta_text())
             .font_weight(FontWeight::BOLD)
             .hover(|s| s.bg(T::accent()))
             .child(label.into())

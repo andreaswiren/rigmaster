@@ -31,7 +31,7 @@ pub fn render_settings(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                 .border_color(if active { T::accent() } else { T::border_strong() })
                 .text_size(px(10.5))
                 .font_weight(FontWeight::BOLD)
-                .text_color(if active { rgb(0x06090F) } else { T::text_sec() })
+                .text_color(if active { T::cta_text() } else { T::text_sec() })
                 .cursor_pointer()
                 .child(mode.label())
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -575,55 +575,76 @@ pub fn render_settings(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
         .clone()
         .unwrap_or_else(|| "Not detected".into());
 
-    // ===================== BRANDING & THEME ENGINE STUDIO CARD =====================
-    let mut theme_pills = div().flex().flex_wrap().gap(px(6.0));
-    for &preset in ThemePreset::all() {
-        let active = sets.brand.preset == preset && sets.brand.custom_accent_hex.is_none();
-        let pal = preset.palette();
-        theme_pills = theme_pills.child(
-            div()
-                .id(SharedString::from(format!("set-theme-{:?}", preset)))
-                .px(px(10.0))
-                .py(px(6.0))
-                .rounded(px(8.0))
-                .bg(if active { T::accent_bg() } else { T::elevated() })
-                .border_1()
-                .border_color(if active { T::accent() } else { T::border() })
-                .hover(|s| s.bg(T::hover()))
-                .cursor_pointer()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(div().w(px(9.0)).h(px(9.0)).rounded_full().bg(rgb(pal.accent)))
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(if active { T::accent() } else { T::text() })
-                                .child(preset.label()),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(px(9.5))
-                        .text_color(T::muted())
-                        .child(preset.subtitle()),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let mut b = this.backend.settings.read().brand.clone();
-                    b.preset = preset;
-                    b.custom_accent_hex = None;
-                    b.custom_cta_hex = None;
-                    this.backend.apply_and_save_brand(b);
-                    this.backend.set_toast(format!("Applied theme: {}", preset.label()));
-                    cx.notify();
-                })),
-        );
+    // ===================== BRANDING & THEME ENGINE STUDIO CARD (10 MODERN THEMES) =====================
+    let all_presets = ThemePreset::all();
+    let mut theme_rows = div().flex().flex_col().gap(px(6.0));
+    for chunk in all_presets.chunks(5) {
+        let mut row = div().flex().gap(px(6.0));
+        for &preset in chunk {
+            let active = sets.brand.preset == preset && sets.brand.custom_accent_hex.is_none();
+            let pal = preset.palette();
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!("set-theme-{:?}", preset)))
+                    .flex_1()
+                    .min_w_0()
+                    .px(px(9.0))
+                    .py(px(7.0))
+                    .rounded(px(9.0))
+                    .bg(if active { T::accent_bg() } else { T::elevated() })
+                    .border_1()
+                    .border_color(if active { T::accent() } else { T::border() })
+                    .hover(|s| s.bg(T::hover()).border_color(T::accent_border()))
+                    .cursor_pointer()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(if active { T::accent() } else { T::text() })
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .child(preset.label()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.5))
+                                    .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(rgb(pal.bg)).border_1().border_color(T::border_strong()))
+                                    .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(rgb(pal.surface)).border_1().border_color(T::border_strong()))
+                                    .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(rgb(pal.accent)))
+                                    .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(rgb(pal.ok))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(T::muted())
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(preset.subtitle()),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let mut b = this.backend.settings.read().brand.clone();
+                        b.preset = preset;
+                        b.custom_accent_hex = None;
+                        b.custom_cta_hex = None;
+                        this.backend.apply_and_save_brand(b);
+                        this.backend.set_toast(format!("Applied theme: {}", preset.label()));
+                        cx.notify();
+                    })),
+            );
+        }
+        theme_rows = theme_rows.child(row);
     }
 
     let swatches: [(&str, Option<u32>); 7] = [
@@ -673,7 +694,7 @@ pub fn render_settings(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
     }
 
     let brand_card = modular_card(
-        "White-Label Branding & Live Theme Engine (All 5 v3 Skins + Custom Pack)",
+        "White-Label Branding & Live Theme Engine (10 Modern Themes + Custom Pack)",
         shell.edit_layout,
         div()
             .flex()
@@ -701,7 +722,7 @@ pub fn render_settings(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
             .flex()
             .flex_col()
             .gap(px(9.0))
-            .child(theme_pills)
+            .child(theme_rows)
             .child(
                 div()
                     .flex()
@@ -946,7 +967,7 @@ pub fn render_settings(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
     let paths_card = modular_card(
         "Detected Paths, Storage & Diagnostics",
         shell.edit_layout,
-        div().text_size(px(10.5)).text_color(T::muted()).child("v3.0.0 · Apex Glass Rust GPUI"),
+        div().text_size(px(10.5)).text_color(T::muted()).child("v3.1.0 · 10-Theme Engine · Rust GPUI"),
         div()
             .flex()
             .flex_col()

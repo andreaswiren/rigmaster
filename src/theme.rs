@@ -3,7 +3,7 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 
-/// Built-in Rigmaster v3 Modern Design Presets (Default: Apex Glass).
+/// Built-in Rigmaster v3 Modern Design Presets (10 curated themes, Default: Apex Glass).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThemePreset {
     ApexGlass,
@@ -11,6 +11,11 @@ pub enum ThemePreset {
     TelemetryPro,
     TactileDeck,
     StealthHorizon,
+    ScuderiaRosso,
+    BritishRacingGreen,
+    PapayaWorks,
+    NordicFrost,
+    SynthwaveNightrun,
 }
 
 impl Default for ThemePreset {
@@ -27,6 +32,11 @@ impl ThemePreset {
             Self::TelemetryPro,
             Self::TactileDeck,
             Self::StealthHorizon,
+            Self::ScuderiaRosso,
+            Self::BritishRacingGreen,
+            Self::PapayaWorks,
+            Self::NordicFrost,
+            Self::SynthwaveNightrun,
         ]
     }
 
@@ -37,6 +47,11 @@ impl ThemePreset {
             Self::TelemetryPro => "Telemetry Pro",
             Self::TactileDeck => "Tactile Deck",
             Self::StealthHorizon => "Stealth Horizon",
+            Self::ScuderiaRosso => "Scuderia Rosso",
+            Self::BritishRacingGreen => "AMR Racing Green",
+            Self::PapayaWorks => "Papaya Works",
+            Self::NordicFrost => "Nordic Frost",
+            Self::SynthwaveNightrun => "Nightrun Synth",
         }
     }
 
@@ -47,6 +62,11 @@ impl ThemePreset {
             Self::TelemetryPro => "F1 Pitwall × Linear × MoTeC",
             Self::TactileDeck => "Porsche GT3 R × Teenage Eng.",
             Self::StealthHorizon => "21:9 Spatial Ultrawide",
+            Self::ScuderiaRosso => "Ferrari F80 × Maranello Carbon",
+            Self::BritishRacingGreen => "Aston Martin AMR × Silverstone",
+            Self::PapayaWorks => "McLaren Woking × Gulf Aero",
+            Self::NordicFrost => "Scandinavian Daylight Studio",
+            Self::SynthwaveNightrun => "Tokyo Expressway × Neon Glass",
         }
     }
 
@@ -176,6 +196,131 @@ impl ThemePreset {
                 cyan: 0x22D3EE,
                 radius: 12.0,
                 btn_radius: 10.0,
+            },
+            // Theme 6: Scuderia Rosso — Maranello carbon nero + Corsa Red + Modena Yellow
+            Self::ScuderiaRosso => ThemePalette {
+                bg: 0x0A0607,
+                rail: 0x110A0C,
+                canvas: 0x0C0708,
+                surface: 0x170E10,
+                elevated: 0x221418,
+                hover: 0x2E1B20,
+                active: 0x3A2027,
+                well: 0x080405,
+                border: 0x341D22,
+                border_strong: 0x522B34,
+                specular_top: 0xFF2A3C38,
+                text: 0xFAF5F5,
+                text_sec: 0xB89EA3,
+                muted: 0x7A6066,
+                accent: 0xFF2A3C,     // Corsa Red
+                accent_cta: 0xDC2626, // Deep Scuderia CTA
+                ok: 0x22C55E,
+                warn: 0xFACC15,       // Modena Yellow
+                err: 0xFF4D6A,
+                cyan: 0xFACC15,
+                radius: 9.0,
+                btn_radius: 7.0,
+            },
+            // Theme 7: AMR British Racing Green — Silverstone spruce carbon + AMR lime-mint
+            Self::BritishRacingGreen => ThemePalette {
+                bg: 0x050C0A,
+                rail: 0x091411,
+                canvas: 0x060E0B,
+                surface: 0x0D1B17,
+                elevated: 0x132721,
+                hover: 0x19342C,
+                active: 0x204238,
+                well: 0x040907,
+                border: 0x1D3B32,
+                border_strong: 0x2C594B,
+                specular_top: 0x2EE59D34,
+                text: 0xF0FAF6,
+                text_sec: 0x94B8AC,
+                muted: 0x577A6E,
+                accent: 0x2EE59D,     // AMR Mint
+                accent_cta: 0x84CC16, // AMR Lime Flash
+                ok: 0x2EE59D,
+                warn: 0xFBBF24,
+                err: 0xFB7185,
+                cyan: 0x5EEAD4,
+                radius: 12.0,
+                btn_radius: 999.0,
+            },
+            // Theme 8: Papaya Works — Woking warm carbon + McLaren Papaya Orange + Gulf Aero Cyan
+            Self::PapayaWorks => ThemePalette {
+                bg: 0x0B0A09,
+                rail: 0x12100E,
+                canvas: 0x0D0B0A,
+                surface: 0x171412,
+                elevated: 0x211D1A,
+                hover: 0x2B2521,
+                active: 0x352E28,
+                well: 0x080706,
+                border: 0x332B24,
+                border_strong: 0x4E4136,
+                specular_top: 0xFF800038,
+                text: 0xFAF7F2,
+                text_sec: 0xB5A89C,
+                muted: 0x7A6F66,
+                accent: 0xFF8000,     // McLaren Papaya
+                accent_cta: 0xEA580C,
+                ok: 0x34D399,
+                warn: 0xFBBF24,
+                err: 0xF43F5E,
+                cyan: 0x38BDF8,       // Gulf Blue telemetry
+                radius: 10.0,
+                btn_radius: 8.0,
+            },
+            // Theme 9: Nordic Frost — Clean Scandinavian Daylight Modern Light Theme
+            Self::NordicFrost => ThemePalette {
+                bg: 0xE8EEF5,
+                rail: 0xDFE7F0,
+                canvas: 0xEEF3F8,
+                surface: 0xFFFFFF,
+                elevated: 0xF4F7FB,
+                hover: 0xE6EEF8,
+                active: 0xD7E5F7,
+                well: 0xEBF0F6,
+                border: 0xCBD5E1,
+                border_strong: 0x94A3B8,
+                specular_top: 0x2563EB2E,
+                text: 0x0F172A,
+                text_sec: 0x475569,
+                muted: 0x64748B,
+                accent: 0x2563EB,     // Nordic Cobalt
+                accent_cta: 0x1D4ED8,
+                ok: 0x059669,
+                warn: 0xD97706,
+                err: 0xDC2626,
+                cyan: 0x0284C7,
+                radius: 12.0,
+                btn_radius: 999.0,
+            },
+            // Theme 10: Nightrun Synth — Tokyo Expressway midnight violet + neon magenta & cyber cyan
+            Self::SynthwaveNightrun => ThemePalette {
+                bg: 0x080510,
+                rail: 0x0F0A1D,
+                canvas: 0x0A0614,
+                surface: 0x140E26,
+                elevated: 0x1E1538,
+                hover: 0x281D4A,
+                active: 0x33245E,
+                well: 0x07040E,
+                border: 0x2E1F54,
+                border_strong: 0x4A3185,
+                specular_top: 0xF43F9E40,
+                text: 0xF8F4FF,
+                text_sec: 0xB4A2D6,
+                muted: 0x766499,
+                accent: 0xF43F9E,     // Neon Magenta
+                accent_cta: 0xD946EF, // Electric Fuchsia CTA
+                ok: 0x22E58B,
+                warn: 0xFACC15,
+                err: 0xFF3B6B,
+                cyan: 0x00F0FF,       // Cyber Cyan
+                radius: 14.0,
+                btn_radius: 999.0,
             },
         }
     }
@@ -341,6 +486,19 @@ impl PitwallTheme {
 
     pub fn radius() -> f32 { current_palette().radius }
     pub fn btn_radius() -> f32 { current_palette().btn_radius }
+
+    /// High-contrast ink color (dark or white) automatically matched against `accent_cta` luminance.
+    pub fn cta_text() -> Rgba {
+        let c = current_palette().accent_cta;
+        let r = ((c >> 16) & 0xFF) as f32;
+        let g = ((c >> 8) & 0xFF) as f32;
+        let b = (c & 0xFF) as f32;
+        if (0.299 * r + 0.587 * g + 0.114 * b) > 152.0 {
+            rgb(0x06090F)
+        } else {
+            rgb(0xFFFFFF)
+        }
+    }
 
     pub fn sim_color(sim: &str) -> u32 {
         match sim {
