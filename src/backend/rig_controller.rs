@@ -1,6 +1,144 @@
 use crate::backend::hardware_inputs::HardwareTelemetrySnapshot;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::time::Instant;
+
+fn default_true() -> bool {
+    true
+}
+
+/// What happens when pressing the bound Big Screen Toggle button while Big Screen is open & visible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BigScreenMinimizeAction {
+    MinimizeToTaskbar,
+    HideToTray,
+    ExitToDesktop,
+}
+
+impl Default for BigScreenMinimizeAction {
+    fn default() -> Self {
+        Self::MinimizeToTaskbar
+    }
+}
+
+impl BigScreenMinimizeAction {
+    pub fn all() -> &'static [Self] {
+        &[Self::MinimizeToTaskbar, Self::HideToTray, Self::ExitToDesktop]
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::MinimizeToTaskbar => "Minimize to Taskbar",
+            Self::HideToTray => "Hide to Tray",
+            Self::ExitToDesktop => "Exit to Desktop",
+        }
+    }
+}
+
+/// Identifies a specific hardware button on any DirectInput/HID sim-rig device
+/// (steering wheel, button box, sequential shifter, gamepad, etc.).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ButtonBinding {
+    pub device_vid: u16,
+    pub device_pid: u16,
+    pub device_name: String,
+    /// 1-based HID button number (e.g. 12 = B12)
+    pub button_id: u32,
+}
+
+impl ButtonBinding {
+    pub fn short_label(&self) -> String {
+        let dev = if self.device_name.len() > 22 {
+            format!("{}…", &self.device_name[..21])
+        } else if self.device_name.is_empty() {
+            format!("{:04X}:{:04X}", self.device_vid, self.device_pid)
+        } else {
+            self.device_name.clone()
+        };
+        format!("{dev} · B{}", self.button_id)
+    }
+
+    pub fn compact_badge(&self) -> String {
+        format!("B{}", self.button_id)
+    }
+}
+
+/// Human-readable name for a Win32 Virtual-Key code.
+pub fn vk_name(vk: u32) -> String {
+    match vk {
+        0x08 => "Backspace".into(),
+        0x09 => "Tab".into(),
+        0x0D => "Enter".into(),
+        0x13 => "Pause".into(),
+        0x14 => "CapsLock".into(),
+        0x1B => "Esc".into(),
+        0x20 => "Space".into(),
+        0x21 => "PgUp".into(),
+        0x22 => "PgDn".into(),
+        0x23 => "End".into(),
+        0x24 => "Home".into(),
+        0x25 => "Left".into(),
+        0x26 => "Up".into(),
+        0x27 => "Right".into(),
+        0x28 => "Down".into(),
+        0x2C => "PrtSc".into(),
+        0x2D => "Insert".into(),
+        0x2E => "Delete".into(),
+        0x30..=0x39 => format!("{}", (vk as u8) as char),
+        0x41..=0x5A => format!("{}", (vk as u8) as char),
+        0x60..=0x69 => format!("Num{}", vk - 0x60),
+        0x6A => "Num*".into(),
+        0x6B => "Num+".into(),
+        0x6D => "Num-".into(),
+        0x6E => "Num.".into(),
+        0x6F => "Num/".into(),
+        0x70..=0x87 => format!("F{}", vk - 0x6F),
+        0x90 => "NumLock".into(),
+        0x91 => "ScrollLock".into(),
+        0xBA => ";".into(),
+        0xBB => "=".into(),
+        0xBC => ",".into(),
+        0xBD => "-".into(),
+        0xBE => ".".into(),
+        0xBF => "/".into(),
+        0xC0 => "`".into(),
+        0xDB => "[".into(),
+        0xDC => "\\".into(),
+        0xDD => "]".into(),
+        0xDE => "'".into(),
+        _ => format!("VK 0x{vk:02X}"),
+    }
+}
+
+/// Global Win32 async key state check (works even when Rigmaster is minimized or hidden to tray).
+#[cfg(windows)]
+pub fn is_vk_down(vk: u32) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
+}
+
+#[cfg(not(windows))]
+pub fn is_vk_down(_vk: u32) -> bool {
+    false
+}
+
+/// Scans bindable keyboard virtual-key codes currently held down (excluding mouse buttons & bare modifiers).
+pub fn scan_pressed_vks() -> Vec<u32> {
+    let mut out = Vec::new();
+    for vk in 0x08u32..=0xDFu32 {
+        // Skip Shift/Ctrl/Alt/Win bare modifiers so users bind a concrete trigger key
+        if matches!(
+            vk,
+            0x10..=0x12 | 0x5B..=0x5D | 0xA0..=0xA5
+        ) {
+            continue;
+        }
+        if is_vk_down(vk) {
+            out.push(vk);
+        }
+    }
+    out
+}
 
 /// Driving-Rig Controller Mapping Configuration for Fullscreen Big Screen Cockpit Mode.
 /// Ships with the Recommended Driving Rig Layout (DD2 + PBME + ClubSport V3 + Moza HBP + Moza SGP),
@@ -26,6 +164,18 @@ pub struct RigControllerConfig {
     pub paddle_right_btn: u32, // default 6 (Fanatec PBME right paddle)
     pub confirm_btn: u32,      // default 27 (FunkySwitch press / confirm)
     pub fix_all_btn: u32,      // default 1 (Quick Fix All)
+    /// Optional wheel / shifter / button-box button bound to open & minimize Big Screen globally
+    #[serde(default)]
+    pub bigscreen_toggle_hid: Option<ButtonBinding>,
+    /// Optional global keyboard Virtual-Key bound to open & minimize Big Screen (e.g. F11 = 0x7A)
+    #[serde(default)]
+    pub bigscreen_toggle_vk: Option<u32>,
+    /// Behavior when pressing the toggle button while Big Screen is currently visible
+    #[serde(default)]
+    pub bigscreen_minimize_action: BigScreenMinimizeAction,
+    /// Prevent accidental Big Screen popup while a racing sim is actively running
+    #[serde(default = "default_true")]
+    pub bigscreen_toggle_ignore_in_game: bool,
 }
 
 impl Default for RigControllerConfig {
@@ -57,6 +207,20 @@ impl RigControllerConfig {
             paddle_right_btn: 6,
             confirm_btn: 27,
             fix_all_btn: 1,
+            bigscreen_toggle_hid: None,
+            bigscreen_toggle_vk: None,
+            bigscreen_minimize_action: BigScreenMinimizeAction::MinimizeToTaskbar,
+            bigscreen_toggle_ignore_in_game: true,
+        }
+    }
+
+    /// Compact summary of active Big Screen Open/Minimize bindings for HUD legends.
+    pub fn bigscreen_toggle_hint(&self) -> Option<String> {
+        match (&self.bigscreen_toggle_hid, self.bigscreen_toggle_vk) {
+            (Some(h), Some(vk)) => Some(format!("{} / {}", h.compact_badge(), vk_name(vk))),
+            (Some(h), None) => Some(h.compact_badge()),
+            (None, Some(vk)) => Some(vk_name(vk)),
+            (None, None) => None,
         }
     }
 }
@@ -333,5 +497,301 @@ impl RigControllerEngine {
         self.last_buttons = hw.wheel_buttons.clone();
 
         actions
+    }
+}
+
+/// Outcome of polling the global Big Screen Open/Minimize button watcher.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BigScreenToggleEvent {
+    None,
+    BoundHid(ButtonBinding),
+    BoundKey(u32),
+    LearnTimedOut,
+    LearnCancelled,
+    ToggleBigScreen { source_label: String },
+}
+
+/// Always-on 30Hz watcher that handles:
+/// 1. Interactive non-blocking "Press any wheel/rig button..." or "Press any key..." binding capture
+/// 2. Global rising-edge detection (with 350ms debounce) so the bound button works even when
+///    Rigmaster is minimized to taskbar, hidden in the tray, or in Desktop mode.
+pub struct BigScreenToggleWatcher {
+    learning_hid: bool,
+    learning_key: bool,
+    learn_started: Option<Instant>,
+    learn_baseline_hid: HashSet<(u16, u16, u32)>,
+    learn_baseline_vks: HashSet<u32>,
+    prev_hid_down: bool,
+    prev_vk_down: bool,
+    last_trigger: Option<Instant>,
+}
+
+impl BigScreenToggleWatcher {
+    pub fn new() -> Self {
+        Self {
+            learning_hid: false,
+            learning_key: false,
+            learn_started: None,
+            learn_baseline_hid: HashSet::new(),
+            learn_baseline_vks: HashSet::new(),
+            prev_hid_down: false,
+            prev_vk_down: false,
+            last_trigger: None,
+        }
+    }
+
+    pub fn is_learning_hid(&self) -> bool {
+        self.learning_hid
+    }
+
+    pub fn is_learning_key(&self) -> bool {
+        self.learning_key
+    }
+
+    pub fn start_learn_hid(&mut self, hw: &HardwareTelemetrySnapshot) {
+        self.learning_hid = true;
+        self.learning_key = false;
+        self.learn_started = Some(Instant::now());
+        self.learn_baseline_hid = collect_all_hid_buttons(hw)
+            .into_iter()
+            .map(|(vid, pid, _, btn)| (vid, pid, btn))
+            .collect();
+    }
+
+    pub fn start_learn_key(&mut self) {
+        self.learning_key = true;
+        self.learning_hid = false;
+        self.learn_started = Some(Instant::now());
+        self.learn_baseline_vks = scan_pressed_vks().into_iter().collect();
+    }
+
+    pub fn cancel_learn(&mut self) {
+        self.learning_hid = false;
+        self.learning_key = false;
+        self.learn_started = None;
+    }
+
+    pub fn poll(
+        &mut self,
+        hw: &HardwareTelemetrySnapshot,
+        cfg: &RigControllerConfig,
+        game_running: bool,
+    ) -> BigScreenToggleEvent {
+        // 1. Non-blocking Learn Mode for Wheel / Rig HID Button
+        if self.learning_hid {
+            if self
+                .learn_started
+                .map(|t| t.elapsed().as_secs() >= 12)
+                .unwrap_or(false)
+            {
+                self.cancel_learn();
+                return BigScreenToggleEvent::LearnTimedOut;
+            }
+            if is_vk_down(0x1B) {
+                self.cancel_learn();
+                return BigScreenToggleEvent::LearnCancelled;
+            }
+            let current = collect_all_hid_buttons(hw);
+            // Update baseline if a previously-held button was released
+            let cur_keys: HashSet<(u16, u16, u32)> =
+                current.iter().map(|(v, p, _, b)| (*v, *p, *b)).collect();
+            self.learn_baseline_hid.retain(|k| cur_keys.contains(k));
+
+            for (vid, pid, name, btn) in current {
+                if !self.learn_baseline_hid.contains(&(vid, pid, btn)) {
+                    self.cancel_learn();
+                    // Latch prev_hid_down = true so releasing/holding the just-bound button doesn't fire immediately
+                    self.prev_hid_down = true;
+                    self.last_trigger = Some(Instant::now());
+                    return BigScreenToggleEvent::BoundHid(ButtonBinding {
+                        device_vid: vid,
+                        device_pid: pid,
+                        device_name: name,
+                        button_id: btn,
+                    });
+                }
+            }
+            return BigScreenToggleEvent::None;
+        }
+
+        // 2. Non-blocking Learn Mode for Global Keyboard Key
+        if self.learning_key {
+            if self
+                .learn_started
+                .map(|t| t.elapsed().as_secs() >= 12)
+                .unwrap_or(false)
+            {
+                self.cancel_learn();
+                return BigScreenToggleEvent::LearnTimedOut;
+            }
+            let pressed = scan_pressed_vks();
+            let cur_set: HashSet<u32> = pressed.iter().copied().collect();
+            self.learn_baseline_vks.retain(|k| cur_set.contains(k));
+
+            for vk in pressed {
+                if !self.learn_baseline_vks.contains(&vk) {
+                    self.cancel_learn();
+                    if vk == 0x1B {
+                        return BigScreenToggleEvent::LearnCancelled;
+                    }
+                    self.prev_vk_down = true;
+                    self.last_trigger = Some(Instant::now());
+                    return BigScreenToggleEvent::BoundKey(vk);
+                }
+            }
+            return BigScreenToggleEvent::None;
+        }
+
+        // 3. Normal Global Rising-Edge Trigger Detection
+        let hid_down = cfg
+            .bigscreen_toggle_hid
+            .as_ref()
+            .map(|b| is_hid_binding_down(hw, b))
+            .unwrap_or(false);
+        let vk_down = cfg.bigscreen_toggle_vk.map(is_vk_down).unwrap_or(false);
+
+        let hid_rising = hid_down && !self.prev_hid_down;
+        let vk_rising = vk_down && !self.prev_vk_down;
+        self.prev_hid_down = hid_down;
+        self.prev_vk_down = vk_down;
+
+        if game_running && cfg.bigscreen_toggle_ignore_in_game {
+            return BigScreenToggleEvent::None;
+        }
+
+        let cooldown_ok = self
+            .last_trigger
+            .map(|t| t.elapsed().as_millis() >= 380)
+            .unwrap_or(true);
+        if !cooldown_ok {
+            return BigScreenToggleEvent::None;
+        }
+
+        if hid_rising {
+            self.last_trigger = Some(Instant::now());
+            let lbl = cfg
+                .bigscreen_toggle_hid
+                .as_ref()
+                .map(|b| b.short_label())
+                .unwrap_or_else(|| "Rig Button".into());
+            return BigScreenToggleEvent::ToggleBigScreen { source_label: lbl };
+        }
+        if vk_rising {
+            self.last_trigger = Some(Instant::now());
+            let lbl = cfg
+                .bigscreen_toggle_vk
+                .map(vk_name)
+                .unwrap_or_else(|| "Hotkey".into());
+            return BigScreenToggleEvent::ToggleBigScreen { source_label: lbl };
+        }
+
+        BigScreenToggleEvent::None
+    }
+}
+
+fn collect_all_hid_buttons(hw: &HardwareTelemetrySnapshot) -> Vec<(u16, u16, String, u32)> {
+    let mut out = Vec::new();
+    for j in &hw.joysticks {
+        for &btn in &j.active_buttons {
+            out.push((j.vid, j.pid, j.name.clone(), btn));
+        }
+    }
+    // Fallback if wheel buttons arrived outside joysticks list
+    if out.is_empty() && !hw.wheel_buttons.is_empty() {
+        for &btn in &hw.wheel_buttons {
+            out.push((0, 0, "Steering Wheel".into(), btn));
+        }
+    }
+    out
+}
+
+fn is_hid_binding_down(hw: &HardwareTelemetrySnapshot, binding: &ButtonBinding) -> bool {
+    if binding.device_vid == 0 && binding.device_pid == 0 {
+        return hw.wheel_buttons.contains(&binding.button_id);
+    }
+    for j in &hw.joysticks {
+        if j.vid == binding.device_vid
+            && j.pid == binding.device_pid
+            && j.active_buttons.contains(&binding.button_id)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::hardware_inputs::DetectedJoystick;
+
+    fn mock_hw_with_btn(vid: u16, pid: u16, name: &str, btns: Vec<u32>) -> HardwareTelemetrySnapshot {
+        let mut hw = HardwareTelemetrySnapshot::default();
+        hw.joysticks.push(DetectedJoystick {
+            id: 0,
+            name: name.into(),
+            vid,
+            pid,
+            num_axes: 4,
+            num_buttons: 32,
+            x: 0.5,
+            y: 0.5,
+            z: 0.5,
+            rx: 0.5,
+            ry: 0.5,
+            rz: 0.5,
+            s0: 0.0,
+            s1: 0.0,
+            pov_deg: None,
+            buttons_mask: 0,
+            active_buttons: btns.clone(),
+        });
+        hw.wheel_buttons = btns;
+        hw
+    }
+
+    #[test]
+    fn test_learn_and_rising_edge_toggle() {
+        let mut watcher = BigScreenToggleWatcher::new();
+        let mut cfg = RigControllerConfig::recommended();
+
+        // Start learn while B1 is already held -> should ignore B1 and capture B12
+        let hw_init = mock_hw_with_btn(0x0EB7, 0x0007, "Fanatec DD2", vec![1]);
+        watcher.start_learn_hid(&hw_init);
+        assert_eq!(watcher.poll(&hw_init, &cfg, false), BigScreenToggleEvent::None);
+
+        let hw_press = mock_hw_with_btn(0x0EB7, 0x0007, "Fanatec DD2", vec![1, 12]);
+        let ev = watcher.poll(&hw_press, &cfg, false);
+        assert_eq!(
+            ev,
+            BigScreenToggleEvent::BoundHid(ButtonBinding {
+                device_vid: 0x0EB7,
+                device_pid: 0x0007,
+                device_name: "Fanatec DD2".into(),
+                button_id: 12,
+            })
+        );
+        if let BigScreenToggleEvent::BoundHid(b) = ev {
+            cfg.bigscreen_toggle_hid = Some(b);
+        }
+
+        // Still held -> no immediate re-trigger
+        assert_eq!(watcher.poll(&hw_press, &cfg, false), BigScreenToggleEvent::None);
+
+        // Release, clear cooldown, press while game is running -> suppressed when ignore_in_game = true
+        let hw_rel = mock_hw_with_btn(0x0EB7, 0x0007, "Fanatec DD2", vec![]);
+        assert_eq!(watcher.poll(&hw_rel, &cfg, false), BigScreenToggleEvent::None);
+        watcher.last_trigger = None;
+        assert_eq!(watcher.poll(&hw_press, &cfg, true), BigScreenToggleEvent::None);
+
+        // Release and press with no game running -> fires ToggleBigScreen!
+        assert_eq!(watcher.poll(&hw_rel, &cfg, false), BigScreenToggleEvent::None);
+        watcher.last_trigger = None;
+        match watcher.poll(&hw_press, &cfg, false) {
+            BigScreenToggleEvent::ToggleBigScreen { source_label } => {
+                assert!(source_label.contains("B12"));
+            }
+            other => panic!("expected ToggleBigScreen, got {other:?}"),
+        }
     }
 }

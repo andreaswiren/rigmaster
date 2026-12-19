@@ -209,6 +209,25 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
                 )
                 .child(
                     div()
+                        .id("bs-minimize-btn")
+                        .px(px(11.0))
+                        .py(px(4.5))
+                        .rounded(px(999.0))
+                        .bg(T::elevated())
+                        .border_1()
+                        .border_color(T::border_strong())
+                        .hover(|s| s.bg(T::hover()).border_color(T::accent()))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(T::text())
+                        .cursor_pointer()
+                        .child("— Minimize")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.minimize_big_screen(cx);
+                        })),
+                )
+                .child(
+                    div()
                         .id("bs-exit-desktop")
                         .px(px(11.0))
                         .py(px(4.5))
@@ -978,6 +997,14 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
         .child(drawer_apps);
 
     // ===================== 5. RECOMMENDED RIG CONTROLLER FOOTER LEGEND =====================
+    let toggle_hint = shell
+        .backend
+        .settings
+        .read()
+        .rig_controller
+        .bigscreen_toggle_hint()
+        .map(|h| format!("   ·   {h}: Open/Min"))
+        .unwrap_or_default();
     let footer_legend = div()
         .px(px(14.0))
         .py(px(8.0))
@@ -994,7 +1021,9 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
         .text_size(px(10.5))
         .text_color(T::text_sec())
         .child("◄► STEER (±20°): Select Sim   ·   HOLD GAS (>70%): Launch   ·   BRAKE: Back")
-        .child("HBP HANDBRAKE: Pitwall Fixes   ·   SGP ▲▼: Row   ·   PADDLES: DD2 Slot   ·   CLUTCH: HUD");
+        .child(format!(
+            "HBP HANDBRAKE: Pitwall Fixes   ·   SGP ▲▼: Row   ·   PADDLES: DD2 Slot   ·   CLUTCH: HUD{toggle_hint}"
+        ));
 
     // Outer full-bleed Apex Glass canvas with Surround-safe centered cockpit container
     div()

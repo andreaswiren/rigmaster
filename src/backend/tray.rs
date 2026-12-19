@@ -26,6 +26,51 @@ pub fn main_hwnd() -> isize {
     MAIN_HWND.load(Ordering::Relaxed)
 }
 
+pub fn is_main_window_visible_and_open() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+        let h = MAIN_HWND.load(Ordering::Relaxed);
+        if h != 0 {
+            let hwnd = HWND(h as *mut _);
+            return unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() };
+        }
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+pub fn minimize_main_window() {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            HWND_NOTOPMOST, SW_MINIMIZE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+            ShowWindow,
+        };
+        let h = MAIN_HWND.load(Ordering::Relaxed);
+        if h != 0 {
+            let hwnd = HWND(h as *mut _);
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_NOTOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            }
+        }
+    }
+}
+
 pub fn hide_main_window() {
     #[cfg(windows)]
     {
@@ -93,8 +138,8 @@ pub fn set_bigscreen_window_mode(enter: bool, always_on_top: bool) {
             GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow,
         };
         use windows::Win32::UI::WindowsAndMessaging::{
-            GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED,
-            SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow,
+            GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, SW_RESTORE, SW_SHOW,
+            SWP_FRAMECHANGED, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow,
         };
 
         let h = MAIN_HWND.load(Ordering::Relaxed);
@@ -105,12 +150,14 @@ pub fn set_bigscreen_window_mode(enter: bool, always_on_top: bool) {
         unsafe {
             if enter {
                 let mut r = RECT::default();
-                if GetWindowRect(hwnd, &mut r).is_ok() {
+                if !IsIconic(hwnd).as_bool() && GetWindowRect(hwnd, &mut r).is_ok() {
                     let mut saved = SAVED_DESKTOP_RECT.lock();
-                    if saved.is_none() && (r.right - r.left) < 2600 {
+                    if saved.is_none() && r.left > -10000 && (r.right - r.left) < 2600 {
                         *saved = Some((r.left, r.top, r.right - r.left, r.bottom - r.top));
                     }
                 }
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = ShowWindow(hwnd, SW_RESTORE);
                 let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
                 let mut mi = MONITORINFO {
                     cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -126,8 +173,6 @@ pub fn set_bigscreen_window_mode(enter: bool, always_on_top: bool) {
                 } else {
                     (0, 0, 1920, 1080)
                 };
-                let _ = ShowWindow(hwnd, SW_SHOW);
-                let _ = ShowWindow(hwnd, SW_RESTORE);
                 let _ = SetWindowPos(
                     hwnd,
                     Some(if always_on_top {

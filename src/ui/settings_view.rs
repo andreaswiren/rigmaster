@@ -1,5 +1,5 @@
 use crate::backend::autostart::{self, StartupMode};
-use crate::backend::rig_controller::RigControllerConfig;
+use crate::backend::rig_controller::{BigScreenMinimizeAction, RigControllerConfig, vk_name};
 use crate::backend::social_status::{DiscordStatus, SteamStatus};
 use crate::backend::{paths, tray};
 use crate::state::OsdPosition;
@@ -773,9 +773,17 @@ pub fn render_settings(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                 pill_btn("set-rig-rec", "↺ Apply Recommended Rig Layout", false).on_click(cx.listener(
                     |this, _, _, cx| {
                         let mut s = this.backend.settings.write();
+                        let prev_hid = s.rig_controller.bigscreen_toggle_hid.clone();
+                        let prev_vk = s.rig_controller.bigscreen_toggle_vk;
+                        let prev_act = s.rig_controller.bigscreen_minimize_action;
+                        let prev_ig = s.rig_controller.bigscreen_toggle_ignore_in_game;
                         s.rig_controller = RigControllerConfig::recommended();
+                        s.rig_controller.bigscreen_toggle_hid = prev_hid;
+                        s.rig_controller.bigscreen_toggle_vk = prev_vk;
+                        s.rig_controller.bigscreen_minimize_action = prev_act;
+                        s.rig_controller.bigscreen_toggle_ignore_in_game = prev_ig;
                         s.save();
-                        this.backend.set_toast("Applied Recommended Driving Rig Layout (DD2 + V3 + HBP + SGP)");
+                        this.backend.set_toast("Applied Recommended Driving Rig Layout (preserved Big Screen toggle binding)");
                         cx.notify();
                     },
                 )),
@@ -844,7 +852,362 @@ pub fn render_settings(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                     .child(rig_map_chip("PBME Paddles (B5 / B6)", "Cycle DD2 Slot S_1..S_5", rig.enabled, "set-rm-all", cx.listener(|this, _, _, cx| {
                         let mut s = this.backend.settings.write(); s.rig_controller.enabled = !s.rig_controller.enabled; s.save(); cx.notify();
                     }))),
-            ),
+            )
+            // Global Big Screen Open / Minimize Button & Hotkey Binding Panel
+            .child({
+                let learn_hid = shell.bs_toggle_watcher.is_learning_hid();
+                let learn_key = shell.bs_toggle_watcher.is_learning_key();
+                let hid_label = rig
+                    .bigscreen_toggle_hid
+                    .as_ref()
+                    .map(|b| b.short_label())
+                    .unwrap_or_else(|| "Unbound".into());
+                let key_label = rig
+                    .bigscreen_toggle_vk
+                    .map(vk_name)
+                    .unwrap_or_else(|| "Unbound".into());
+                let min_action = rig.bigscreen_minimize_action;
+
+                let mut min_action_pills = div().flex().flex_wrap().gap(px(5.0));
+                for &act in BigScreenMinimizeAction::all() {
+                    let active = min_action == act;
+                    min_action_pills = min_action_pills.child(
+                        pill_btn(
+                            SharedString::from(format!("set-bs-minact-{:?}", act)),
+                            act.label(),
+                            active,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let mut s = this.backend.settings.write();
+                            s.rig_controller.bigscreen_minimize_action = act;
+                            s.save();
+                            this.backend.set_toast(format!(
+                                "Big Screen toggle when open → {}",
+                                act.label()
+                            ));
+                            cx.notify();
+                        })),
+                    );
+                }
+
+                let mut quick_keys = div().flex().items_center().gap(px(4.0));
+                for (vk, lbl) in [(0x78u32, "F9"), (0x79, "F10"), (0x7A, "F11"), (0x7B, "F12")] {
+                    let active = rig.bigscreen_toggle_vk == Some(vk);
+                    quick_keys = quick_keys.child(
+                        pill_btn(SharedString::from(format!("set-bs-vk-{vk}")), lbl, active)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.bs_toggle_watcher.cancel_learn();
+                                let mut s = this.backend.settings.write();
+                                s.rig_controller.bigscreen_toggle_vk = Some(vk);
+                                s.save();
+                                this.backend.set_toast(format!(
+                                    "Bound Big Screen Open/Minimize hotkey → {lbl}"
+                                ));
+                                cx.notify();
+                            })),
+                    );
+                }
+
+                div()
+                    .p(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(T::elevated())
+                    .border_1()
+                    .border_color(if learn_hid || learn_key {
+                        T::warn()
+                    } else {
+                        T::border_strong()
+                    })
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(T::text())
+                                            .child("Open & Minimize Big Screen — Global Button / Hotkey Binding"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(T::muted())
+                                            .child("Press your bound steering wheel button, shifter/button-box input, or keyboard key anytime (even minimized) to open or minimize Big Screen."),
+                                    ),
+                            )
+                            .child(
+                                pill_btn("set-bs-test-toggle", "⤢ Test Toggle", false).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.toggle_big_screen_open_or_minimize(
+                                            Some("Manual Test"),
+                                            cx,
+                                        );
+                                    }),
+                                ),
+                            ),
+                    )
+                    // Row 1: Wheel / Rig HID Button Binding
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .p(px(8.0))
+                            .rounded(px(6.0))
+                            .bg(T::surface())
+                            .border_1()
+                            .border_color(if learn_hid { T::warn() } else { T::border() })
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(T::text_sec())
+                                            .child("Wheel / Rig Button:"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(9.0))
+                                            .py(px(3.0))
+                                            .rounded(px(999.0))
+                                            .bg(if learn_hid {
+                                                T::warn_bg()
+                                            } else if rig.bigscreen_toggle_hid.is_some() {
+                                                T::accent_bg()
+                                            } else {
+                                                T::elevated()
+                                            })
+                                            .border_1()
+                                            .border_color(if learn_hid {
+                                                T::warn()
+                                            } else if rig.bigscreen_toggle_hid.is_some() {
+                                                T::accent_border()
+                                            } else {
+                                                T::border()
+                                            })
+                                            .font_family("Consolas")
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(if learn_hid {
+                                                T::warn()
+                                            } else if rig.bigscreen_toggle_hid.is_some() {
+                                                T::accent()
+                                            } else {
+                                                T::muted()
+                                            })
+                                            .child(if learn_hid {
+                                                "● Listening… Press any wheel / rig button (Esc cancels)".into()
+                                            } else {
+                                                format!("🎮 {hid_label}")
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .child(
+                                        pill_btn(
+                                            "set-bs-bind-hid",
+                                            if learn_hid {
+                                                "✕ Cancel Listen"
+                                            } else {
+                                                "🎯 Bind Wheel / Rig Button"
+                                            },
+                                            !learn_hid,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if this.bs_toggle_watcher.is_learning_hid() {
+                                                this.bs_toggle_watcher.cancel_learn();
+                                                this.backend.set_toast("Button bind cancelled");
+                                            } else {
+                                                let hw = this.backend.snapshot.read().hardware.clone();
+                                                this.bs_toggle_watcher.start_learn_hid(&hw);
+                                                this.backend.set_toast(
+                                                    "Press any steering wheel, shifter, or button-box button now…",
+                                                );
+                                            }
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(pill_btn("set-bs-clear-hid", "Clear", false).on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.bs_toggle_watcher.cancel_learn();
+                                            let mut s = this.backend.settings.write();
+                                            s.rig_controller.bigscreen_toggle_hid = None;
+                                            s.save();
+                                            this.backend
+                                                .set_toast("Cleared Big Screen wheel/rig button");
+                                            cx.notify();
+                                        }),
+                                    )),
+                            ),
+                    )
+                    // Row 2: Global Keyboard Hotkey Binding (optional)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .p(px(8.0))
+                            .rounded(px(6.0))
+                            .bg(T::surface())
+                            .border_1()
+                            .border_color(if learn_key { T::warn() } else { T::border() })
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(T::text_sec())
+                                            .child("Global Keyboard Key:"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(9.0))
+                                            .py(px(3.0))
+                                            .rounded(px(999.0))
+                                            .bg(if learn_key {
+                                                T::warn_bg()
+                                            } else if rig.bigscreen_toggle_vk.is_some() {
+                                                T::accent_bg()
+                                            } else {
+                                                T::elevated()
+                                            })
+                                            .border_1()
+                                            .border_color(if learn_key {
+                                                T::warn()
+                                            } else if rig.bigscreen_toggle_vk.is_some() {
+                                                T::accent_border()
+                                            } else {
+                                                T::border()
+                                            })
+                                            .font_family("Consolas")
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(if learn_key {
+                                                T::warn()
+                                            } else if rig.bigscreen_toggle_vk.is_some() {
+                                                T::accent()
+                                            } else {
+                                                T::muted()
+                                            })
+                                            .child(if learn_key {
+                                                "● Listening… Press any key (Esc cancels)".into()
+                                            } else {
+                                                format!("⌨ {key_label}")
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .child(quick_keys)
+                                    .child(
+                                        pill_btn(
+                                            "set-bs-bind-key",
+                                            if learn_key {
+                                                "✕ Cancel"
+                                            } else {
+                                                "⌨ Bind Any Key"
+                                            },
+                                            false,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if this.bs_toggle_watcher.is_learning_key() {
+                                                this.bs_toggle_watcher.cancel_learn();
+                                                this.backend.set_toast("Hotkey bind cancelled");
+                                            } else {
+                                                this.bs_toggle_watcher.start_learn_key();
+                                                this.backend.set_toast(
+                                                    "Press any keyboard key to bind (Esc cancels)…",
+                                                );
+                                            }
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(pill_btn("set-bs-clear-key", "Clear", false).on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.bs_toggle_watcher.cancel_learn();
+                                            let mut s = this.backend.settings.write();
+                                            s.rig_controller.bigscreen_toggle_vk = None;
+                                            s.save();
+                                            this.backend
+                                                .set_toast("Cleared Big Screen keyboard hotkey");
+                                            cx.notify();
+                                        }),
+                                    )),
+                            ),
+                    )
+                    // Row 3: Minimize behavior + In-game safety toggle
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(T::text_sec())
+                                            .child("When Big Screen is open:"),
+                                    )
+                                    .child(min_action_pills),
+                            )
+                            .child(
+                                pill_btn(
+                                    "set-bs-ignore-ingame",
+                                    if rig.bigscreen_toggle_ignore_in_game {
+                                        "✓ Safe In-Game (Ignored while sim runs)"
+                                    } else {
+                                        "⚠ Active In-Game"
+                                    },
+                                    rig.bigscreen_toggle_ignore_in_game,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let mut s = this.backend.settings.write();
+                                    s.rig_controller.bigscreen_toggle_ignore_in_game =
+                                        !s.rig_controller.bigscreen_toggle_ignore_in_game;
+                                    s.save();
+                                    cx.notify();
+                                })),
+                            ),
+                    )
+            }),
     );
 
     // ===================== STEAM & DISCORD STATUS CONTROL CARD =====================

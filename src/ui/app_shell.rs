@@ -1,6 +1,9 @@
 use crate::backend::{
     autostart, config_timeline, marvin_ffb, nvidia_surround,
-    rig_controller::{RigControllerEngine, RigControllerVisualState, RigNavAction},
+    rig_controller::{
+        BigScreenMinimizeAction, BigScreenToggleEvent, BigScreenToggleWatcher,
+        RigControllerEngine, RigControllerVisualState, RigNavAction, vk_name,
+    },
     system_health, tray,
 };
 use crate::state::{ActiveWorkspace, AppBackend, OsdPosition};
@@ -48,6 +51,7 @@ pub struct RigmasterShell {
     bs_needs_window_sync: bool,
     pub rig_engine: RigControllerEngine,
     pub rig_visual: RigControllerVisualState,
+    pub bs_toggle_watcher: BigScreenToggleWatcher,
     last_watchdog_running: bool,
     overlay_window: Option<AnyWindowHandle>,
     osd_window: Option<AnyWindowHandle>,
@@ -179,6 +183,7 @@ impl RigmasterShell {
             bs_needs_window_sync: start_bigscreen,
             rig_engine: RigControllerEngine::new(),
             rig_visual: RigControllerVisualState::default(),
+            bs_toggle_watcher: BigScreenToggleWatcher::new(),
             last_watchdog_running: false,
             overlay_window: None,
             osd_window: None,
@@ -201,6 +206,45 @@ impl RigmasterShell {
             self.backend.set_toast("Returned to Desktop Pitwall");
         }
         cx.notify();
+    }
+
+    pub fn minimize_big_screen(&mut self, cx: &mut Context<Self>) {
+        let action = self.backend.settings.read().rig_controller.bigscreen_minimize_action;
+        match action {
+            BigScreenMinimizeAction::MinimizeToTaskbar => {
+                tray::minimize_main_window();
+                self.backend.set_toast("Big Screen minimized to taskbar");
+            }
+            BigScreenMinimizeAction::HideToTray => {
+                tray::set_main_window_topmost(false);
+                tray::hide_main_window();
+                self.backend.set_toast("Big Screen hidden to system tray");
+            }
+            BigScreenMinimizeAction::ExitToDesktop => {
+                self.set_big_screen(false, cx);
+                return;
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_big_screen_open_or_minimize(
+        &mut self,
+        source: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let currently_open_bs = self.big_screen_mode && tray::is_main_window_visible_and_open();
+        if currently_open_bs {
+            self.minimize_big_screen(cx);
+            if let Some(src) = source {
+                self.backend.set_toast(format!("Big Screen minimized ({src})"));
+            }
+        } else {
+            self.set_big_screen(true, cx);
+            if let Some(src) = source {
+                self.backend.set_toast(format!("Big Screen opened ({src})"));
+            }
+        }
     }
 
     fn pump_watchdog_and_rig(&mut self, cx: &mut Context<Self>) {
@@ -238,10 +282,52 @@ impl RigmasterShell {
         }
         self.last_watchdog_running = wd_running;
 
-        // Driving-Rig Controller Navigation (active ONLY in Big Screen when no game is running)
-        let actions = self
-            .rig_engine
-            .update(&hw, &rig_cfg, self.big_screen_mode && !wd_running);
+        // Global Big Screen Open / Minimize Toggle Button & Learn Mode (active even when minimized / on desktop!)
+        match self.bs_toggle_watcher.poll(&hw, &rig_cfg, wd_running) {
+            BigScreenToggleEvent::None => {}
+            BigScreenToggleEvent::BoundHid(binding) => {
+                let label = binding.short_label();
+                {
+                    let mut s = self.backend.settings.write();
+                    s.rig_controller.bigscreen_toggle_hid = Some(binding);
+                    s.save();
+                }
+                self.backend
+                    .set_toast(format!("Bound Big Screen Open/Minimize → {label}"));
+                cx.notify();
+            }
+            BigScreenToggleEvent::BoundKey(vk) => {
+                let kname = vk_name(vk);
+                {
+                    let mut s = self.backend.settings.write();
+                    s.rig_controller.bigscreen_toggle_vk = Some(vk);
+                    s.save();
+                }
+                self.backend
+                    .set_toast(format!("Bound Big Screen Open/Minimize hotkey → {kname}"));
+                cx.notify();
+            }
+            BigScreenToggleEvent::LearnTimedOut => {
+                self.backend
+                    .set_toast("Button bind timed out (no input pressed)");
+                cx.notify();
+            }
+            BigScreenToggleEvent::LearnCancelled => {
+                self.backend.set_toast("Button bind cancelled");
+                cx.notify();
+            }
+            BigScreenToggleEvent::ToggleBigScreen { source_label } => {
+                self.toggle_big_screen_open_or_minimize(Some(&source_label), cx);
+                return;
+            }
+        }
+
+        // Driving-Rig Controller Navigation (active ONLY in Big Screen when visible and no game is running)
+        let actions = self.rig_engine.update(
+            &hw,
+            &rig_cfg,
+            self.big_screen_mode && !wd_running && tray::is_main_window_visible_and_open(),
+        );
         self.rig_visual = self.rig_engine.visual.clone();
 
         for act in actions {
