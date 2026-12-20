@@ -700,15 +700,16 @@ pub fn build_rgb_flag_led_report(left: &[u32; 3], right: &[u32; 3]) -> [u8; 64] 
     tx
 }
 
-/// Builds the 8-byte Fanatec legacy wheel RevLED bitmask report (`[0x01, 0xF8, 0x09, 0x08, hi, lo, 0, 0]`).
+/// Builds the 8-byte Fanatec legacy wheel RevLED bitmask report (`[0x01, 0xF8, 0x09, 0x08, lo, hi, 0, 0]`).
+/// Fanatec's legacy `col01` RevLED bitmask is 16-bit little-endian (bit 0 = LED 1 .. bit 8 = LED 9).
 pub fn build_legacy_rev_led_report(mask: u16) -> [u8; 8] {
     [
         0x01,
         0xF8,
         0x09,
         0x08,
-        ((mask >> 8) & 0xFF) as u8,
         (mask & 0xFF) as u8,
+        ((mask >> 8) & 0xFF) as u8,
         0x00,
         0x00,
     ]
@@ -868,6 +869,119 @@ fn send_report_8(h: windows::Win32::Foundation::HANDLE, tx: &[u8; 8]) -> bool {
 }
 
 #[cfg(windows)]
+struct FanatecSdkLedBridge {
+    _lib: libloading::Library,
+    is_connected: unsafe extern "C" fn() -> i32,
+    connect: unsafe extern "C" fn() -> i32,
+    set_rev_leds: unsafe extern "C" fn(*const u32, i32) -> i32,
+    set_flag_leds: unsafe extern "C" fn(*const u32, i32) -> i32,
+    clear_all_leds: unsafe extern "C" fn() -> i32,
+}
+
+#[cfg(windows)]
+static SDK_LED_BRIDGE: std::sync::OnceLock<Option<std::sync::Mutex<FanatecSdkLedBridge>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(windows)]
+fn get_sdk_led_bridge() -> Option<&'static std::sync::Mutex<FanatecSdkLedBridge>> {
+    SDK_LED_BRIDGE
+        .get_or_init(|| {
+            let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    candidates.push(dir.join("RigmasterFanatec.dll"));
+                }
+            }
+            candidates.push(std::path::PathBuf::from("RigmasterFanatec.dll"));
+            candidates.push(std::path::PathBuf::from(
+                r"src\Rigmaster.Fanatec.Native\bin\x64\Release\RigmasterFanatec.dll",
+            ));
+
+            for path in candidates {
+                if !path.exists() {
+                    continue;
+                }
+                unsafe {
+                    if let Ok(lib) = libloading::Library::new(&path) {
+                        let Ok(is_connected) =
+                            lib.get::<unsafe extern "C" fn() -> i32>(b"Fsb_IsConnected\0").map(|f| *f)
+                        else {
+                            continue;
+                        };
+                        let Ok(connect) =
+                            lib.get::<unsafe extern "C" fn() -> i32>(b"Fsb_Connect\0").map(|f| *f)
+                        else {
+                            continue;
+                        };
+                        let Ok(set_rev_leds) = lib
+                            .get::<unsafe extern "C" fn(*const u32, i32) -> i32>(b"Fsb_SetRevLeds\0")
+                            .map(|f| *f)
+                        else {
+                            continue;
+                        };
+                        let Ok(set_flag_leds) = lib
+                            .get::<unsafe extern "C" fn(*const u32, i32) -> i32>(b"Fsb_SetFlagLeds\0")
+                            .map(|f| *f)
+                        else {
+                            continue;
+                        };
+                        let Ok(clear_all_leds) = lib
+                            .get::<unsafe extern "C" fn() -> i32>(b"Fsb_ClearAllLeds\0")
+                            .map(|f| *f)
+                        else {
+                            continue;
+                        };
+                        return Some(std::sync::Mutex::new(FanatecSdkLedBridge {
+                            _lib: lib,
+                            is_connected,
+                            connect,
+                            set_rev_leds,
+                            set_flag_leds,
+                            clear_all_leds,
+                        }));
+                    }
+                }
+            }
+            None
+        })
+        .as_ref()
+}
+
+#[cfg(windows)]
+fn send_led_frame_via_sdk(rev_rgb: &[u32; 9], flag_left: &[u32; 3], flag_right: &[u32; 3]) -> bool {
+    let Some(mtx) = get_sdk_led_bridge() else {
+        return false;
+    };
+    let Ok(guard) = mtx.lock() else {
+        return false;
+    };
+    unsafe {
+        if (guard.is_connected)() == 0 {
+            if (guard.connect)() != 0 {
+                return false;
+            }
+        }
+        let all_zero = rev_rgb.iter().all(|&c| c == 0)
+            && flag_left.iter().all(|&c| c == 0)
+            && flag_right.iter().all(|&c| c == 0);
+        if all_zero {
+            return (guard.clear_all_leds)() == 0;
+        }
+        let rc_rev = (guard.set_rev_leds)(rev_rgb.as_ptr(), 9);
+        let flags6: [u32; 6] = [
+            flag_left[0],
+            flag_left[1],
+            flag_left[2],
+            flag_right[0],
+            flag_right[1],
+            flag_right[2],
+        ];
+        let rc_flg = (guard.set_flag_leds)(flags6.as_ptr(), 6);
+        rc_rev == 0 || rc_flg == 0
+    }
+}
+
+#[cfg(windows)]
 fn send_led_frame(
     path64: Option<&str>,
     path8: Option<&str>,
@@ -875,7 +989,14 @@ fn send_led_frame(
     flag_left: &[u32; 3],
     flag_right: &[u32; 3],
 ) -> bool {
-    let mut sent_any = false;
+    // Priority 1: Official Fanatec SDK (IFSCmdLedRevs + IFSCmdLedFlag via RigmasterFanatec.dll).
+    // Uses Fanatec's exact driver color/index mapping with zero col01/col03 packet conflict!
+    if send_led_frame_via_sdk(rev_rgb, flag_left, flag_right) {
+        return true;
+    }
+
+    // Priority 2: Pure-Rust 64-byte RGB HID (`col03`). Do NOT send conflicting legacy `col01`
+    // packets afterward when `col03` succeeds, as that causes PBME/Formula RGB LEDs to blink!
     if let Some(p64) = path64 {
         let r_rev = build_rgb_rev_led_report(rev_rgb);
         let r_flg = build_rgb_flag_led_report(flag_left, flag_right);
@@ -886,9 +1007,11 @@ fn send_led_frame(
         })
         .unwrap_or(false)
         {
-            sent_any = true;
+            return true;
         }
     }
+
+    // Priority 3: Legacy monochrome 8-byte HID (`col01`) only for older non-RGB wheelbases/rims
     if let Some(p8) = path8 {
         let mut mask = 0u16;
         for (i, &c) in rev_rgb.iter().enumerate() {
@@ -905,10 +1028,10 @@ fn send_led_frame(
         })
         .unwrap_or(false)
         {
-            sent_any = true;
+            return true;
         }
     }
-    sent_any
+    false
 }
 
 /// Immediately clears all Fanatec RevLEDs, FlagLEDs, and Wheelbase LEDs across both
@@ -1041,6 +1164,24 @@ pub fn run_rev_led_test(
             let _ = send_led_frame(p64.as_deref(), p8.as_deref(), &rev, &fl, &fr);
         };
 
+        // Hold a frame while gently refreshing every 45ms so FanatecService / SimHub never flicker over it
+        let hold_frame = |rev: [u32; 9], fl: [u32; 3], fr: [u32; 3], ms: u64| -> bool {
+            emit(rev, fl, fr);
+            let mut remaining = ms;
+            while remaining > 0 {
+                let slice = remaining.min(45);
+                if sleep_check(slice) {
+                    return true;
+                }
+                remaining = remaining.saturating_sub(slice);
+                if remaining > 0 {
+                    #[cfg(windows)]
+                    let _ = send_led_frame(p64.as_deref(), p8.as_deref(), &rev, &fl, &fr);
+                }
+            }
+            false
+        };
+
         // Classic motorsport 9-LED strip palette: 3 Green -> 3 Amber/Yellow -> 2 Red -> 1 Cyan/Blue shift
         const RPM_PALETTE: [u32; 9] = [
             0x22C55E, 0x22C55E, 0x22C55E, 0xFACC15, 0xFACC15, 0xF59E0B, 0xEF4444, 0xEF4444,
@@ -1049,12 +1190,13 @@ pub fn run_rev_led_test(
 
         match pattern {
             RevLedTestPattern::RpmSweep => {
-                // Sweep up 1..=9
+                // Clear cleanly first before starting sweep 1..=9
+                let _ = hold_frame([0; 9], [0; 3], [0; 3], 60);
+                // Sweep up 1..=9 smoothly in exact order
                 let mut rev = [0u32; 9];
                 for i in 0..9 {
                     rev[i] = RPM_PALETTE[i];
-                    emit(rev, [0; 3], [0; 3]);
-                    if sleep_check(110) {
+                    if hold_frame(rev, [0; 3], [0; 3], 135) {
                         break;
                     }
                 }
@@ -1064,24 +1206,21 @@ pub fn run_rev_led_test(
                         break;
                     }
                     let flash_col = if f % 2 == 0 { 0x38BDF8 } else { 0xEF4444 };
-                    emit([flash_col; 9], [flash_col; 3], [flash_col; 3]);
-                    if sleep_check(115) {
+                    if hold_frame([flash_col; 9], [flash_col; 3], [flash_col; 3], 130) {
                         break;
                     }
-                    emit([0; 9], [0; 3], [0; 3]);
-                    if sleep_check(85) {
+                    if hold_frame([0; 9], [0; 3], [0; 3], 95) {
                         break;
                     }
                 }
-                // Sweep back down 9..0
+                // Sweep back down 9..0 smoothly
                 let mut rev_dn = RPM_PALETTE;
                 for i in (0..9).rev() {
                     if stop_flag.load(Ordering::Relaxed) {
                         break;
                     }
                     rev_dn[i] = 0;
-                    emit(rev_dn, [0; 3], [0; 3]);
-                    if sleep_check(65) {
+                    if hold_frame(rev_dn, [0; 3], [0; 3], 85) {
                         break;
                     }
                 }
@@ -1099,17 +1238,13 @@ pub fn run_rev_led_test(
                         break;
                     }
                     preview.write().last_action = format!("Testing {name}…");
-                    // Flash Left -> Right -> Both
-                    emit([0; 9], [col; 3], [0; 3]);
-                    if sleep_check(180) {
+                    if hold_frame([0; 9], [col; 3], [0; 3], 210) {
                         break;
                     }
-                    emit([0; 9], [0; 3], [col; 3]);
-                    if sleep_check(180) {
+                    if hold_frame([0; 9], [0; 3], [col; 3], 210) {
                         break;
                     }
-                    emit([0, 0, 0, col, col, col, 0, 0, 0], [col; 3], [col; 3]);
-                    if sleep_check(260) {
+                    if hold_frame([0, 0, 0, col, col, col, 0, 0, 0], [col; 3], [col; 3], 280) {
                         break;
                     }
                 }
@@ -1119,12 +1254,10 @@ pub fn run_rev_led_test(
                     if stop_flag.load(Ordering::Relaxed) {
                         break;
                     }
-                    emit([col; 9], [col; 3], [col; 3]);
-                    if sleep_check(320) {
+                    if hold_frame([col; 9], [col; 3], [col; 3], 340) {
                         break;
                     }
-                    emit([0; 9], [0; 3], [0; 3]);
-                    if sleep_check(120) {
+                    if hold_frame([0; 9], [0; 3], [0; 3], 130) {
                         break;
                     }
                 }
@@ -1178,6 +1311,6 @@ mod tests {
         assert_eq!((flg[9], flg[10]), (0xF8, 0x00)); // Left flag 1 Blue
 
         let leg = build_legacy_rev_led_report(0x01FF);
-        assert_eq!(leg, [0x01, 0xF8, 0x09, 0x08, 0x01, 0xFF, 0x00, 0x00]);
+        assert_eq!(leg, [0x01, 0xF8, 0x09, 0x08, 0xFF, 0x01, 0x00, 0x00]);
     }
 }

@@ -543,7 +543,11 @@ impl AppBackend {
                 #[cfg(windows)]
                 let mut fanatec_hid = crate::backend::fanatec_hid_tuning::FanatecHidTuning::new();
                 let mut hw_poller = crate::backend::hardware_inputs::LiveHardwarePoller::new();
-                let mut tick: u64 = 0;
+                let mut last_meter_poll = std::time::Instant::now() - std::time::Duration::from_secs(1);
+                let mut last_fanatec_fast = std::time::Instant::now() - std::time::Duration::from_secs(1);
+                let mut last_fanatec_full = std::time::Instant::now() - std::time::Duration::from_secs(5);
+                let mut last_hw_publish = std::time::Instant::now() - std::time::Duration::from_secs(1);
+                let mut did_initial_hw = false;
                 let mut cached_fanatec = fanatec_bridge
                     .as_ref()
                     .map(|b| b.snapshot())
@@ -554,12 +558,17 @@ impl AppBackend {
                 }
 
                 loop {
+                    let now_loop = std::time::Instant::now();
                     let in_game_paused =
                         paused_flg.load(Ordering::Relaxed) && !hud_flg.load(Ordering::Relaxed);
 
                     // Heavy 30Hz WASAPI peak meter runs only when Pitwall HUD or desktop UI is active
                     #[cfg(windows)]
-                    if !in_game_paused {
+                    if !in_game_paused
+                        && now_loop.duration_since(last_meter_poll)
+                            >= std::time::Duration::from_millis(33)
+                    {
+                        last_meter_poll = now_loop;
                         if let Some(req) = dev_req.write().take() {
                             meter.select_device(req);
                         }
@@ -740,7 +749,11 @@ impl AppBackend {
                         if let Some(msg) = last_msg {
                             snap.write().last_toast = Some(msg);
                         }
-                    } else if in_game_paused {
+                    } else if in_game_paused
+                        && now_loop.duration_since(last_fanatec_fast)
+                            >= std::time::Duration::from_millis(190)
+                    {
+                        last_fanatec_fast = now_loop;
                         // Lightweight ~5Hz Fanatec HID tuning check while in-game (~0.0% CPU, live FFB OSD!)
                         #[cfg(windows)]
                         if let Some(slot) = fanatec_hid.read_active_slot() {
@@ -757,7 +770,12 @@ impl AppBackend {
                                 fanatec_updated = true;
                             }
                         }
-                    } else if tick % 60 == 0 {
+                    } else if !in_game_paused
+                        && now_loop.duration_since(last_fanatec_full)
+                            >= std::time::Duration::from_secs(2)
+                    {
+                        last_fanatec_full = now_loop;
+                        last_fanatec_fast = now_loop;
                         if let Some(b) = &fanatec_bridge {
                             cached_fanatec = b.snapshot();
                         }
@@ -766,7 +784,11 @@ impl AppBackend {
                             cached_fanatec.apply_hid_slot(&slot, fanatec_hid.slots_cache.clone());
                         }
                         fanatec_updated = true;
-                    } else if tick % 6 == 0 {
+                    } else if !in_game_paused
+                        && now_loop.duration_since(last_fanatec_fast)
+                            >= std::time::Duration::from_millis(190)
+                    {
+                        last_fanatec_fast = now_loop;
                         #[cfg(windows)]
                         if let Some(slot) = fanatec_hid.read_active_slot() {
                             cached_fanatec.apply_hid_slot(&slot, fanatec_hid.slots_cache.clone());
@@ -794,15 +816,20 @@ impl AppBackend {
                         }
                     }
 
-                    if in_game_paused {
-                        // Keep snapshot's Fanatec tuning fresh without polling DirectInput8 axes at 30Hz
+                    let (hb_cfg, mouse_cfg) = {
+                        let s = sets.read();
+                        (s.handbrake.clone(), s.wheel_mouse.clone())
+                    };
+
+                    if in_game_paused && !mouse_cfg.enabled && did_initial_hw {
+                        // Keep snapshot's Fanatec tuning fresh without polling DirectInput8 axes
                         if fanatec_updated {
                             snap.write().hardware.fanatec = cached_fanatec.clone();
                         }
-                        tick = tick.wrapping_add(1);
                         std::thread::sleep(std::time::Duration::from_millis(180));
                         continue;
                     }
+                    did_initial_hw = true;
 
                     let do_recal = *recal_flag.read();
                     if do_recal {
@@ -815,10 +842,6 @@ impl AppBackend {
                         hw_poller.reset_tested_buttons();
                     }
 
-                    let (hb_cfg, mouse_cfg) = {
-                        let s = sets.read();
-                        (s.handbrake.clone(), s.wheel_mouse.clone())
-                    };
                     let hw = hw_poller.poll(&hb_cfg, &mouse_cfg, cached_fanatec.clone());
 
                     // Extract learn_target BEFORE if-let so RwLockReadGuard is dropped before write()!
@@ -842,10 +865,23 @@ impl AppBackend {
                         }
                     }
 
-                    snap.write().hardware = hw;
+                    // Publish UI hardware snapshot at ~50Hz (or immediately on Fanatec update / button learn)
+                    if fanatec_updated
+                        || learn_opt.is_some()
+                        || now_loop.duration_since(last_hw_publish)
+                            >= std::time::Duration::from_millis(20)
+                    {
+                        last_hw_publish = now_loop;
+                        snap.write().hardware = hw;
+                    }
 
-                    tick = tick.wrapping_add(1);
-                    std::thread::sleep(std::time::Duration::from_millis(33));
+                    // Run at 4ms (~240Hz!) when Rigmaster wheel mouse emulation is active for silky
+                    // 240Hz cursor glide; otherwise 25ms (~40Hz) for crisp hardware telemetry.
+                    std::thread::sleep(std::time::Duration::from_millis(if mouse_cfg.enabled {
+                        4
+                    } else {
+                        25
+                    }));
                 }
             });
         }

@@ -1088,32 +1088,60 @@ pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                     ),
             )
             .child(
-                pill_btn(
-                    "mouse-emul-toggle",
-                    if mouse_cfg.enabled {
-                        "● Rigmaster Mouse Emulation ON (Disable)"
-                    } else if native_mouse_on {
-                        "Fanatec Native ON — Click to Override"
-                    } else {
-                        "Enable Rigmaster Wheel Mouse Emulation"
-                    },
-                    !mouse_cfg.enabled && !native_mouse_on,
-                )
-                .w_full()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    let next = {
-                        let mut s = this.backend.settings.write();
-                        s.wheel_mouse.enabled = !s.wheel_mouse.enabled;
-                        s.save();
-                        s.wheel_mouse.enabled
-                    };
-                    this.backend.set_toast(if next {
-                        "Rigmaster Wheel Mouse Emulation ENABLED (Stick Rx/Ry + POV Hat)"
-                    } else {
-                        "Rigmaster Wheel Mouse Emulation disabled"
-                    });
-                    cx.notify();
-                })),
+                div()
+                    .flex()
+                    .gap(px(5.0))
+                    .child(
+                        pill_btn(
+                            "mouse-enable-fanatec-native",
+                            if native_mouse_on && !mouse_cfg.enabled {
+                                "● Fanatec Native ON"
+                            } else {
+                                "🖱 Enable Fanatec Native"
+                            },
+                            !native_mouse_on && !mouse_cfg.enabled,
+                        )
+                        .flex_1()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            {
+                                let mut s = this.backend.settings.write();
+                                s.wheel_mouse.enabled = false;
+                                s.save();
+                            }
+                            this.backend.request_recalibrate_hw();
+                            match crate::backend::hardware_inputs::open_fanatec_native_mouse_settings() {
+                                Ok(msg) => this.backend.set_toast(msg),
+                                Err(e) => this.backend.set_toast(e),
+                            }
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        pill_btn(
+                            "mouse-emul-toggle",
+                            if mouse_cfg.enabled {
+                                "⚡ Rigmaster 240Hz: ON"
+                            } else {
+                                "⚡ Rigmaster 240Hz: OFF"
+                            },
+                            mouse_cfg.enabled,
+                        )
+                        .flex_1()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let next = {
+                                let mut s = this.backend.settings.write();
+                                s.wheel_mouse.enabled = !s.wheel_mouse.enabled;
+                                s.save();
+                                s.wheel_mouse.enabled
+                            };
+                            this.backend.set_toast(if next {
+                                "Rigmaster 240Hz Sub-Pixel Mouse Emulation ENABLED"
+                            } else {
+                                "Rigmaster Mouse Emulation disabled (Fanatec native driver free)"
+                            });
+                            cx.notify();
+                        })),
+                    ),
             )
             .child(
                 div()

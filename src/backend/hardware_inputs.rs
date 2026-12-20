@@ -938,6 +938,12 @@ pub struct LiveHardwarePoller {
     native_mouse_state: FanatecMouseEmulDetect,
     native_mouse_moves: u64,
     stick_deflect_static_ticks: u32,
+    // 240Hz sub-pixel fractional accumulation & velocity smoothing for buttery cursor motion
+    mouse_rem_x: f32,
+    mouse_rem_y: f32,
+    mouse_smooth_vx: f32,
+    mouse_smooth_vy: f32,
+    last_mouse_tick: std::time::Instant,
 }
 
 impl LiveHardwarePoller {
@@ -957,6 +963,11 @@ impl LiveHardwarePoller {
             native_mouse_state: FanatecMouseEmulDetect::Untested,
             native_mouse_moves: 0,
             stick_deflect_static_ticks: 0,
+            mouse_rem_x: 0.0,
+            mouse_rem_y: 0.0,
+            mouse_smooth_vx: 0.0,
+            mouse_smooth_vy: 0.0,
+            last_mouse_tick: std::time::Instant::now(),
         }
     }
 
@@ -1110,38 +1121,64 @@ impl LiveHardwarePoller {
             snap.fanatec_native_mouse_state = self.native_mouse_state;
             snap.fanatec_native_mouse_moves = self.native_mouse_moves;
 
-            // Native Fanatec Wheel Mouse Emulation (Win32 SendInput — active even when minimized!)
+            // High-Rate (~240Hz) Sub-Pixel Wheel Mouse Emulation (Win32 SendInput — smooth even on 240Hz displays!)
+            let now_mouse = std::time::Instant::now();
+            let dt = now_mouse
+                .duration_since(self.last_mouse_tick)
+                .as_secs_f32()
+                .clamp(0.001, 0.05);
+            self.last_mouse_tick = now_mouse;
+
             if mouse_cfg.enabled && self.warmup_ticks >= 12 {
                 snap.mouse_emul_active = true;
-                let mut vx = 0.0f32;
-                let mut vy = 0.0f32;
+                // Velocity in pixels/second (speed_px=14 -> ~840 px/s peak; responsive curve for fine & fast aim)
+                let peak_pps = mouse_cfg.speed_px * 60.0;
+                let mut target_vx = 0.0f32;
+                let mut target_vy = 0.0f32;
 
                 if mouse_cfg.use_analog_stick {
                     let dz = mouse_cfg.deadzone.clamp(0.05, 0.45);
-                    if sx.abs() > dz {
-                        let t = ((sx.abs() - dz) / (1.0 - dz)).clamp(0.0, 1.0);
-                        vx += sx.signum() * t * t * mouse_cfg.speed_px;
-                    }
-                    if sy.abs() > dz {
-                        let t = ((sy.abs() - dz) / (1.0 - dz)).clamp(0.0, 1.0);
-                        vy += sy.signum() * t * t * mouse_cfg.speed_px;
+                    let mag = (sx * sx + sy * sy).sqrt();
+                    if mag > dz {
+                        let norm_mag = ((mag - dz) / (1.0 - dz)).clamp(0.0, 1.0);
+                        // Radial precision curve: gentle micro-control near center + swift traverse at full lock
+                        let curve = norm_mag * norm_mag * 0.72 + norm_mag * 0.28;
+                        target_vx += (sx / mag) * curve * peak_pps;
+                        target_vy += (sy / mag) * curve * peak_pps;
                     }
                 }
                 if mouse_cfg.use_pov_hat {
                     if let Some(deg) = wj.pov_deg {
                         let rad = (deg as f32).to_radians();
-                        vx += rad.sin() * (mouse_cfg.speed_px * 0.72);
-                        vy += -rad.cos() * (mouse_cfg.speed_px * 0.72);
+                        target_vx += rad.sin() * (peak_pps * 0.72);
+                        target_vy += -rad.cos() * (peak_pps * 0.72);
                     }
                 }
 
-                let dx = vx.round() as i32;
-                let dy = vy.round() as i32;
-                if dx != 0 || dy != 0 {
-                    send_mouse_move(dx, dy);
-                    self.mouse_cursor_moves = self.mouse_cursor_moves.saturating_add(1);
-                    snap.mouse_emul_moving = true;
-                    snap.mouse_emul_last_delta = (dx, dy);
+                // Smooth exponential filter (tau ~22ms: eliminates steppy jitter while stopping crisply)
+                if target_vx == 0.0 && target_vy == 0.0 {
+                    self.mouse_smooth_vx = 0.0;
+                    self.mouse_smooth_vy = 0.0;
+                    self.mouse_rem_x = 0.0;
+                    self.mouse_rem_y = 0.0;
+                } else {
+                    let alpha = 1.0 - (-dt * 45.0).exp();
+                    self.mouse_smooth_vx += (target_vx - self.mouse_smooth_vx) * alpha;
+                    self.mouse_smooth_vy += (target_vy - self.mouse_smooth_vy) * alpha;
+
+                    self.mouse_rem_x += self.mouse_smooth_vx * dt;
+                    self.mouse_rem_y += self.mouse_smooth_vy * dt;
+
+                    let dx = self.mouse_rem_x.trunc() as i32;
+                    let dy = self.mouse_rem_y.trunc() as i32;
+                    if dx != 0 || dy != 0 {
+                        self.mouse_rem_x -= dx as f32;
+                        self.mouse_rem_y -= dy as f32;
+                        send_mouse_move(dx, dy);
+                        self.mouse_cursor_moves = self.mouse_cursor_moves.saturating_add(1);
+                        snap.mouse_emul_moving = true;
+                        snap.mouse_emul_last_delta = (dx, dy);
+                    }
                 }
 
                 let left_now = mouse_cfg.left_click_btn > 0
@@ -1157,6 +1194,10 @@ impl LiveHardwarePoller {
                     self.prev_mouse_right = right_now;
                 }
             } else {
+                self.mouse_smooth_vx = 0.0;
+                self.mouse_smooth_vy = 0.0;
+                self.mouse_rem_x = 0.0;
+                self.mouse_rem_y = 0.0;
                 if self.prev_mouse_left {
                     send_mouse_button(true, false);
                     self.prev_mouse_left = false;
@@ -1366,4 +1407,80 @@ fn send_mouse_button(left: bool, down: bool) {
     }
     #[cfg(not(windows))]
     let _ = (left, down);
+}
+
+/// Brings up the official Fanatec App (or Windows Game Controllers `joy.cpl` fallback) so the user
+/// can enable Fanatec's native kernel Virtual Mouse driver (`Steering Wheel -> Mouse Emulation`)
+/// while Rigmaster disables its own SendInput override and monitors native stick movement live.
+pub fn open_fanatec_native_mouse_settings() -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let fanatec_candidates = [
+            r"C:\Program Files\Fanatec\FanatecUI\UI\Fanatec.exe",
+            r"C:\Program Files (x86)\Fanatec\FanatecUI\UI\Fanatec.exe",
+            r"C:\Program Files\Fanatec\Fanatec Control Panel\FanatecControlPanel.exe",
+        ];
+
+        // First try to restore/focus an already-running Fanatec App window
+        let restored = unsafe {
+            use windows::core::BOOL;
+            use windows::Win32::Foundation::{HWND, LPARAM};
+            use windows::Win32::UI::WindowsAndMessaging::{
+                EnumWindows, GetWindowTextW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE,
+                SW_SHOW,
+            };
+
+            let mut target: HWND = HWND::default();
+            unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+                let mut buf = [0u16; 128];
+                let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
+                if len > 0 {
+                    let title = String::from_utf16_lossy(&buf[..len as usize]);
+                    let tl = title.trim().to_ascii_lowercase();
+                    if tl == "fanatec" || tl == "fanatec control panel" {
+                        let out = lparam.0 as *mut HWND;
+                        unsafe {
+                            *out = hwnd;
+                        }
+                        return BOOL(0);
+                    }
+                }
+                BOOL(1)
+            }
+            let _ = EnumWindows(Some(enum_cb), LPARAM(&mut target as *mut HWND as isize));
+            if !target.0.is_null() {
+                let _ = ShowWindow(target, if IsIconic(target).as_bool() { SW_RESTORE } else { SW_SHOW });
+                let _ = SetForegroundWindow(target);
+                true
+            } else {
+                false
+            }
+        };
+
+        if restored {
+            return Ok("Rigmaster override OFF — brought up Fanatec App (enable Steering Wheel → Mouse Emulation, then nudge stick)".into());
+        }
+
+        for path in fanatec_candidates {
+            if std::path::Path::new(path).exists() {
+                if std::process::Command::new(path).spawn().is_ok() {
+                    return Ok("Rigmaster override OFF — opened Fanatec App (enable Steering Wheel → Mouse Emulation, then nudge stick)".into());
+                }
+            }
+        }
+
+        // Fallback: open Windows Game Controllers (`joy.cpl`) for legacy Fanatec driver properties
+        let _ = std::process::Command::new("rundll32.exe")
+            .args(["shell32.dll,Control_RunDLL", "joy.cpl"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+        Ok("Rigmaster override OFF — opened Fanatec Game Controller Properties (enable Mouse Emulation)".into())
+    }
+    #[cfg(not(windows))]
+    {
+        Ok("Switched to Fanatec Native Mouse mode".into())
+    }
 }
