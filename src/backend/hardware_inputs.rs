@@ -62,6 +62,10 @@ impl MozaHandbrakeConfig {
     }
 }
 
+fn default_invert_x() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WheelMouseConfig {
     pub enabled: bool,
@@ -71,6 +75,12 @@ pub struct WheelMouseConfig {
     pub deadzone: f32,
     pub left_click_btn: u32,
     pub right_click_btn: u32,
+    /// Fanatec PBME / ClubSport analog thumbstick `Rx` is inverted horizontally on DirectInput8
+    /// (pushing right lowers `Rx` from 0.5 -> 0.0), so `invert_x` defaults to `true`.
+    #[serde(default = "default_invert_x")]
+    pub invert_x: bool,
+    #[serde(default)]
+    pub invert_y: bool,
 }
 
 impl Default for WheelMouseConfig {
@@ -83,6 +93,8 @@ impl Default for WheelMouseConfig {
             deadzone: 0.14,
             left_click_btn: 27,
             right_click_btn: 28,
+            invert_x: true,
+            invert_y: false,
         }
     }
 }
@@ -1060,9 +1072,12 @@ impl LiveHardwarePoller {
             snap.wheel_tested_buttons = self.tested_wheel_buttons.iter().copied().collect();
             snap.wheel_pov_deg = wj.pov_deg;
 
-            // Analog stick (Rx/Ry) normalized -1.0..+1.0 around learned rest position
-            let sx = ((wj.rx - rest[3]) * 2.0).clamp(-1.0, 1.0);
-            let sy = ((wj.ry - rest[4]) * 2.0).clamp(-1.0, 1.0);
+            // Analog stick (Rx/Ry) normalized -1.0..+1.0 around learned rest position.
+            // Fanatec DirectInput8 `Rx` decreases when pushing right, so `invert_x` defaults to `true`.
+            let raw_sx = ((wj.rx - rest[3]) * 2.0).clamp(-1.0, 1.0);
+            let raw_sy = ((wj.ry - rest[4]) * 2.0).clamp(-1.0, 1.0);
+            let sx = if mouse_cfg.invert_x { -raw_sx } else { raw_sx };
+            let sy = if mouse_cfg.invert_y { -raw_sy } else { raw_sy };
             snap.wheel_stick_x = if sx.abs() < 0.04 { 0.0 } else { sx };
             snap.wheel_stick_y = if sy.abs() < 0.04 { 0.0 } else { sy };
 

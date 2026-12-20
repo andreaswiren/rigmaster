@@ -1118,18 +1118,20 @@ pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(6.0))
+                    .gap(px(5.0))
                     .text_size(px(10.0))
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .gap(px(4.0))
                             .child(
                                 pill_btn(
                                     "mouse-src-stick",
-                                    if mouse_cfg.use_analog_stick { "✓ Stick Rx/Ry" } else { "Stick Rx/Ry" },
+                                    if mouse_cfg.use_analog_stick { "✓ Stick" } else { "Stick" },
                                     false,
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1142,13 +1144,53 @@ pub fn render_hardware(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                             .child(
                                 pill_btn(
                                     "mouse-src-pov",
-                                    if mouse_cfg.use_pov_hat { "✓ POV Hat" } else { "POV Hat" },
+                                    if mouse_cfg.use_pov_hat { "✓ POV" } else { "POV" },
                                     false,
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     let mut s = this.backend.settings.write();
                                     s.wheel_mouse.use_pov_hat = !s.wheel_mouse.use_pov_hat;
                                     s.save();
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                pill_btn(
+                                    "mouse-inv-x",
+                                    if mouse_cfg.invert_x { "✓ Flip X" } else { "Flip X" },
+                                    false,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let next = {
+                                        let mut s = this.backend.settings.write();
+                                        s.wheel_mouse.invert_x = !s.wheel_mouse.invert_x;
+                                        s.save();
+                                        s.wheel_mouse.invert_x
+                                    };
+                                    this.backend.set_toast(format!(
+                                        "Wheel Mouse X-Axis Invert: {}",
+                                        if next { "ON (Fanatec standard)" } else { "OFF" }
+                                    ));
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                pill_btn(
+                                    "mouse-inv-y",
+                                    if mouse_cfg.invert_y { "✓ Flip Y" } else { "Flip Y" },
+                                    false,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let next = {
+                                        let mut s = this.backend.settings.write();
+                                        s.wheel_mouse.invert_y = !s.wheel_mouse.invert_y;
+                                        s.save();
+                                        s.wheel_mouse.invert_y
+                                    };
+                                    this.backend.set_toast(format!(
+                                        "Wheel Mouse Y-Axis Invert: {}",
+                                        if next { "ON" } else { "OFF" }
+                                    ));
                                     cx.notify();
                                 })),
                             ),
