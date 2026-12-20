@@ -44,6 +44,90 @@ pub fn is_main_window_visible_and_open() -> bool {
     }
 }
 
+/// Returns true when the main Rigmaster window is currently the active foreground window.
+pub fn is_main_window_foreground() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+        let h = MAIN_HWND.load(Ordering::Relaxed);
+        if h != 0 {
+            let fg = unsafe { GetForegroundWindow() };
+            return (fg.0 as isize) == h;
+        }
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+/// Returns true ONLY when the active Windows foreground window belongs to a known racing sim executable.
+/// This ensures Big Screen wheel/pedal navigation and live hardware polling stay 100% active whenever
+/// Big Screen is open on screen (even if opened via a wheel button while a sim sits in the background),
+/// yet immediately pause the instant the driver is actually focused inside the racing simulator!
+pub fn is_foreground_sim_process() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{
+            OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+            QueryFullProcessImageNameW,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetWindowThreadProcessId,
+        };
+        const SIM_EXES: &[&str] = &[
+            "iracingsim64dx11.exe",
+            "iracingsim64.exe",
+            "le mans ultimate.exe",
+            "lmu.exe",
+            "rrre64.exe",
+            "rrre.exe",
+            "assettocorsaevo.exe",
+            "acevo.exe",
+            "assettocorsarally.exe",
+            "acrally.exe",
+            "acr.exe",
+            "ams2avx.exe",
+            "ams2.exe",
+        ];
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.0.is_null() {
+                return false;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(fg, Some(&mut pid));
+            if pid == 0 {
+                return false;
+            }
+            if let Ok(proc_h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                let mut buf = [0u16; 512];
+                let mut len = buf.len() as u32;
+                let ok = QueryFullProcessImageNameW(
+                    proc_h,
+                    PROCESS_NAME_WIN32,
+                    windows::core::PWSTR(buf.as_mut_ptr()),
+                    &mut len,
+                )
+                .is_ok();
+                let _ = CloseHandle(proc_h);
+                if ok && len > 0 {
+                    let full = String::from_utf16_lossy(&buf[..len as usize]).to_lowercase();
+                    let exe = full.rsplit(['\\', '/']).next().unwrap_or("");
+                    return SIM_EXES.iter().any(|&s| s == exe);
+                }
+            }
+        }
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 pub fn minimize_main_window() {
     #[cfg(windows)]
     {

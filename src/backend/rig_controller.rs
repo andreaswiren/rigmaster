@@ -245,8 +245,10 @@ pub enum RigNavAction {
 pub struct RigControllerVisualState {
     /// 0.0..=1.0 live progress of the Liquid Throttle Ignition Ring
     pub throttle_ignition_01: f32,
-    /// True until pedals are released below 10% after entering Big Screen or returning from a sim
+    /// True until pedals are released below 12% after entering Big Screen or returning from a sim
     pub waiting_neutral_pedals: bool,
+    /// True when a sim is running in the background and Big Screen window isn't focused yet
+    pub paused_by_bg_sim: bool,
     /// Last triggered control hint for subtle feedback
     pub last_input_hint: Option<String>,
 }
@@ -255,6 +257,8 @@ pub struct RigControllerVisualState {
 /// telemetry into clean, accident-proof Big Screen UI navigation events.
 pub struct RigControllerEngine {
     steer_armed: bool,
+    steer_last_dir: Option<bool>,
+    steer_zero_deg: Option<f32>,
     steer_last_repeat: Option<Instant>,
     throttle_hold_start: Option<Instant>,
     throttle_fired: bool,
@@ -273,6 +277,8 @@ impl RigControllerEngine {
     pub fn new() -> Self {
         Self {
             steer_armed: true,
+            steer_last_dir: None,
+            steer_zero_deg: None,
             steer_last_repeat: None,
             throttle_hold_start: None,
             throttle_fired: false,
@@ -287,6 +293,7 @@ impl RigControllerEngine {
             visual: RigControllerVisualState {
                 throttle_ignition_01: 0.0,
                 waiting_neutral_pedals: true,
+                paused_by_bg_sim: false,
                 last_input_hint: None,
             },
         }
@@ -295,11 +302,16 @@ impl RigControllerEngine {
     /// Re-arms safety gate when entering Big Screen or returning from a racing game.
     pub fn reset_safety_gate(&mut self) {
         self.armed = false;
+        self.steer_armed = true;
+        self.steer_last_dir = None;
+        self.steer_zero_deg = None;
+        self.steer_last_repeat = None;
         self.neutral_since = None;
         self.throttle_hold_start = None;
         self.throttle_fired = false;
         self.visual.throttle_ignition_01 = 0.0;
         self.visual.waiting_neutral_pedals = true;
+        self.visual.paused_by_bg_sim = false;
     }
 
     /// Processes one 30Hz telemetry frame and returns any discrete navigation actions triggered.
@@ -319,39 +331,46 @@ impl RigControllerEngine {
         let now = Instant::now();
         let hb_pct = hw.moza_hb_out * 100.0;
 
-        // 1. Neutral-Pedal Safety Gate (prevents accidental launch if foot rests on pedal when entering Big Screen)
-        if !self.armed {
-            let pedals_neutral = hw.throttle_pct < 12.0 && hw.brake_pct < 12.0 && hb_pct < 15.0;
-            if pedals_neutral {
-                let start = *self.neutral_since.get_or_insert(now);
-                if start.elapsed().as_millis() >= 650 {
-                    self.armed = true;
-                    self.visual.waiting_neutral_pedals = false;
-                }
-            } else {
-                self.neutral_since = None;
-                self.visual.waiting_neutral_pedals = true;
-            }
-            self.last_buttons = hw.wheel_buttons.clone();
-            self.last_pov = hw.wheel_pov_deg;
-            self.last_shifter_gear = hw.moza_shifter_gear.clone();
-            return actions;
-        }
-
-        // 2. Steering Wheel Turn Navigation (notch + repeat with center hysteresis)
+        // 1. Steering Wheel Turn Navigation (ALWAYS responsive immediately — turning the wheel
+        //    cannot accidentally launch a sim, and works even if the wheel was parked off-center!)
         if cfg.use_wheel_steer {
-            let deg = hw.steer_deg;
-            let reset_zone = (cfg.steer_deadzone_deg * 0.55).max(8.0);
+            // Establish center anchor on first active frame: use 0° if near center, or parked angle
+            // if the DD wheel was left rotated off-center when entering Big Screen.
+            let zero = *self.steer_zero_deg.get_or_insert_with(|| {
+                if hw.steer_deg.abs() <= 16.0 {
+                    0.0
+                } else {
+                    hw.steer_deg
+                }
+            });
+            let deg = hw.steer_deg - zero;
+            let deadzone = cfg.steer_deadzone_deg.clamp(10.0, 45.0);
+            let repeat_deg = cfg.steer_repeat_deg.max(deadzone + 12.0);
+            let reset_zone = (deadzone * 0.5).clamp(6.0, 12.0);
+
+            // Once an off-center parked wheel is brought back near true 0°, snap anchor to 0°
+            // AFTER computing `deg` so the turn back to center still registers as a clean step!
+            if zero != 0.0 && hw.steer_deg.abs() < 10.0 {
+                self.steer_zero_deg = Some(0.0);
+            }
+
             if deg.abs() < reset_zone {
                 self.steer_armed = true;
+                self.steer_last_dir = None;
                 self.steer_last_repeat = None;
-            } else if deg.abs() >= cfg.steer_deadzone_deg {
+            } else if deg.abs() >= deadzone {
                 let dir_right = deg > 0.0;
+                // Re-arm immediately if the driver reversed across center in a single swift turn!
+                if self.steer_last_dir.is_some() && self.steer_last_dir != Some(dir_right) {
+                    self.steer_armed = true;
+                    self.steer_last_repeat = None;
+                }
                 let should_step = if self.steer_armed {
                     self.steer_armed = false;
+                    self.steer_last_dir = Some(dir_right);
                     self.steer_last_repeat = Some(now);
                     true
-                } else if deg.abs() >= cfg.steer_repeat_deg {
+                } else if deg.abs() >= repeat_deg {
                     let interval = if deg.abs() >= 75.0 { 160 } else { 320 };
                     if self
                         .steer_last_repeat
@@ -379,6 +398,25 @@ impl RigControllerEngine {
                     });
                 }
             }
+        }
+
+        // 2. Neutral-Pedal Safety Gate (protects pedal-triggered launch/brake/handbrake actions)
+        if !self.armed {
+            let pedals_neutral = hw.throttle_pct < 12.0 && hw.brake_pct < 12.0 && hb_pct < 15.0;
+            if pedals_neutral {
+                let start = *self.neutral_since.get_or_insert(now);
+                if start.elapsed().as_millis() >= 300 {
+                    self.armed = true;
+                    self.visual.waiting_neutral_pedals = false;
+                }
+            } else {
+                self.neutral_since = None;
+                self.visual.waiting_neutral_pedals = true;
+            }
+            self.last_buttons = hw.wheel_buttons.clone();
+            self.last_pov = hw.wheel_pov_deg;
+            self.last_shifter_gear = hw.moza_shifter_gear.clone();
+            return actions;
         }
 
         // 3. Throttle Pedal Hold-to-Launch (Triple-Gate: Gas > threshold, Brake < 15%, Handbrake < 20%)
@@ -793,5 +831,28 @@ mod tests {
             }
             other => panic!("expected ToggleBigScreen, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_wheel_steer_immediate_and_swift_reversal_and_offcenter_park() {
+        let mut eng = RigControllerEngine::new();
+        let cfg = RigControllerConfig::recommended();
+
+        // 1. Even if parked off-center at -25°, entering Big Screen anchors there so it doesn't ghost-step
+        let mut hw = HardwareTelemetrySnapshot::default();
+        hw.steer_deg = -25.0;
+        assert!(eng.update(&hw, &cfg, true).is_empty());
+
+        // 2. Turning right by +25° (to 0°) steps Right immediately (no 650ms pedal wait!)
+        hw.steer_deg = 2.0;
+        assert_eq!(eng.update(&hw, &cfg, true), vec![RigNavAction::Right]);
+
+        // 3. Once near 0°, anchor snaps to 0°; turning left to -24° steps Left immediately
+        hw.steer_deg = -24.0;
+        assert_eq!(eng.update(&hw, &cfg, true), vec![RigNavAction::Left]);
+
+        // 4. Swift reversal straight from -24° to +26° (skipping 0° deadzone!) still steps Right!
+        hw.steer_deg = 26.0;
+        assert_eq!(eng.update(&hw, &cfg, true), vec![RigNavAction::Right]);
     }
 }

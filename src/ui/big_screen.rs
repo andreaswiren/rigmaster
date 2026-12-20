@@ -51,7 +51,6 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
 
     let sim_accent_hex = active_sim.map(|s| s.accent_hex).unwrap_or(0x38BDF8);
     let sim_accent = rgb(sim_accent_hex);
-    let sim_glow_bg = rgba((sim_accent_hex << 8) | 0x22);
     let sim_glow_border = rgba((sim_accent_hex << 8) | 0x7A);
 
     let total_drifts = snap.total_drifts();
@@ -79,6 +78,7 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
 
     let ig_pct = (shell.rig_visual.throttle_ignition_01 * 100.0).round() as u32;
     let waiting_neutral = shell.rig_visual.waiting_neutral_pedals;
+    let paused_by_bg_sim = shell.rig_visual.paused_by_bg_sim;
     let hud_open = shell.has_overlay();
 
     // ===================== 1. FLOATING VISIONOS TOP CAPSULE BAR =====================
@@ -708,9 +708,17 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
                                         .font_family("Consolas")
                                         .text_size(px(11.0))
                                         .font_weight(FontWeight::BOLD)
-                                        .text_color(if waiting_neutral { T::warn() } else { T::ok() })
-                                        .child(if waiting_neutral {
-                                            "RELEASE PEDALS"
+                                        .text_color(if paused_by_bg_sim {
+                                            T::warn()
+                                        } else if waiting_neutral {
+                                            T::accent()
+                                        } else {
+                                            T::ok()
+                                        })
+                                        .child(if paused_by_bg_sim {
+                                            "SIM IN BG · CLICK"
+                                        } else if waiting_neutral {
+                                            "STEER READY · ARMING"
                                         } else if ig_pct > 0 {
                                             "IGNITING"
                                         } else {
@@ -867,7 +875,14 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
         );
 
     let dock_content = if shell.bs_row_idx == 0 {
-        let mut sim_row = div().flex().gap(px(12.0));
+        // Aspect-matched 21:9 carousel strip (max 2520px wide -> ~410×172px per card = exact 2.38:1 match
+        // for 5120×2160 artwork so ZERO game logos or cars are ever cropped, and ZERO top-corner frame seams!)
+        let mut sim_row = div()
+            .w_full()
+            .max_w(px(2520.0))
+            .mx_auto()
+            .flex()
+            .gap(px(12.0));
         for (idx, sim) in sims.iter().enumerate() {
             let selected = idx == sim_idx;
             let accent = rgb(sim.accent_hex);
@@ -879,88 +894,54 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
                     .id(SharedString::from(format!("bs-sim-card-{idx}")))
                     .flex_1()
                     .min_w_0()
-                    .rounded(px(16.0))
+                    .rounded(px(14.0))
                     .bg(if selected { T::elevated() } else { T::surface() })
-                    .border_1()
-                    .border_color(if selected { accent } else { T::border() })
+                    .when(selected, |d| d.border_2().border_color(accent))
+                    .when(!selected, |d| d.border_1().border_color(rgba(0xFFFFFF22)))
                     .hover(|s| s.bg(T::hover()).border_color(accent))
-                    .opacity(if selected { 1.0 } else { 0.86 })
+                    .opacity(if selected { 1.0 } else { 0.88 })
                     .overflow_hidden()
                     .cursor_pointer()
                     .flex()
                     .flex_col()
-                    // Inset top accent highlight (no corner bleed on rounded top edges)
-                    .child(
-                        div()
-                            .mx(px(12.0))
-                            .h(px(2.5))
-                            .rounded_b(px(2.0))
-                            .bg(accent),
-                    )
-                    // Panoramic cover-art thumbnail banner
+                    // Full 21:9 aspect-matched cover-art stage (flush top, rounded corners, ZERO logo crop!)
                     .child(
                         div()
                             .relative()
                             .w_full()
-                            .h(px(108.0))
-                            .bg(T::well())
+                            .h(px(172.0))
+                            .rounded_t(px(12.0))
+                            .bg(rgb(0x050811))
                             .overflow_hidden()
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .when_some(card_art, |d, art| {
                                 d.child(
                                     img(art)
-                                        .absolute()
-                                        .inset_0()
                                         .size_full()
-                                        .object_fit(ObjectFit::Cover),
+                                        .rounded_t(px(12.0))
+                                        .object_fit(ObjectFit::Contain),
                                 )
                             })
                             .child(
                                 div()
                                     .absolute()
-                                    .inset_0()
+                                    .bottom_0()
+                                    .left_0()
+                                    .right_0()
+                                    .h(px(36.0))
                                     .bg(linear_gradient(
                                         0.0,
                                         linear_color_stop(rgba(0x060A14CC), 0.0),
-                                        linear_color_stop(rgba(0x060A1418), 0.65),
+                                        linear_color_stop(rgba(0x060A1400), 1.0),
                                     )),
-                            )
-                            .child(
-                                div()
-                                    .relative()
-                                    .size_full()
-                                    .p(px(9.0))
-                                    .flex()
-                                    .items_start()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .px(px(7.0))
-                                            .py(px(2.0))
-                                            .rounded(px(6.0))
-                                            .bg(rgba(0x070B14CC))
-                                            .border_1()
-                                            .border_color(rgba(0xFFFFFF26))
-                                            .font_family("Consolas")
-                                            .text_size(px(10.5))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(accent)
-                                            .child(sim.short_name.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .w(px(9.0))
-                                            .h(px(9.0))
-                                            .rounded_full()
-                                            .bg(if sim.installed { T::ok() } else { T::muted() })
-                                            .border_1()
-                                            .border_color(rgba(0x050812CC)),
-                                    ),
                             ),
                     )
-                    // Crisp game icon + title & bound DD2 slot strip
+                    // Crisp game icon + title + bound DD2 slot + status indicator strip (unobstructed art above!)
                     .child(
                         div()
-                            .px(px(10.0))
+                            .px(px(11.0))
                             .py(px(9.0))
                             .flex()
                             .items_center()
@@ -1018,10 +999,39 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
                                             .text_color(if selected { accent } else { T::text_sec() })
                                             .child(slot_s),
                                     ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.5))
+                                            .rounded(px(5.0))
+                                            .bg(T::well())
+                                            .border_1()
+                                            .border_color(if selected { accent } else { T::border() })
+                                            .font_family("Consolas")
+                                            .text_size(px(9.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(accent)
+                                            .child(sim.short_name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(8.0))
+                                            .h(px(8.0))
+                                            .rounded_full()
+                                            .bg(if sim.installed { T::ok() } else { T::muted() }),
+                                    ),
                             ),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.bs_sim_idx = idx;
+                        this.bs_last_art_cycle = std::time::Instant::now();
                         cx.notify();
                     })),
             );

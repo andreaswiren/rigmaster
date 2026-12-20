@@ -266,9 +266,9 @@ impl RigmasterShell {
                         }
                         shell.pump_watchdog_and_rig(cx);
                         shell.sync_osd_popup(cx);
-                        // Full 30Hz UI repaint on desktop; lightweight 1Hz refresh while in-game if main window is visible
+                        // Full 30Hz UI repaint whenever Big Screen / desktop window is visibly open
                         if !shell.backend.game_paused_flag.load(Ordering::Relaxed)
-                            || (ui_ticks % 30 == 0 && tray::is_main_window_visible_and_open())
+                            || tray::is_main_window_visible_and_open()
                         {
                             cx.notify();
                         }
@@ -590,24 +590,30 @@ impl RigmasterShell {
             }
         }
 
-        // Driving-Rig Controller Navigation (active ONLY in Big Screen when visible and no game is running)
-        let actions = self.rig_engine.update(
-            &hw,
-            &rig_cfg,
-            self.big_screen_mode && !wd_running && tray::is_main_window_visible_and_open(),
-        );
+        // Driving-Rig Controller Navigation:
+        // Active whenever Big Screen is visibly open on screen! (When a sim starts, Big Screen
+        // auto-hides via tray::hide_main_window(), making is_main_window_visible_and_open() false
+        // so zero inputs are ever intercepted while racing; and if the user manually opens Big Screen
+        // over a paused sim, steering wheel & pedal navigation works immediately without needing a click!)
+        let bs_visible = tray::is_main_window_visible_and_open();
+        let rig_nav_active = self.big_screen_mode && bs_visible;
+        let actions = self.rig_engine.update(&hw, &rig_cfg, rig_nav_active);
+        self.rig_engine.visual.paused_by_bg_sim = false;
         self.rig_visual = self.rig_engine.visual.clone();
 
+        let had_actions = !actions.is_empty();
         for act in actions {
             match act {
                 RigNavAction::Left => {
                     if sims_len > 0 {
                         self.bs_sim_idx = (self.bs_sim_idx + sims_len - 1) % sims_len;
+                        self.bs_last_art_cycle = std::time::Instant::now();
                     }
                 }
                 RigNavAction::Right => {
                     if sims_len > 0 {
                         self.bs_sim_idx = (self.bs_sim_idx + 1) % sims_len;
+                        self.bs_last_art_cycle = std::time::Instant::now();
                     }
                 }
                 RigNavAction::RowUp => {
@@ -656,6 +662,9 @@ impl RigmasterShell {
                     self.toggle_sound_overlay(cx);
                 }
             }
+        }
+        if had_actions {
+            cx.notify();
         }
     }
 

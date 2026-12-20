@@ -575,8 +575,9 @@ impl AppBackend {
 
                 loop {
                     let now_loop = std::time::Instant::now();
-                    let in_game_paused =
-                        paused_flg.load(Ordering::Relaxed) && !hud_flg.load(Ordering::Relaxed);
+                    let in_game_paused = paused_flg.load(Ordering::Relaxed)
+                        && !hud_flg.load(Ordering::Relaxed)
+                        && !crate::backend::tray::is_main_window_visible_and_open();
 
                     // Heavy 30Hz WASAPI peak meter runs only when Pitwall HUD or desktop UI is active
                     #[cfg(windows)]
