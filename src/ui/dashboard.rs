@@ -113,8 +113,24 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
                         &format!("{} DRIFT", snap.marvin.drifted_contexts.len()),
                     )),
             )
-            // SimHub row
-            .child(
+            // SimHub row (Config Compliance + Live ShakeIt Shaker Online & Functional check)
+            .child({
+                let sh_h = &snap.simhub.shaker_health;
+                let shaker_txt = if !sh_h.configured {
+                    "No Shaker Configured".into()
+                } else if sh_h.functional {
+                    format!(
+                        "Shaker Online ({:.0}kHz {}ch)",
+                        sh_h.sample_rate_hz as f32 / 1000.0,
+                        sh_h.channels
+                    )
+                } else if !sh_h.online {
+                    format!("Shaker {}", sh_h.state_label)
+                } else if sh_h.windows_muted {
+                    "Shaker MUTED in Win".into()
+                } else {
+                    "Shaker Check Needed".into()
+                };
                 div()
                     .flex()
                     .items_center()
@@ -123,12 +139,20 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
                     .border_b_1()
                     .border_color(T::border())
                     .child(format!(
-                        "{} SimHub ({} configs tracked)",
+                        "{} SimHub ({} configs · {shaker_txt})",
                         if snap.simhub.compliant { "●" } else { "▲" },
                         snap.simhub.files.len()
                     ))
-                    .child(status_pill(snap.simhub.compliant, "COMPLIANT", "DRIFT")),
-            )
+                    .child(status_pill(
+                        snap.simhub.compliant,
+                        "COMPLIANT",
+                        if sh_h.configured && !sh_h.functional {
+                            "SHAKER CHECK"
+                        } else {
+                            "DRIFT"
+                        },
+                    ))
+            })
             // Companion apps row
             .child(
                 div()

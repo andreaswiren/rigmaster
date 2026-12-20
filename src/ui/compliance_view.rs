@@ -1,4 +1,4 @@
-use crate::backend::{config_timeline, marvin_ffb};
+use crate::backend::{audio_sonar, config_timeline, marvin_ffb, simhub};
 use crate::theme::PitwallTheme as T;
 use crate::ui::app_shell::RigmasterShell;
 use crate::ui::{modular_card, pill_btn, sim_badge, status_pill};
@@ -198,7 +198,7 @@ pub fn render_compliance(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
             )
     };
 
-    // SimHub compliance list
+    // SimHub compliance list + Live Shaker Hardware Online & Functional Check
     let mut sh_rows = div().flex().flex_col().gap(px(8.0));
     if !simhub.installed {
         sh_rows = sh_rows.child(
@@ -208,6 +208,217 @@ pub fn render_compliance(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
                 .child("SimHub not detected at C:\\Program Files (x86)\\SimHub\\PluginsData\\Common"),
         );
     } else {
+        // 1. Live Bass Shaker Device Online & Functional Health Card
+        let sh_health = &simhub.shaker_health;
+        let sh_cfg = &simhub.shaker_config;
+        let dev_name = simhub
+            .shaker_device_name
+            .clone()
+            .unwrap_or_else(|| "No Shaker Device Configured".into());
+        let dev_id_opt = simhub.shaker_device_id.clone();
+        let dev_id_test = dev_id_opt.clone();
+        let dev_id_unmute = dev_id_opt.clone();
+        let test_gains = sh_cfg.all_channel_gains();
+        let test_freq = sh_cfg.kerb_freq_hz;
+        let test_eff_pct = sh_cfg.summary_effective_pct();
+        let test_dev_name = dev_name.clone();
+        let needs_unmute = sh_health.online && (sh_health.windows_muted || sh_health.windows_volume_pct < 5.0);
+
+        let mut health_pills = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(5.0))
+            .child(shaker_check_chip(
+                "Endpoint",
+                if sh_health.state_label.is_empty() {
+                    "Checking…"
+                } else {
+                    &sh_health.state_label
+                },
+                sh_health.online,
+            ))
+            .child(shaker_check_chip(
+                "WASAPI",
+                &if sh_health.wasapi_ready {
+                    format!(
+                        "{:.1} kHz · {} ch · {}-bit",
+                        sh_health.sample_rate_hz as f32 / 1000.0,
+                        sh_health.channels,
+                        sh_health.bits_per_sample
+                    )
+                } else if sh_health.online {
+                    "Init Failed".into()
+                } else {
+                    "Offline".into()
+                },
+                sh_health.wasapi_ready,
+            ))
+            .child(shaker_check_chip(
+                "Win Vol",
+                &if !sh_health.online {
+                    "—".into()
+                } else if sh_health.windows_muted {
+                    "MUTED".into()
+                } else {
+                    format!("{:.0}%", sh_health.windows_volume_pct)
+                },
+                sh_health.online && !sh_health.windows_muted && sh_health.windows_volume_pct >= 1.0,
+            ))
+            .child(shaker_check_chip(
+                "SimHub Gain",
+                &if sh_cfg.is_muted {
+                    "MUTED".into()
+                } else {
+                    format!(
+                        "{:.0}% (Eff {:.0}%)",
+                        sh_cfg.global_gain_pct,
+                        sh_cfg.summary_effective_pct()
+                    )
+                },
+                !sh_cfg.is_muted && sh_cfg.global_gain_pct > 0.0,
+            ));
+
+        if !sh_health.checked_at.is_empty() {
+            health_pills = health_pills.child(
+                div()
+                    .font_family("Consolas")
+                    .text_size(px(9.0))
+                    .text_color(T::muted())
+                    .child(format!("Checked {}", sh_health.checked_at)),
+            );
+        }
+
+        let mut issues_col = div().flex().flex_col().gap(px(2.0));
+        for iss in &sh_health.issues {
+            issues_col = issues_col.child(
+                div()
+                    .font_family("Consolas")
+                    .text_size(px(10.0))
+                    .text_color(T::warn())
+                    .child(format!("▲ {iss}")),
+            );
+        }
+
+        sh_rows = sh_rows.child(
+            div()
+                .p(px(10.0))
+                .rounded(px(7.0))
+                .bg(if sh_health.functional {
+                    T::well()
+                } else {
+                    T::warn_bg()
+                })
+                .border_1()
+                .border_color(if sh_health.functional {
+                    T::ok()
+                } else {
+                    T::warn()
+                })
+                .flex()
+                .flex_col()
+                .gap(px(7.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.5))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(T::text())
+                                        .child(format!("ShakeIt Bass Shaker: {dev_name}")),
+                                )
+                                .child(
+                                    div()
+                                        .font_family("Consolas")
+                                        .text_size(px(9.5))
+                                        .text_color(T::text_sec())
+                                        .child(format!(
+                                            "Profile: {} · {} · {:.0} Hz",
+                                            sh_cfg.profile_name,
+                                            sh_cfg.channel_summary_text(),
+                                            sh_cfg.kerb_freq_hz
+                                        )),
+                                ),
+                        )
+                        .child(status_pill(
+                            sh_health.functional,
+                            "ONLINE & FUNCTIONAL",
+                            if sh_health.online {
+                                "SHAKER CHECK"
+                            } else {
+                                "OFFLINE"
+                            },
+                        )),
+                )
+                .child(health_pills)
+                .when(!sh_health.issues.is_empty(), |d| d.child(issues_col))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(
+                            pill_btn("sh-shaker-test", "⚡ Test Shaker Pulse", sh_health.functional)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(id) = &dev_id_test {
+                                        let fallback = (test_eff_pct / 100.0).clamp(0.10, 0.45);
+                                        match audio_sonar::play_wasapi_signal_gains(
+                                            id.clone(),
+                                            Some(test_gains.clone()),
+                                            test_freq,
+                                            900,
+                                            true,
+                                            fallback,
+                                        ) {
+                                            Ok(()) => this.backend.set_toast(format!(
+                                                "Sent {:.0} Hz kerb test pulse to {} (SimHub level ~{:.0}%) ✓",
+                                                test_freq, test_dev_name, test_eff_pct
+                                            )),
+                                            Err(e) => this.backend.set_toast(e),
+                                        }
+                                    } else {
+                                        this.backend.set_toast("No SimHub bass shaker device configured");
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .when(needs_unmute, |d| {
+                            d.child(
+                                pill_btn("sh-shaker-unmute", "🔊 Unmute & Fix Vol", true)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(id) = &dev_id_unmute {
+                                            match simhub::unmute_and_restore_shaker_volume(id) {
+                                                Ok(m) => this.backend.set_toast(m),
+                                                Err(e) => this.backend.set_toast(e),
+                                            }
+                                            this.backend.force_refresh_slow();
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .child(
+                            pill_btn("sh-shaker-recheck", "↻ Re-Check Device", false).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.backend.force_refresh_slow();
+                                    this.backend.set_toast("Re-probing SimHub bass shaker Core Audio endpoint…");
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
+                ),
+        );
+
         for (idx, f) in simhub.files.iter().enumerate() {
             let p_rev = f.full_path.to_string_lossy().to_string();
             let p_pin = p_rev.clone();
@@ -346,5 +557,33 @@ fn param_row(key: &str, expected: &str, live: &str, ok: bool) -> Div {
                         .text_color(if ok { T::ok() } else { T::warn() })
                         .child(format!("Live: {live}")),
                 ),
+        )
+}
+
+fn shaker_check_chip(label: &str, val: &str, ok: bool) -> Div {
+    div()
+        .px(px(7.0))
+        .py(px(2.5))
+        .rounded(px(5.0))
+        .bg(if ok { T::ok_bg() } else { T::elevated() })
+        .border_1()
+        .border_color(if ok { T::ok() } else { T::warn() })
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .font_family("Consolas")
+        .text_size(px(9.5))
+        .child(
+            div()
+                .text_color(if ok { T::ok() } else { T::warn() })
+                .font_weight(FontWeight::BOLD)
+                .child(if ok { "●" } else { "▲" }),
+        )
+        .child(div().text_color(T::text_sec()).child(format!("{label}:")))
+        .child(
+            div()
+                .font_weight(FontWeight::BOLD)
+                .text_color(if ok { T::text() } else { T::warn() })
+                .child(val.to_string()),
         )
 }

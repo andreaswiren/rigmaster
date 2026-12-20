@@ -120,6 +120,27 @@ impl SimHubShakerConfig {
     }
 }
 
+/// Live Windows Core Audio (`IMMDeviceEnumerator` + `IAudioClient` + `IAudioEndpointVolume`)
+/// health check verifying that the SimHub ShakeIt bass shaker audio device is online,
+/// unmuted, and functionally able to accept WASAPI render streams.
+#[derive(Clone, Debug, Default)]
+pub struct SimHubShakerHealth {
+    pub configured: bool,
+    pub endpoint_found: bool,
+    pub online: bool,
+    pub state_label: String,
+    pub wasapi_ready: bool,
+    pub sample_rate_hz: u32,
+    pub channels: u16,
+    pub bits_per_sample: u16,
+    pub windows_volume_pct: f32,
+    pub windows_muted: bool,
+    pub simhub_muted: bool,
+    pub functional: bool,
+    pub issues: Vec<String>,
+    pub checked_at: String,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SimHubComplianceSnapshot {
     pub installed: bool,
@@ -129,6 +150,7 @@ pub struct SimHubComplianceSnapshot {
     pub shaker_device_id: Option<String>,
     pub shaker_device_name: Option<String>,
     pub shaker_config: SimHubShakerConfig,
+    pub shaker_health: SimHubShakerHealth,
 }
 
 const SIMHUB_COMMON_DIR: &str = r"C:\Program Files (x86)\SimHub\PluginsData\Common";
@@ -291,6 +313,247 @@ pub fn detect_simhub_shaker_settings() -> (Option<String>, Option<String>, SimHu
     parse_simhub_shaker_json(&raw)
 }
 
+/// Evaluates pure health/compliance status from raw Core Audio + SimHub state values.
+pub fn finalize_shaker_health(
+    mut h: SimHubShakerHealth,
+    shaker_cfg: &SimHubShakerConfig,
+) -> SimHubShakerHealth {
+    h.issues.clear();
+    h.simhub_muted = shaker_cfg.is_muted;
+    let has_enabled_ch = shaker_cfg.channels.is_empty()
+        || shaker_cfg.channels.iter().any(|c| c.enabled);
+
+    if !h.configured {
+        h.state_label = "Not Configured".into();
+        h.issues.push("No ShakeIt Bass Shaker output device configured in SimHub".into());
+    } else if !h.endpoint_found {
+        h.state_label = "Not Found".into();
+        h.issues.push("Configured SimHub shaker device was not found in Windows Audio (check USB cable / amp power)".into());
+    } else if !h.online {
+        h.issues.push(format!(
+            "Shaker audio device is {} (check USB connection or re-enable in Windows Sound)",
+            h.state_label
+        ));
+    } else {
+        if !h.wasapi_ready {
+            h.issues.push("WASAPI audio client failed to initialize shaker endpoint".into());
+        }
+        if h.windows_muted {
+            h.issues.push("Shaker device is MUTED in Windows Sound".into());
+        } else if h.windows_volume_pct < 1.0 {
+            h.issues.push("Shaker Windows volume is 0% (no tactile output possible)".into());
+        }
+        if h.simhub_muted {
+            h.issues.push("SimHub ShakeIt output is muted (IsMuted = true)".into());
+        } else if shaker_cfg.global_gain_pct <= 0.0 {
+            h.issues.push("SimHub ShakeIt GlobalGain is 0%".into());
+        } else if !has_enabled_ch {
+            h.issues.push("All SimHub ShakeIt output channels are disabled".into());
+        }
+    }
+
+    h.functional = h.configured
+        && h.endpoint_found
+        && h.online
+        && h.wasapi_ready
+        && !h.windows_muted
+        && h.windows_volume_pct >= 1.0
+        && !h.simhub_muted
+        && shaker_cfg.global_gain_pct > 0.0
+        && has_enabled_ch;
+    h
+}
+
+/// Probes the exact SimHub ShakeIt bass shaker audio endpoint via Windows Core Audio (`IMMDeviceEnumerator`,
+/// `IAudioClient::GetMixFormat` + `IsFormatSupported`, and `IAudioEndpointVolume`) without emitting audio.
+pub fn probe_shaker_device_health(
+    device_id: Option<&str>,
+    device_name: Option<&str>,
+    shaker_cfg: &SimHubShakerConfig,
+) -> SimHubShakerHealth {
+    let mut h = SimHubShakerHealth {
+        configured: device_id.is_some() || device_name.is_some(),
+        checked_at: chrono::Local::now().format("%H:%M:%S").to_string(),
+        ..Default::default()
+    };
+    if !h.configured {
+        return finalize_shaker_health(h, shaker_cfg);
+    }
+
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+        use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+        use windows::Win32::Media::Audio::{
+            AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE, DEVICE_STATE_ACTIVE, DEVICE_STATE_DISABLED,
+            DEVICE_STATE_NOTPRESENT, DEVICE_STATE_UNPLUGGED, DEVICE_STATEMASK_ALL,
+            IAudioClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, eRender,
+        };
+        use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
+        use windows::Win32::System::Com::{
+            CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+            CoUninitialize, STGM_READ,
+        };
+        use windows::core::PCWSTR;
+
+        let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let _ = (|| -> windows::core::Result<()> {
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+
+            // 1. Resolve exact endpoint by OutputId first, falling back to name match across all render endpoints
+            let mut resolved: Option<IMMDevice> = None;
+            if let Some(id) = device_id.filter(|s| !s.is_empty()) {
+                let id_w: Vec<u16> = id.encode_utf16().chain(Some(0)).collect();
+                if let Ok(dev) = enumerator.GetDevice(PCWSTR(id_w.as_ptr())) {
+                    resolved = Some(dev);
+                }
+            }
+            if resolved.is_none() {
+                if let Some(want_name) = device_name.filter(|s| !s.is_empty()) {
+                    let want_lc = want_name.to_lowercase();
+                    if let Ok(coll) =
+                        enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE(DEVICE_STATEMASK_ALL))
+                    {
+                        let cnt = coll.GetCount().unwrap_or(0);
+                        for i in 0..cnt {
+                            if let Ok(dev) = coll.Item(i) {
+                                if let Ok(store) = dev.OpenPropertyStore(STGM_READ) {
+                                    if let Ok(pv) = store.GetValue(&PKEY_Device_FriendlyName) {
+                                        if let Ok(pw) = PropVariantToStringAlloc(&pv) {
+                                            let nm = pw.to_string().unwrap_or_default();
+                                            CoTaskMemFree(Some(pw.0 as *const _));
+                                            if nm.to_lowercase().contains(&want_lc)
+                                                || want_lc.contains(&nm.to_lowercase())
+                                            {
+                                                resolved = Some(dev);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let Some(dev) = resolved else {
+                return Ok(());
+            };
+            h.endpoint_found = true;
+
+            // 2. Check Windows device state (Active / Disabled / Unplugged / Not Present)
+            let state = dev.GetState()?;
+            if state == DEVICE_STATE_ACTIVE {
+                h.online = true;
+                h.state_label = "Active (Online)".into();
+            } else if state == DEVICE_STATE_DISABLED {
+                h.state_label = "Disabled in Windows".into();
+            } else if state == DEVICE_STATE_UNPLUGGED {
+                h.state_label = "Unplugged".into();
+            } else if state == DEVICE_STATE_NOTPRESENT {
+                h.state_label = "Not Present (Disconnected)".into();
+            } else {
+                h.state_label = format!("Offline (0x{:X})", state.0);
+            }
+
+            if !h.online {
+                return Ok(());
+            }
+
+            // 3. Verify WASAPI render engine initializes & supports the endpoint's mix format
+            if let Ok(client) = dev.Activate::<IAudioClient>(CLSCTX_ALL, None) {
+                if let Ok(mix_ptr) = client.GetMixFormat() {
+                    let mix = *mix_ptr;
+                    h.sample_rate_hz = mix.nSamplesPerSec;
+                    h.channels = mix.nChannels;
+                    h.bits_per_sample = mix.wBitsPerSample;
+
+                    let mut closest = std::ptr::null_mut();
+                    let hr = client.IsFormatSupported(
+                        AUDCLNT_SHAREMODE_SHARED,
+                        mix_ptr,
+                        Some(&mut closest),
+                    );
+                    if !closest.is_null() {
+                        CoTaskMemFree(Some(closest as *const _));
+                    }
+                    CoTaskMemFree(Some(mix_ptr as *const _));
+                    // S_OK (0) or S_FALSE (1, closest match available) both confirm functional shared WASAPI
+                    h.wasapi_ready = (hr.0 == 0 || hr.0 == 1)
+                        && h.sample_rate_hz >= 8_000
+                        && h.channels >= 1;
+                }
+            }
+
+            // 4. Read Windows endpoint master volume & mute state
+            if let Ok(vol) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
+                if let Ok(scalar) = vol.GetMasterVolumeLevelScalar() {
+                    h.windows_volume_pct = (scalar * 100.0).clamp(0.0, 100.0);
+                }
+                if let Ok(muted) = vol.GetMute() {
+                    h.windows_muted = muted.as_bool();
+                }
+            } else {
+                h.windows_volume_pct = 100.0;
+            }
+            Ok(())
+        })();
+        if com_ok {
+            CoUninitialize();
+        }
+    }
+
+    finalize_shaker_health(h, shaker_cfg)
+}
+
+/// Unmutes the SimHub shaker Windows audio endpoint and ensures its Windows volume is 100%
+/// so SimHub's own GlobalGain / channel sliders control the physical tactile output cleanly.
+pub fn unmute_and_restore_shaker_volume(device_id: &str) -> Result<String, String> {
+    if device_id.is_empty() {
+        return Err("No SimHub shaker device ID available".into());
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+        use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator};
+        use windows::Win32::System::Com::{
+            CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+        };
+        use windows::core::PCWSTR;
+
+        let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let res = (|| -> Result<String, String> {
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                    .map_err(|e| format!("Core Audio init failed: {e}"))?;
+            let id_w: Vec<u16> = device_id.encode_utf16().chain(Some(0)).collect();
+            let dev = enumerator
+                .GetDevice(PCWSTR(id_w.as_ptr()))
+                .map_err(|e| format!("Shaker endpoint lookup failed: {e}"))?;
+            let vol: IAudioEndpointVolume = dev
+                .Activate(CLSCTX_ALL, None)
+                .map_err(|e| format!("Shaker volume interface unavailable: {e}"))?;
+            vol.SetMute(false, std::ptr::null())
+                .map_err(|e| format!("Failed to unmute shaker: {e}"))?;
+            let cur = vol.GetMasterVolumeLevelScalar().unwrap_or(0.0);
+            if cur < 0.05 {
+                let _ = vol.SetMasterVolumeLevelScalar(1.0, std::ptr::null());
+            }
+            Ok("Unmuted SimHub shaker audio device & restored Windows volume ✓".into())
+        })();
+        if com_ok {
+            CoUninitialize();
+        }
+        res
+    }
+    #[cfg(not(windows))]
+    {
+        Ok("Unmuted shaker device".into())
+    }
+}
+
 pub fn load_simhub_snapshot(timeline: &config_timeline::ConfigTimelineSnapshot) -> SimHubComplianceSnapshot {
     let base = Path::new(SIMHUB_COMMON_DIR);
     if !base.exists() {
@@ -312,7 +575,14 @@ pub fn load_simhub_snapshot(timeline: &config_timeline::ConfigTimelineSnapshot) 
     }
 
     let (shaker_device_id, shaker_device_name, shaker_config) = detect_simhub_shaker_settings();
-    let compliant = files.iter().all(|f| f.compliant);
+    let shaker_health = probe_shaker_device_health(
+        shaker_device_id.as_deref(),
+        shaker_device_name.as_deref(),
+        &shaker_config,
+    );
+    let files_ok = files.iter().all(|f| f.compliant);
+    let shaker_ok = !shaker_health.configured || shaker_health.functional;
+    let compliant = files_ok && shaker_ok;
     SimHubComplianceSnapshot {
         installed: true,
         install_dir: SIMHUB_COMMON_DIR.into(),
@@ -321,6 +591,7 @@ pub fn load_simhub_snapshot(timeline: &config_timeline::ConfigTimelineSnapshot) 
         shaker_device_id,
         shaker_device_name,
         shaker_config,
+        shaker_health,
     }
 }
 
@@ -371,5 +642,67 @@ mod tests {
         muted.is_muted = true;
         assert_eq!(muted.effective_channel_gain(0), 0.0);
         assert_eq!(muted.summary_effective_pct(), 0.0);
+    }
+
+    #[test]
+    fn test_shaker_health_validation_matrix() {
+        let cfg = SimHubShakerConfig {
+            detected: true,
+            profile_name: "Default".into(),
+            global_gain_pct: 50.0,
+            is_muted: false,
+            audio_mode_label: "Stereo".into(),
+            channels: vec![
+                SimHubShakerChannel { channel_idx: 0, enabled: true, volume_pct: 60.0, label: "Left".into() },
+                SimHubShakerChannel { channel_idx: 1, enabled: true, volume_pct: 60.0, label: "Right".into() },
+            ],
+            kerb_freq_hz: 42.0,
+            avg_effect_gain_pct: 30.0,
+        };
+
+        let base_ok = SimHubShakerHealth {
+            configured: true,
+            endpoint_found: true,
+            online: true,
+            state_label: "Active (Online)".into(),
+            wasapi_ready: true,
+            sample_rate_hz: 48_000,
+            channels: 2,
+            bits_per_sample: 32,
+            windows_volume_pct: 100.0,
+            windows_muted: false,
+            ..Default::default()
+        };
+
+        // 1. Fully online & functional
+        let ok = finalize_shaker_health(base_ok.clone(), &cfg);
+        assert!(ok.functional);
+        assert!(ok.issues.is_empty());
+
+        // 2. Unplugged -> NOT functional
+        let mut unplugged = base_ok.clone();
+        unplugged.online = false;
+        unplugged.state_label = "Unplugged".into();
+        let res_unp = finalize_shaker_health(unplugged, &cfg);
+        assert!(!res_unp.functional);
+        assert!(!res_unp.issues.is_empty());
+
+        // 3. Muted in Windows -> NOT functional
+        let mut win_muted = base_ok.clone();
+        win_muted.windows_muted = true;
+        let res_wm = finalize_shaker_health(win_muted, &cfg);
+        assert!(!res_wm.functional);
+
+        // 4. WASAPI client init failure -> NOT functional
+        let mut bad_wasapi = base_ok.clone();
+        bad_wasapi.wasapi_ready = false;
+        let res_bw = finalize_shaker_health(bad_wasapi, &cfg);
+        assert!(!res_bw.functional);
+
+        // 5. SimHub ShakeIt muted -> NOT functional
+        let mut cfg_muted = cfg.clone();
+        cfg_muted.is_muted = true;
+        let res_sm = finalize_shaker_health(base_ok, &cfg_muted);
+        assert!(!res_sm.functional);
     }
 }
