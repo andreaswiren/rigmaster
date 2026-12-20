@@ -1006,17 +1006,19 @@ impl Render for RigmasterShell {
         if self.bs_needs_window_sync {
             self.bs_needs_window_sync = false;
             if self.big_screen_mode {
-                let target_size = window
-                    .display(cx)
-                    .or_else(|| cx.primary_display())
-                    .map(|d| d.bounds().size)
-                    .unwrap_or_else(|| size(px(1920.0), px(1080.0)));
-                window.resize(target_size);
-                let topmost = self.backend.settings.read().bigscreen_always_on_top;
-                tray::set_bigscreen_window_mode(true, topmost);
+                let (topmost, cover_sides) = {
+                    let s = self.backend.settings.read();
+                    (
+                        s.bigscreen_always_on_top,
+                        s.bigscreen_display.cover_side_screens,
+                    )
+                };
+                // True borderless WS_POPUP at exact monitor rect (mx, my, mw, mh).
+                // SetWindowPos dispatches WM_SIZE directly to GPUI with exact client dimensions (0px overhang!).
+                tray::set_bigscreen_window_mode_ex(true, topmost, cover_sides);
             } else {
+                tray::set_bigscreen_window_mode_ex(false, false, false);
                 window.resize(size(px(1480.0), px(900.0)));
-                tray::set_bigscreen_window_mode(false, false);
             }
         }
 

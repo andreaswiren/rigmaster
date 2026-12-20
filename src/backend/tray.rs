@@ -15,6 +15,9 @@ static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 #[cfg(windows)]
 static SAVED_DESKTOP_RECT: parking_lot::Mutex<Option<(i32, i32, i32, i32)>> =
     parking_lot::Mutex::new(None);
+#[cfg(windows)]
+static SAVED_DESKTOP_STYLE: parking_lot::Mutex<Option<i32>> =
+    parking_lot::Mutex::new(None);
 
 pub fn register_main_hwnd(hwnd_raw: isize) {
     if hwnd_raw != 0 {
@@ -226,14 +229,19 @@ pub fn set_bigscreen_window_mode_ex(enter: bool, always_on_top: bool, span_side_
     #[cfg(windows)]
     {
         use windows::Win32::Foundation::{HWND, RECT};
+        use windows::Win32::Graphics::Dwm::{
+            DWM_WINDOW_CORNER_PREFERENCE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT,
+            DWMWCP_DONOTROUND, DwmSetWindowAttribute,
+        };
         use windows::Win32::Graphics::Gdi::{
             GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow,
         };
         use windows::Win32::UI::WindowsAndMessaging::{
-            GetSystemMetrics, GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic,
-            SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-            SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_SHOWWINDOW, SetForegroundWindow,
-            SetWindowPos, ShowWindow,
+            GWL_STYLE, GetSystemMetrics, GetWindowLongW, GetWindowRect, HWND_NOTOPMOST,
+            HWND_TOPMOST, IsIconic, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+            SM_YVIRTUALSCREEN, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_SHOWWINDOW,
+            SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow, WS_BORDER, WS_CAPTION,
+            WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
         };
 
         let h = MAIN_HWND.load(Ordering::Relaxed);
@@ -252,6 +260,35 @@ pub fn set_bigscreen_window_mode_ex(enter: bool, always_on_top: bool, span_side_
                 }
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 let _ = ShowWindow(hwnd, SW_RESTORE);
+
+                // Strip WS_THICKFRAME / WS_CAPTION / WS_BORDER so Windows 11 DWM does NOT add an
+                // invisible 7px resize shadow gap on the left, right, and bottom edges of fullscreen!
+                let cur_style = GetWindowLongW(hwnd, GWL_STYLE);
+                {
+                    let mut saved_st = SAVED_DESKTOP_STYLE.lock();
+                    if saved_st.is_none() {
+                        *saved_st = Some(cur_style);
+                    }
+                }
+                let strip_mask = (WS_CAPTION.0
+                    | WS_THICKFRAME.0
+                    | WS_MINIMIZEBOX.0
+                    | WS_MAXIMIZEBOX.0
+                    | WS_SYSMENU.0
+                    | WS_BORDER.0) as i32;
+                let borderless_style =
+                    (cur_style & !strip_mask) | (WS_POPUP.0 | WS_VISIBLE.0) as i32;
+                let _ = SetWindowLongW(hwnd, GWL_STYLE, borderless_style);
+
+                // Disable Windows 11 DWM rounded corners in fullscreen so corners sit flush at (0,0)
+                let pref: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_DONOTROUND;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    &pref as *const _ as *const _,
+                    std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+                );
+
                 let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
                 let mut mi = MONITORINFO {
                     cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -272,7 +309,6 @@ pub fn set_bigscreen_window_mode_ex(enter: bool, always_on_top: bool, span_side_
                     let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
                     let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
                     let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-                    // Only span virtual desktop if side screens actually extend horizontally
                     if vw > mw + 100 && vh > 0 {
                         (vx, vy, vw, vh)
                     } else {
@@ -296,6 +332,16 @@ pub fn set_bigscreen_window_mode_ex(enter: bool, always_on_top: bool, span_side_
                 );
                 let _ = SetForegroundWindow(hwnd);
             } else {
+                if let Some(orig_style) = SAVED_DESKTOP_STYLE.lock().take() {
+                    let _ = SetWindowLongW(hwnd, GWL_STYLE, orig_style);
+                }
+                let pref: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_DEFAULT;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    &pref as *const _ as *const _,
+                    std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+                );
                 let (x, y, w, bh) = SAVED_DESKTOP_RECT
                     .lock()
                     .take()

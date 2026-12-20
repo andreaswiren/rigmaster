@@ -894,12 +894,9 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
         );
 
     let dock_content = if shell.bs_row_idx == 0 {
-        // Aspect-matched 21:9 carousel strip (max 2160px wide -> ~350×148px per card = exact 2.365:1 match
-        // for 5120×2160 artwork, compact enough to give the unobstructed 5K2K Hero Stage ~78% of screen height!)
+        // Full-width edge-to-edge 21:9 carousel strip (zero dead space on left/right!)
         let mut sim_row = div()
             .w_full()
-            .max_w(px(2160.0))
-            .mx_auto()
             .flex()
             .gap(px(10.0));
         for (idx, sim) in sims.iter().enumerate() {
@@ -923,12 +920,12 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
                     .cursor_pointer()
                     .flex()
                     .flex_col()
-                    // Full 21:9 aspect-matched cover-art stage (flush top, rounded corners, ZERO logo crop!)
+                    // Full 21:9 aspect-matched cover-art stage (edge-to-edge fill, crisp rounded top)
                     .child(
                         div()
                             .relative()
                             .w_full()
-                            .h(px(148.0))
+                            .h(px(138.0))
                             .rounded_t(px(12.0))
                             .bg(rgb(0x050811))
                             .overflow_hidden()
@@ -940,7 +937,7 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
                                     img(art)
                                         .size_full()
                                         .rounded_t(px(12.0))
-                                        .object_fit(ObjectFit::Contain),
+                                        .object_fit(ObjectFit::Cover),
                                 )
                             })
                             .child(
@@ -1413,100 +1410,26 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
     let full_clock_str = chrono::Local::now().format("%H:%M:%S").to_string();
     let full_date_str = chrono::Local::now().format("%A, %d %B").to_string();
 
-    let sim_ambient_glow = rgba((sim_accent_hex << 8) | 0x1E);
+    let _sim_ambient_glow = rgba((sim_accent_hex << 8) | 0x1E);
 
-    // Dedicated Unobstructed 5K2K (5120×2160) Cinematic Hero Viewport:
-    // Sits cleanly BETWEEN the Top Capsule Bar and the Bottom Launcher Dock so
-    // 100% of every game logo (top) AND 100% of every hero race car (bottom) are
-    // completely unobstructed with ZERO overlap and ZERO ghost-duplicate edges!
+    // Transparent Foreground Hero Stage sitting directly over the full-bleed 5K2K backdrop:
+    // Leaves 100% of the 5K2K artwork edge-to-edge from x=0 to x=width with ZERO black pillarboxes!
     let unobstructed_hero_viewport = div()
         .relative()
         .flex_1()
         .min_h(px(360.0))
         .w_full()
-        .rounded(px(18.0))
-        .bg(rgb(0x04070D))
-        .border_1()
-        .border_color(rgba(0xFFFFFF1C))
-        .overflow_hidden()
-        // Subtle sim-accent ambient theater wash on wide ultrawide/Surround edges (zero ghost logos!)
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .bg(linear_gradient(
-                    90.0,
-                    linear_color_stop(sim_ambient_glow, 0.0),
-                    linear_color_stop(rgba(0x04070D00), 0.35),
-                )),
-        )
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .bg(linear_gradient(
-                    270.0,
-                    linear_color_stop(sim_ambient_glow, 0.0),
-                    linear_color_stop(rgba(0x04070D00), 0.35),
-                )),
-        )
-        // Razor-sharp 100% uncropped 5K2K (5120×2160) primary artwork centered cleanly!
-        .when_some(hero_art, |d, art| {
-            d.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        img(art)
-                            .size_full()
-                            .object_fit(ObjectFit::Contain),
-                    ),
-            )
-        })
-        // Soft left-side readability scrim (leaves center/right 5K2K hero cars & logo 100% bright & crisp!)
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .bg(linear_gradient(
-                    90.0,
-                    linear_color_stop(rgba(0x050812C8), 0.0),
-                    linear_color_stop(rgba(0x05081200), 0.38),
-                )),
-        )
-        // Subtle bottom-edge gradient behind hero CTAs (short 150px fade so cars stay bright!)
-        .child(
-            div()
-                .absolute()
-                .bottom_0()
-                .left_0()
-                .right_0()
-                .h(px(150.0))
-                .bg(linear_gradient(
-                    0.0,
-                    linear_color_stop(rgba(0x04070DD4), 0.0),
-                    linear_color_stop(rgba(0x04070D00), 1.0),
-                )),
-        )
-        // Foreground Hero Info/CTAs (bottom-left) & Rig Live card (bottom-right)
-        .child(
-            div()
-                .relative()
-                .size_full()
-                .p(px(16.0))
-                .flex()
-                .flex_col()
-                .justify_end()
-                .child(hero_stage),
-        );
+        .flex()
+        .flex_col()
+        .justify_end()
+        .px(px(6.0))
+        .pb(px(6.0))
+        .child(hero_stage);
 
     // Outer FULL-BLEED 5K2K Apex Glass Shell:
-    // - Dedicated Top Bar ABOVE Hero Stage (zero logo overlap!)
-    // - Dedicated Unobstructed 5K2K Hero Stage (100% cars & logos visible!)
-    // - Separated Bottom Pitwall Launcher Dock BELOW Hero Stage (zero car overlap!)
+    // - Slim dedicated Top Bar ABOVE the 5K2K hero canvas (100% of every game logo unobstructed!)
+    // - True edge-to-edge 5K2K (5120×2160) motorsport artwork filling 100% of screen width (zero left/right gaps!)
+    // - Full-width Bottom Pitwall Launcher Dock floating smoothly over bottom gradient
     div()
         .relative()
         .size_full()
@@ -1514,19 +1437,79 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
         .overflow_hidden()
         .flex()
         .flex_col()
-        .items_center()
-        // Main Focused Cockpit Layer (expands 100% vertically, respects focused width, optional Surround side wings)
+        // Dedicated Slim Top Bar ABOVE Hero Canvas (zero overlap with top-right game logos!)
+        .child(
+            div()
+                .flex_shrink_0()
+                .w_full()
+                .px(px(16.0))
+                .py(px(7.0))
+                .bg(rgb(0x050811))
+                .border_b_1()
+                .border_color(rgba(0xFFFFFF14))
+                .child(top_bar),
+        )
+        // Full-Bleed Edge-to-Edge 5K2K Stage + Floating Foreground Controls & Bottom Dock
         .child(
             div()
                 .relative()
-                .size_full()
-                .px(px(18.0))
-                .py(px(12.0))
+                .flex_1()
+                .w_full()
+                .overflow_hidden()
                 .flex()
-                .flex_row()
-                .items_stretch()
-                .justify_center()
-                .gap(px(16.0))
+                .flex_col()
+                .items_center()
+                // FULL-BLEED EDGE-TO-EDGE 5K2K (5120×2160) HERO BACKDROP (pixel 0 to pixel width, zero pillarboxes!)
+                .when_some(hero_art, |d, art| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .overflow_hidden()
+                            .child(
+                                img(art)
+                                    .size_full()
+                                    .object_fit(ObjectFit::Cover),
+                            ),
+                    )
+                })
+                // Soft left-edge readability scrim behind hero title/buttons (center & right cars/logos stay 100% vivid!)
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(linear_gradient(
+                            90.0,
+                            linear_color_stop(rgba(0x050812B0), 0.0),
+                            linear_color_stop(rgba(0x05081200), 0.34),
+                        )),
+                )
+                // Subtle bottom-edge atmospheric fade behind the floating bottom dock
+                .child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(340.0))
+                        .bg(linear_gradient(
+                            0.0,
+                            linear_color_stop(rgba(0x04070DF0), 0.0),
+                            linear_color_stop(rgba(0x04070D00), 1.0),
+                        )),
+                )
+                // Main Focused Cockpit Layer (expands 100% vertically, respects focused width, optional Surround side wings)
+                .child(
+                    div()
+                        .relative()
+                        .size_full()
+                        .px(px(16.0))
+                        .py(px(10.0))
+                        .flex()
+                        .flex_row()
+                        .items_stretch()
+                        .justify_center()
+                        .gap(px(16.0))
                 // Left Surround Side-Wing (visible automatically on Surround / wide multi-screen spans)
                 .when(is_surround_span && bs_cfg.cover_side_screens && focused_max_w.is_some(), |d| {
                     d.child(
@@ -1588,7 +1571,6 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
                         .flex()
                         .flex_col()
                         .gap(px(9.0))
-                        .child(top_bar)
                         .child(unobstructed_hero_viewport)
                         .when(shell.bs_drawer_open, |d| d.child(handbrake_drawer))
                         // Separated Bottom Pitwall Dock (NEVER covers the hero cars above!)
@@ -1668,6 +1650,7 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
                             ),
                     )
                 }),
+            ),
         )
         // Stage 1 OLED Idle Dimming Veil (click anywhere or move wheel/pedal/mouse to wake!)
         .when(power.phase == ScreenIdlePhase::Dimmed, |d| {
