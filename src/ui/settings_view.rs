@@ -1906,6 +1906,79 @@ pub fn render_settings(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
             ),
     );
 
+    let app_snaps = &snap.app_snapshots;
+    let backups_card = modular_card(
+        "Rigmaster Full Config Snapshots & Daily Backups (Documents\\RigMaster)",
+        shell.edit_layout,
+        status_pill(
+            app_snaps.daily_count > 0,
+            &format!(
+                "{}/30 DAILY · {} CHANGES",
+                app_snaps.daily_count, app_snaps.change_count
+            ),
+            "INITIALIZING",
+        ),
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(T::text_sec())
+                    .child("Automatically saves a daily full Rigmaster configuration snapshot (rolling 30-day history) plus an automatic on-change snapshot whenever any setting is modified, so you can diff and roll back the entire app cleanly."),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .font_family("Consolas")
+                            .text_size(px(10.5))
+                            .text_color(T::text())
+                            .child(format!(
+                                "Folder: {} ({} total snapshots)",
+                                app_snaps.root_dir.to_string_lossy(),
+                                app_snaps.entries.len()
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                pill_btn("set-snap-now", "📸 Snapshot Now", true).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.backend.take_manual_app_snapshot(None);
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                pill_btn("set-snap-timeline", "📜 View Timeline & Diffs", false)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.timeline_mode = 1;
+                                        this.workspace = ActiveWorkspace::Timeline;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                pill_btn("set-snap-folder", "📂 Open Folder", false).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.backend.open_app_snapshots_folder();
+                                        cx.notify();
+                                    }),
+                                ),
+                            ),
+                    ),
+            ),
+    );
+
     div()
         .flex_1()
         .min_h_full()
@@ -1926,6 +1999,7 @@ pub fn render_settings(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
         .child(gp_card)
         .child(bigscreen_card)
         .child(bigscreen_power_extra_card)
+        .child(backups_card)
         .child(social_card)
         .child(osd_card)
         .child(paths_card)

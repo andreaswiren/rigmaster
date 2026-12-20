@@ -16,6 +16,7 @@ pub struct GameLauncherOverlayView {
     backend: AppBackend,
     sim_id: String,
     presets: Vec<String>,
+    pending_delete_step: Option<usize>,
 }
 
 impl GameLauncherOverlayView {
@@ -33,6 +34,7 @@ impl GameLauncherOverlayView {
             backend,
             sim_id,
             presets,
+            pending_delete_step: None,
         }
     }
 
@@ -293,27 +295,69 @@ impl Render for GameLauncherOverlayView {
                                     step.rel_y * 100.0
                                 )),
                         )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("glo-step-del-{idx}")))
-                                .px(px(2.0))
-                                .rounded(px(2.0))
-                                .hover(|s| s.bg(rgba(0xEF4444AA)).text_color(rgb(0xFFFFFF)))
-                                .text_size(px(9.0))
-                                .text_color(T::muted())
-                                .cursor_pointer()
-                                .child("×")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let mut s = this.backend.settings.write();
-                                    if let Some(p) = s.game_profiles.get_mut(&sid_del) {
-                                        if idx < p.custom_click_steps.len() {
-                                            p.custom_click_steps.remove(idx);
-                                        }
-                                    }
-                                    s.save();
-                                    cx.notify();
-                                })),
-                        ),
+                        .child({
+                            let confirming = self.pending_delete_step == Some(idx);
+                            if confirming {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("glo-step-yes-{idx}")))
+                                            .px(px(4.0))
+                                            .rounded(px(3.0))
+                                            .bg(T::err())
+                                            .text_size(px(8.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(0xFFFFFF))
+                                            .cursor_pointer()
+                                            .child("Del?")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.pending_delete_step = None;
+                                                let mut s = this.backend.settings.write();
+                                                if let Some(p) = s.game_profiles.get_mut(&sid_del) {
+                                                    if idx < p.custom_click_steps.len() {
+                                                        p.custom_click_steps.remove(idx);
+                                                    }
+                                                }
+                                                s.save();
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("glo-step-no-{idx}")))
+                                            .px(px(3.0))
+                                            .rounded(px(3.0))
+                                            .bg(T::surface())
+                                            .text_size(px(8.5))
+                                            .text_color(T::text_sec())
+                                            .cursor_pointer()
+                                            .child("No")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.pending_delete_step = None;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .id(SharedString::from(format!("glo-step-del-{idx}")))
+                                    .px(px(2.0))
+                                    .rounded(px(2.0))
+                                    .hover(|s| s.bg(rgba(0xEF4444AA)).text_color(rgb(0xFFFFFF)))
+                                    .text_size(px(9.0))
+                                    .text_color(T::muted())
+                                    .cursor_pointer()
+                                    .child("×")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.pending_delete_step = Some(idx);
+                                        cx.notify();
+                                    }))
+                                    .into_any_element()
+                            }
+                        }),
                 );
             }
         }

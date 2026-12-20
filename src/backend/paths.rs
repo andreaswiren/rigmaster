@@ -64,3 +64,22 @@ pub fn find_in_documents(rel: &str) -> Option<PathBuf> {
     }
     None
 }
+
+/// Returns the user's primary Windows Documents directory (respecting OneDrive Documents
+/// redirection via `FOLDERID_Documents`, falling back to `%USERPROFILE%\Documents`).
+pub fn primary_documents_dir() -> PathBuf {
+    if let Some(first) = documents_dirs().into_iter().next() {
+        return first;
+    }
+    std::env::var_os("USERPROFILE")
+        .map(|u| PathBuf::from(u).join("Documents"))
+        .unwrap_or_else(|| PathBuf::from("Documents"))
+}
+
+/// Returns `<Documents>\RigMaster` for daily & per-change full Rigmaster configuration snapshots,
+/// creating it if necessary.
+pub fn rigmaster_documents_dir() -> PathBuf {
+    let dir = primary_documents_dir().join("RigMaster");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}

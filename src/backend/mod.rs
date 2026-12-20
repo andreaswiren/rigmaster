@@ -1,4 +1,5 @@
 pub mod app_installer;
+pub mod app_snapshots;
 pub mod audio_meter;
 pub mod audio_sonar;
 pub mod autostart;

@@ -1,5 +1,6 @@
 use crate::backend::{
     app_installer::{self, InstallerSnapshot},
+    app_snapshots::{self, AppSnapshotInventory},
     audio_meter::AudioMeterSnapshot,
     audio_sonar::SonarStatus,
     autostart::StartupMode,
@@ -393,6 +394,19 @@ impl PersistedSettings {
         if let Ok(json) = serde_json::to_string_pretty(self) {
             let _ = std::fs::write(p, json);
         }
+        if let Ok(val) = serde_json::to_value(self) {
+            let _ = app_snapshots::record_change_snapshot(&val, None);
+        }
+    }
+
+    pub fn save_with_note(&self, note: &str) {
+        let p = paths::app_data_dir().join("rigmaster-v2.json");
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(p, json);
+        }
+        if let Ok(val) = serde_json::to_value(self) {
+            let _ = app_snapshots::record_change_snapshot(&val, Some(note));
+        }
     }
 }
 
@@ -413,6 +427,8 @@ pub struct SharedSnapshot {
     pub vr: VrEnvironmentSnapshot,
     /// Live Big Screen idle dimming, monitor power-off (DPMS) & keep-unlocked state
     pub screen_power: ScreenPowerSnapshot,
+    /// Full Rigmaster config snapshot inventory (`Documents\RigMaster\{daily,changes,manual}`)
+    pub app_snapshots: AppSnapshotInventory,
     pub last_toast: Option<String>,
 }
 
@@ -1218,6 +1234,7 @@ impl AppBackend {
         }
 
         // Dedicated 500ms Big Screen Idle Dimming, Physical Monitor DPMS Power-Off & Keep-Unlocked watcher
+        // + Automatic Daily (30-day rolling) & On-Change Rigmaster Snapshot sync in `Documents\RigMaster`
         {
             let snap = snapshot.clone();
             let sets = settings.clone();
@@ -1225,6 +1242,13 @@ impl AppBackend {
             let man_cmd = manual_screen_power_cmd.clone();
             std::thread::spawn(move || {
                 let mut mgr = ScreenPowerManager::new();
+                // Ensure today's daily snapshot and initial baseline exist immediately on startup
+                if let Ok(val) = serde_json::to_value(&*sets.read()) {
+                    let _ = app_snapshots::ensure_daily_snapshot(&val);
+                    let _ = app_snapshots::record_change_snapshot(&val, None);
+                }
+                let mut last_snap_gen = 0u64;
+                let mut daily_tick = 0u32;
                 loop {
                     if let Some((phase, power_off)) = man_cmd.write().take() {
                         if phase == ScreenIdlePhase::Active {
@@ -1232,6 +1256,20 @@ impl AppBackend {
                         } else {
                             mgr.trigger_manual_phase(phase, power_off);
                         }
+                    }
+
+                    // Check once per hour (7200 * 500ms) for midnight rollover daily backup
+                    daily_tick = daily_tick.wrapping_add(1);
+                    if daily_tick % 7200 == 0 {
+                        if let Ok(val) = serde_json::to_value(&*sets.read()) {
+                            let _ = app_snapshots::ensure_daily_snapshot(&val);
+                        }
+                    }
+                    let cur_gen = app_snapshots::snapshot_generation();
+                    if cur_gen != last_snap_gen {
+                        last_snap_gen = cur_gen;
+                        let inv = app_snapshots::scan_snapshots();
+                        snap.write().app_snapshots = inv;
                     }
 
                     let cfg = sets.read().bigscreen_display.clone();
@@ -1274,6 +1312,77 @@ impl AppBackend {
 
     pub fn trigger_manual_screen_phase(&self, phase: ScreenIdlePhase, power_off: bool) {
         *self.manual_screen_power_cmd.write() = Some((phase, power_off));
+    }
+
+    pub fn take_manual_app_snapshot(&self, label: Option<&str>) {
+        let res = serde_json::to_value(&*self.settings.read())
+            .map_err(|e| e.to_string())
+            .and_then(|v| app_snapshots::create_manual_snapshot(&v, label));
+        match res {
+            Ok(entry) => {
+                self.snapshot.write().app_snapshots = app_snapshots::scan_snapshots();
+                self.set_toast(format!(
+                    "Saved Rigmaster snapshot ({}) in Documents\\RigMaster ✓",
+                    entry.id
+                ));
+            }
+            Err(e) => self.set_toast(format!("Snapshot failed: {e}")),
+        }
+    }
+
+    pub fn restore_app_snapshot(&self, id: &str) {
+        match app_snapshots::load_snapshot_by_id(id) {
+            Ok(rec) => {
+                match serde_json::from_value::<PersistedSettings>(rec.settings.clone()) {
+                    Ok(mut restored) => {
+                        restored.game_profiles.normalize();
+                        // Save pre-restore safety backup before rolling back
+                        if let Ok(cur_val) = serde_json::to_value(&*self.settings.read()) {
+                            let _ = app_snapshots::record_change_snapshot(
+                                &cur_val,
+                                Some(&format!(
+                                    "Pre-restore safety backup (before rolling back to {id})"
+                                )),
+                            );
+                        }
+                        {
+                            let mut w = self.settings.write();
+                            *w = restored.clone();
+                            w.save_with_note(&format!("Restored full Rigmaster snapshot: {id}"));
+                        }
+                        crate::theme::apply_brand_theme(&restored.brand);
+                        self.snapshot.write().app_snapshots = app_snapshots::scan_snapshots();
+                        self.force_refresh_slow();
+                        self.set_toast(format!(
+                            "Restored full Rigmaster config from {} ({}) ✓",
+                            rec.created_at,
+                            rec.kind.label()
+                        ));
+                    }
+                    Err(e) => self.set_toast(format!("Invalid snapshot JSON: {e}")),
+                }
+            }
+            Err(e) => self.set_toast(e),
+        }
+    }
+
+    pub fn delete_app_snapshot(&self, id: &str) {
+        match app_snapshots::delete_snapshot_by_id(id) {
+            Ok(msg) => {
+                self.snapshot.write().app_snapshots = app_snapshots::scan_snapshots();
+                self.set_toast(format!("{msg} ✓"));
+            }
+            Err(e) => self.set_toast(e),
+        }
+    }
+
+    pub fn open_app_snapshots_folder(&self) {
+        let dir = app_snapshots::snapshot_root();
+        let _ = std::fs::create_dir_all(&dir);
+        #[cfg(windows)]
+        {
+            let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+        }
     }
 
     pub fn push_osd(&self, mut notif: OsdNotification) {

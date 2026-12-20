@@ -1,7 +1,7 @@
 use crate::backend::fov_calculator::{self, FovCalculation, FovRigConfig};
 use crate::backend::nvidia_surround::{self, short_dev};
 use crate::theme::PitwallTheme as T;
-use crate::ui::app_shell::RigmasterShell;
+use crate::ui::app_shell::{PendingConfirm, RigmasterShell};
 use crate::ui::{modular_card, pill_btn, sim_badge, status_pill};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -1735,17 +1735,84 @@ pub fn render_displays(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                                     })),
                                 )
                                 .when(total_profiles > 1, |d| {
-                                    d.child(
-                                        pill_btn(SharedString::from(format!("disp-del-{idx}")), "✕", false)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                match nvidia_surround::delete_display_profile(&p_del) {
-                                                    Ok(m) => this.backend.set_toast(m),
-                                                    Err(e) => this.backend.set_toast(e),
-                                                }
-                                                this.backend.force_refresh_slow();
-                                                cx.notify();
-                                            })),
-                                    )
+                                    let is_confirming = matches!(
+                                        &shell.pending_confirm,
+                                        Some(PendingConfirm::DeleteDisplayProfile { name }) if name == &p_del
+                                    );
+                                    let p_ask = p_del.clone();
+                                    let p_yes = p_del.clone();
+                                    if is_confirming {
+                                        d.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "disp-del-yes-{idx}"
+                                                        )))
+                                                        .px(px(8.0))
+                                                        .py(px(3.0))
+                                                        .rounded(px(5.0))
+                                                        .bg(T::err())
+                                                        .text_size(px(10.0))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(rgb(0xFFFFFF))
+                                                        .cursor_pointer()
+                                                        .child("Confirm Delete")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.pending_confirm = None;
+                                                                match nvidia_surround::delete_display_profile(&p_yes) {
+                                                                    Ok(m) => this.backend.set_toast(m),
+                                                                    Err(e) => this.backend.set_toast(e),
+                                                                }
+                                                                this.backend.force_refresh_slow();
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "disp-del-no-{idx}"
+                                                        )))
+                                                        .px(px(7.0))
+                                                        .py(px(3.0))
+                                                        .rounded(px(5.0))
+                                                        .bg(T::surface())
+                                                        .border_1()
+                                                        .border_color(T::border())
+                                                        .text_size(px(10.0))
+                                                        .text_color(T::text_sec())
+                                                        .cursor_pointer()
+                                                        .child("Cancel")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.pending_confirm = None;
+                                                            cx.notify();
+                                                        })),
+                                                ),
+                                        )
+                                    } else {
+                                        d.child(
+                                            pill_btn(
+                                                SharedString::from(format!("disp-del-{idx}")),
+                                                "✕ Remove",
+                                                false,
+                                            )
+                                            .on_click(cx.listener(
+                                                move |this, _, _, cx| {
+                                                    this.pending_confirm = Some(
+                                                        PendingConfirm::DeleteDisplayProfile {
+                                                            name: p_ask.clone(),
+                                                        },
+                                                    );
+                                                    cx.notify();
+                                                },
+                                            )),
+                                        )
+                                    }
                                 }),
                         ),
                 )

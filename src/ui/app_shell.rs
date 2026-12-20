@@ -32,6 +32,16 @@ use std::time::Duration;
 
 /// Concept C — "Modular Pitwall" GPUI Application Shell
 /// Slim 52px icon rail + 38px Workspace Ribbon with [Edit Layout] + modular bento viewport + 44px persistent live telemetry strip.
+/// Two-step confirmation state required before any destructive delete or full snapshot restore.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingConfirm {
+    DeleteGameProfile { profile_id: String, name: String },
+    DeleteQuickRaceStep { profile_id: String, step_idx: usize },
+    DeleteDisplayProfile { name: String },
+    DeleteAppSnapshot { id: String, label: String },
+    RestoreAppSnapshot { id: String, label: String },
+}
+
 pub struct RigmasterShell {
     pub backend: AppBackend,
     pub workspace: ActiveWorkspace,
@@ -73,6 +83,18 @@ pub struct RigmasterShell {
     pub gp_sim_filter: String,
     pub gp_name_input: Entity<InputState>,
     pub gp_cli_args_input: Entity<InputState>,
+    // Dedicated "+ Add Profile" inline creation form state
+    pub gp_add_open: bool,
+    pub gp_new_sim: String,
+    pub gp_new_vr: bool,
+    pub gp_new_name_input: Entity<InputState>,
+    // Universal two-step confirmation for all destructive deletes & full config rollbacks
+    pub pending_confirm: Option<PendingConfirm>,
+    // Configs workspace mode: 0 = Game & Sim Configs, 1 = Rigmaster Full App Snapshots
+    pub timeline_mode: usize,
+    pub app_snap_filter: String,
+    pub selected_app_snap_id: Option<String>,
+    pub app_snap_diff_vs_live: bool,
     pub scanned_iracing_controls: Vec<ScannedUiControl>,
     pub cached_iracing_ai_presets: Vec<String>,
     pub launcher_overlay_window: Option<AnyWindowHandle>,
@@ -195,6 +217,11 @@ impl RigmasterShell {
         let gp_cli_args_input = cx.new(|cx| {
             let mut st = InputState::new(window, cx).placeholder("CLI Launch Args (e.g. -openxr -vr)");
             st.set_value(init_gp_cli, window, cx);
+            st
+        });
+        let gp_new_name_input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx).placeholder("Profile Name (e.g. iRacing · VR OpenXR)");
+            st.set_value("iRacing · Custom".to_string(), window, cx);
             st
         });
         let init_extra_folder = backend
@@ -320,6 +347,15 @@ impl RigmasterShell {
             gp_sim_filter: "all".into(),
             gp_name_input,
             gp_cli_args_input,
+            gp_add_open: false,
+            gp_new_sim: "iracing".into(),
+            gp_new_vr: false,
+            gp_new_name_input,
+            pending_confirm: None,
+            timeline_mode: 0,
+            app_snap_filter: "ALL".into(),
+            selected_app_snap_id: None,
+            app_snap_diff_vs_live: false,
             scanned_iracing_controls: Vec::new(),
             cached_iracing_ai_presets: scan_iracing_ai_presets(),
             launcher_overlay_window: None,

@@ -7,7 +7,7 @@ use crate::backend::iracing_quickrace::{
 use crate::backend::rig_controller::vk_name;
 use crate::backend::vr_runtime::{DisplayOutputMode, VrRuntimePref};
 use crate::theme::PitwallTheme as T;
-use crate::ui::app_shell::RigmasterShell;
+use crate::ui::app_shell::{PendingConfirm, RigmasterShell};
 use crate::ui::{modular_card, pill_btn, sim_badge};
 use gpui_kit::component::Sizable;
 use gpui_kit::component::input::Input;
@@ -154,7 +154,21 @@ pub fn render_game_profiles(shell: &RigmasterShell, cx: &mut Context<RigmasterSh
     for (idx, p) in visible_profiles.iter().enumerate() {
         let is_sel = p.profile_id == sel_pid;
         let is_act = sets.game_profiles.is_active_profile(&p.profile_id);
+        let sim_profile_count = sets
+            .game_profiles
+            .profiles
+            .iter()
+            .filter(|x| x.sim_id == p.sim_id)
+            .count();
+        let can_remove = sim_profile_count > 1;
+        let is_confirming_del = matches!(
+            &shell.pending_confirm,
+            Some(PendingConfirm::DeleteGameProfile { profile_id, .. }) if profile_id == &p.profile_id
+        );
         let pid_click = p.profile_id.clone();
+        let pid_ask_del = p.profile_id.clone();
+        let pname_ask_del = p.profile_name.clone();
+        let pid_confirm_del = p.profile_id.clone();
         let hw_summary = format!(
             "{} · Brake: {}",
             p.rig_hardware.wheel_and_base.vendor, p.rig_hardware.brake.vendor
@@ -164,16 +178,32 @@ pub fn render_game_profiles(shell: &RigmasterShell, cx: &mut Context<RigmasterSh
                 .id(SharedString::from(format!("gp-item-{idx}")))
                 .p(px(9.0))
                 .rounded(px(8.0))
-                .bg(if is_sel { T::accent_bg() } else { T::elevated() })
+                .bg(if is_confirming_del {
+                    T::err_bg()
+                } else if is_sel {
+                    T::accent_bg()
+                } else {
+                    T::elevated()
+                })
                 .border_1()
-                .border_color(if is_sel {
+                .border_color(if is_confirming_del {
+                    T::err()
+                } else if is_sel {
                     T::accent()
                 } else if is_act {
                     T::border_strong()
                 } else {
                     T::border()
                 })
-                .hover(|s| s.bg(if is_sel { T::accent_bg() } else { T::hover() }))
+                .hover(|s| {
+                    s.bg(if is_confirming_del {
+                        T::err_bg()
+                    } else if is_sel {
+                        T::accent_bg()
+                    } else {
+                        T::hover()
+                    })
+                })
                 .cursor_pointer()
                 .flex()
                 .flex_col()
@@ -233,30 +263,341 @@ pub fn render_game_profiles(shell: &RigmasterShell, cx: &mut Context<RigmasterSh
                     div()
                         .text_size(px(11.5))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(if is_sel { T::text() } else { T::text() })
+                        .text_color(T::text())
                         .child(p.profile_name.clone()),
                 )
                 .child(
                     div()
-                        .font_family("Consolas")
-                        .text_size(px(9.5))
-                        .text_color(T::muted())
-                        .child(hw_summary),
-                ),
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_family("Consolas")
+                                .text_size(px(9.5))
+                                .text_color(T::muted())
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(hw_summary),
+                        )
+                        .when(can_remove && !is_confirming_del, |d| {
+                            d.child(
+                                div()
+                                    .id(SharedString::from(format!("gp-rm-ask-{idx}")))
+                                    .px(px(6.0))
+                                    .py(px(1.5))
+                                    .rounded(px(4.0))
+                                    .bg(T::surface())
+                                    .border_1()
+                                    .border_color(T::border())
+                                    .hover(|s| {
+                                        s.bg(T::err_bg())
+                                            .border_color(T::err())
+                                            .text_color(T::err())
+                                    })
+                                    .font_family("Consolas")
+                                    .text_size(px(9.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(T::text_sec())
+                                    .cursor_pointer()
+                                    .flex_shrink_0()
+                                    .child("✕ Remove")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.pending_confirm =
+                                            Some(PendingConfirm::DeleteGameProfile {
+                                                profile_id: pid_ask_del.clone(),
+                                                name: pname_ask_del.clone(),
+                                            });
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
+                )
+                // Second confirmation bar right on the target profile card!
+                .when(is_confirming_del, |d| {
+                    d.child(
+                        div()
+                            .mt(px(4.0))
+                            .pt(px(6.0))
+                            .border_t_1()
+                            .border_color(T::err())
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(T::err())
+                                    .child(format!("Confirm delete \"{}\"?", p.profile_name)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("gp-rm-yes-{idx}")))
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(5.0))
+                                            .bg(T::err())
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(0xFFFFFF))
+                                            .cursor_pointer()
+                                            .child("Confirm Delete")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.pending_confirm = None;
+                                                let res = {
+                                                    let mut s = this.backend.settings.write();
+                                                    let r = s
+                                                        .game_profiles
+                                                        .delete_profile(&pid_confirm_del);
+                                                    if r.is_ok() {
+                                                        s.save();
+                                                    }
+                                                    r
+                                                };
+                                                match res {
+                                                    Ok(msg) => {
+                                                        this.backend.set_toast(msg);
+                                                        if this.selected_game_profile_id
+                                                            == pid_confirm_del
+                                                        {
+                                                            let first = this
+                                                                .backend
+                                                                .settings
+                                                                .read()
+                                                                .game_profiles
+                                                                .profiles
+                                                                .first()
+                                                                .map(|x| x.profile_id.clone());
+                                                            if let Some(first) = first {
+                                                                this.select_game_profile(
+                                                                    &first, window, cx,
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                    Err(e) => this.backend.set_toast(e),
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("gp-rm-no-{idx}")))
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(5.0))
+                                            .bg(T::surface())
+                                            .border_1()
+                                            .border_color(T::border())
+                                            .text_size(px(10.0))
+                                            .text_color(T::text_sec())
+                                            .cursor_pointer()
+                                            .child("Cancel")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.pending_confirm = None;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                }),
         );
     }
 
-    let add_sim_id = if sim_filter == "all" {
+    let dup_pid = sel_pid.clone();
+    let default_add_sim = if sim_filter == "all" {
         sel_sim.clone()
     } else {
         sim_filter.to_string()
     };
-    let add_flat_sim = add_sim_id.clone();
-    let add_vr_sim = add_sim_id.clone();
-    let dup_pid = sel_pid.clone();
-    let del_pid = sel_pid.clone();
 
-    let left_col = div().w(px(300.0)).flex_shrink_0().child(modular_card(
+    // Dedicated inline "+ Add Profile" creator panel (replaces confusing quick-add & orphan X buttons)
+    let add_panel = if shell.gp_add_open {
+        let mut game_pills = div().flex().flex_wrap().gap(px(4.0));
+        for &(gid, glbl) in &SIM_FILTERS[1..] {
+            let on = shell.gp_new_sim == gid;
+            let gid_s = gid.to_string();
+            game_pills = game_pills.child(
+                pill_btn(SharedString::from(format!("gp-new-sim-{gid}")), glbl, on).on_click(
+                    cx.listener(move |this, _, window, cx| {
+                        this.gp_new_sim = gid_s.clone();
+                        let mode_lbl = if this.gp_new_vr { "VR Mode" } else { "Normal Display" };
+                        let suggested = format!("{} · {mode_lbl}", sim_display_name(&gid_s));
+                        this.gp_new_name_input.update(cx, |st, cx| {
+                            st.set_value(suggested, window, cx);
+                        });
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+
+        Some(
+            div()
+                .p(px(10.0))
+                .rounded(px(9.0))
+                .bg(T::elevated())
+                .border_1()
+                .border_color(T::accent())
+                .flex()
+                .flex_col()
+                .gap(px(7.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(T::accent())
+                                .child("Create New Game Profile"),
+                        )
+                        .child(
+                            div()
+                                .id("gp-add-close")
+                                .text_size(px(10.5))
+                                .text_color(T::muted())
+                                .cursor_pointer()
+                                .child("✕")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.gp_add_open = false;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(9.5))
+                        .text_color(T::text_sec())
+                        .child("1. Choose Game:"),
+                )
+                .child(game_pills)
+                .child(
+                    div()
+                        .text_size(px(9.5))
+                        .text_color(T::text_sec())
+                        .child("2. Display Output:"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(5.0))
+                        .child(
+                            pill_btn("gp-new-mode-flat", "🖥 Normal Display", !shell.gp_new_vr)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.gp_new_vr = false;
+                                    let suggested = format!(
+                                        "{} · Normal Display",
+                                        sim_display_name(&this.gp_new_sim)
+                                    );
+                                    this.gp_new_name_input.update(cx, |st, cx| {
+                                        st.set_value(suggested, window, cx);
+                                    });
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            pill_btn("gp-new-mode-vr", "🥽 VR Mode", shell.gp_new_vr).on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.gp_new_vr = true;
+                                    let suggested = format!(
+                                        "{} · VR Mode",
+                                        sim_display_name(&this.gp_new_sim)
+                                    );
+                                    this.gp_new_name_input.update(cx, |st, cx| {
+                                        st.set_value(suggested, window, cx);
+                                    });
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(9.5))
+                        .text_color(T::text_sec())
+                        .child("3. Profile Name:"),
+                )
+                .child(Input::new(&shell.gp_new_name_input).small())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .pt(px(2.0))
+                        .child(
+                            pill_btn("gp-new-confirm", "✓ Create Profile", true).on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    let sim_id = this.gp_new_sim.clone();
+                                    let mode = if this.gp_new_vr {
+                                        DisplayOutputMode::Vr
+                                    } else {
+                                        DisplayOutputMode::FlatScreen
+                                    };
+                                    let typed = this
+                                        .gp_new_name_input
+                                        .read(cx)
+                                        .value()
+                                        .trim()
+                                        .to_string();
+                                    let new_id = {
+                                        let mut s = this.backend.settings.write();
+                                        let cnt = s
+                                            .game_profiles
+                                            .profiles
+                                            .iter()
+                                            .filter(|p| p.sim_id == sim_id)
+                                            .count()
+                                            + 1;
+                                        let nm = if typed.is_empty() {
+                                            format!(
+                                                "{} · {} #{cnt}",
+                                                sim_display_name(&sim_id),
+                                                mode.short_label()
+                                            )
+                                        } else {
+                                            typed
+                                        };
+                                        let id = s.game_profiles.add_profile(&sim_id, &nm, mode);
+                                        s.save();
+                                        id
+                                    };
+                                    this.gp_add_open = false;
+                                    if this.gp_sim_filter != "all" && this.gp_sim_filter != sim_id {
+                                        this.gp_sim_filter = "all".into();
+                                    }
+                                    this.select_game_profile(&new_id, window, cx);
+                                    this.backend.set_toast("Created new game profile ✓");
+                                }),
+                            ),
+                        )
+                        .child(pill_btn("gp-new-cancel", "Cancel", false).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.gp_add_open = false;
+                                cx.notify();
+                            }),
+                        )),
+                ),
+        )
+    } else {
+        None
+    };
+
+    let left_col = div().w(px(310.0)).flex_shrink_0().child(modular_card(
         format!("Game Profiles ({})", sets.game_profiles.profiles.len()),
         shell.edit_layout,
         div()
@@ -272,73 +613,35 @@ pub fn render_game_profiles(shell: &RigmasterShell, cx: &mut Context<RigmasterSh
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
-                    .gap(px(4.0))
+                    .items_center()
+                    .gap(px(6.0))
                     .child(
                         pill_btn(
-                            "gp-add-flat",
-                            format!("+ {} Flat", sim_short_badge(&add_sim_id)),
-                            false,
-                        )
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            let new_id = {
-                                let mut s = this.backend.settings.write();
-                                let cnt = s
-                                    .game_profiles
-                                    .profiles
-                                    .iter()
-                                    .filter(|p| p.sim_id == add_flat_sim)
-                                    .count()
-                                    + 1;
-                                let nm = format!(
-                                    "{} · Flat #{cnt}",
-                                    sim_display_name(&add_flat_sim)
-                                );
-                                let id = s.game_profiles.add_profile(
-                                    &add_flat_sim,
-                                    &nm,
-                                    DisplayOutputMode::FlatScreen,
-                                );
-                                s.save();
-                                id
-                            };
-                            this.select_game_profile(&new_id, window, cx);
-                            this.backend.set_toast("Created new Normal Display game profile ✓");
-                        })),
-                    )
-                    .child(
-                        pill_btn(
-                            "gp-add-vr",
-                            format!("+ {} VR", sim_short_badge(&add_sim_id)),
+                            "gp-open-add",
+                            if shell.gp_add_open {
+                                "− Close Add Form"
+                            } else {
+                                "+ Add Profile"
+                            },
                             true,
                         )
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            let new_id = {
-                                let mut s = this.backend.settings.write();
-                                let cnt = s
-                                    .game_profiles
-                                    .profiles
-                                    .iter()
-                                    .filter(|p| p.sim_id == add_vr_sim)
-                                    .count()
-                                    + 1;
-                                let nm = format!(
-                                    "{} · VR #{cnt}",
-                                    sim_display_name(&add_vr_sim)
+                            this.gp_add_open = !this.gp_add_open;
+                            if this.gp_add_open {
+                                this.gp_new_sim = default_add_sim.clone();
+                                this.gp_new_vr = false;
+                                let suggested = format!(
+                                    "{} · Custom",
+                                    sim_display_name(&default_add_sim)
                                 );
-                                let id = s.game_profiles.add_profile(
-                                    &add_vr_sim,
-                                    &nm,
-                                    DisplayOutputMode::Vr,
-                                );
-                                s.save();
-                                id
-                            };
-                            this.select_game_profile(&new_id, window, cx);
-                            this.backend.set_toast("Created new VR Mode game profile ✓");
+                                this.gp_new_name_input.update(cx, |st, cx| {
+                                    st.set_value(suggested, window, cx);
+                                });
+                            }
+                            cx.notify();
                         })),
                     )
-                    .child(pill_btn("gp-dup-prof", "⧉ Copy", false).on_click(cx.listener(
+                    .child(pill_btn("gp-dup-prof", "⧉ Duplicate", false).on_click(cx.listener(
                         move |this, _, window, cx| {
                             let new_id = {
                                 let mut s = this.backend.settings.write();
@@ -350,41 +653,12 @@ pub fn render_game_profiles(shell: &RigmasterShell, cx: &mut Context<RigmasterSh
                             };
                             if let Some(id) = new_id {
                                 this.select_game_profile(&id, window, cx);
-                                this.backend.set_toast("Duplicated game profile ✓");
+                                this.backend.set_toast("Duplicated selected game profile ✓");
                             }
-                        },
-                    )))
-                    .child(pill_btn("gp-del-prof", "✕", false).on_click(cx.listener(
-                        move |this, _, window, cx| {
-                            let res = {
-                                let mut s = this.backend.settings.write();
-                                let r = s.game_profiles.delete_profile(&del_pid);
-                                if r.is_ok() {
-                                    s.save();
-                                }
-                                r
-                            };
-                            match res {
-                                Ok(msg) => {
-                                    this.backend.set_toast(msg);
-                                    let first = this
-                                        .backend
-                                        .settings
-                                        .read()
-                                        .game_profiles
-                                        .profiles
-                                        .first()
-                                        .map(|p| p.profile_id.clone());
-                                    if let Some(first) = first {
-                                        this.select_game_profile(&first, window, cx);
-                                    }
-                                }
-                                Err(e) => this.backend.set_toast(e),
-                            }
-                            cx.notify();
                         },
                     ))),
             )
+            .when_some(add_panel, |d, panel| d.child(panel))
             .child(profile_list),
     ));
 
@@ -1034,27 +1308,86 @@ pub fn render_game_profiles(shell: &RigmasterShell, cx: &mut Context<RigmasterSh
                                     )),
                             ),
                     )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("gp-step-del-{idx}")))
-                            .px(px(4.0))
-                            .rounded(px(4.0))
-                            .hover(|s| s.bg(rgba(0xEF4444AA)).text_color(rgb(0xFFFFFF)))
-                            .text_size(px(10.5))
-                            .text_color(T::muted())
-                            .cursor_pointer()
-                            .child("×")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let mut s = this.backend.settings.write();
-                                if let Some(p) = s.game_profiles.get_by_id_mut(&pid_del) {
-                                    if idx < p.custom_click_steps.len() {
-                                        p.custom_click_steps.remove(idx);
-                                    }
-                                }
-                                s.save();
-                                cx.notify();
-                            })),
-                    ),
+                    .child({
+                        let confirming_step = matches!(
+                            &shell.pending_confirm,
+                            Some(PendingConfirm::DeleteQuickRaceStep { profile_id, step_idx })
+                                if profile_id == &pid_del && *step_idx == idx
+                        );
+                        let pid_ask = pid_del.clone();
+                        let pid_yes = pid_del.clone();
+                        if confirming_step {
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("gp-step-yes-{idx}")))
+                                        .px(px(6.0))
+                                        .py(px(1.5))
+                                        .rounded(px(4.0))
+                                        .bg(T::err())
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(0xFFFFFF))
+                                        .cursor_pointer()
+                                        .child("Confirm")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.pending_confirm = None;
+                                            let mut s = this.backend.settings.write();
+                                            if let Some(p) =
+                                                s.game_profiles.get_by_id_mut(&pid_yes)
+                                            {
+                                                if idx < p.custom_click_steps.len() {
+                                                    p.custom_click_steps.remove(idx);
+                                                }
+                                            }
+                                            s.save();
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("gp-step-no-{idx}")))
+                                        .px(px(5.0))
+                                        .py(px(1.5))
+                                        .rounded(px(4.0))
+                                        .bg(T::surface())
+                                        .border_1()
+                                        .border_color(T::border())
+                                        .text_size(px(9.5))
+                                        .text_color(T::text_sec())
+                                        .cursor_pointer()
+                                        .child("Cancel")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.pending_confirm = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .into_any_element()
+                        } else {
+                            div()
+                                .id(SharedString::from(format!("gp-step-del-{idx}")))
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .hover(|s| s.bg(rgba(0xEF4444AA)).text_color(rgb(0xFFFFFF)))
+                                .text_size(px(10.0))
+                                .text_color(T::muted())
+                                .cursor_pointer()
+                                .child("✕")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.pending_confirm =
+                                        Some(PendingConfirm::DeleteQuickRaceStep {
+                                            profile_id: pid_ask.clone(),
+                                            step_idx: idx,
+                                        });
+                                    cx.notify();
+                                }))
+                                .into_any_element()
+                        }
+                    }),
             );
         }
     }
