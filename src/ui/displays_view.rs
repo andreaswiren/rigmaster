@@ -2040,8 +2040,9 @@ pub fn render_displays(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
 }
 
 /// Top-down optical cockpit diagram painted natively with GPUI `canvas()` + `PathBuilder`.
-/// Shows driver eye point, shaded horizontal FOV cone, exact curved arc (800R/1000R/1500R/1800R)
-/// or angled triple screens, and perpendicular viewing distance axis.
+/// Automatically computes the exact bounding box of all 1 or 3 screens (including curved 800R–1800R
+/// side panels that wrap behind the driver's eye line!) plus the driver's eye/head position so the
+/// preview always renders large, centered, and 100% inside its frame with zero clipping.
 fn render_topdown_fov_canvas(cfg: &FovRigConfig, calc: &FovCalculation) -> impl IntoElement {
     let screens = cfg.screen_count;
     let curve_r_cm = if cfg.curvature_r_mm >= 400 {
@@ -2055,159 +2056,301 @@ fn render_topdown_fov_canvas(cfg: &FovRigConfig, calc: &FovCalculation) -> impl 
     let depth_cm = calc.curve_depth_cm;
     let side_ang_rad = calc.triple_side_angle_deg.to_radians();
 
-    canvas(
-        |_, _, _| {},
-        move |bounds, _, window, _| {
-            let w: f32 = bounds.size.width.into();
-            let h: f32 = bounds.size.height.into();
-            let ox: f32 = bounds.origin.x.into();
-            let oy: f32 = bounds.origin.y.into();
-
-            // Map physical cm coordinates (x = left/right from center, y = forward from eyes) into canvas pixels
-            let span_x_cm = if screens >= 3 {
-                (chord_cm * 2.55).max(160.0)
-            } else {
-                (chord_cm * 1.45).max(100.0)
-            };
-            let span_y_cm = (eye_cm + 22.0).max(85.0);
-            let scale = ((w - 40.0) / span_x_cm).min((h - 36.0) / span_y_cm);
-
-            let eye_px = point(px(ox + w * 0.5), px(oy + h - 18.0));
-            let to_px = |x_cm: f32, y_cm: f32| -> Point<Pixels> {
-                point(
-                    px(ox + w * 0.5 + x_cm * scale),
-                    px(oy + h - 18.0 - y_cm * scale),
-                )
-            };
-
-            // Build center screen curve points (from left edge to right edge)
-            let mut screen_pts: Vec<Point<Pixels>> = Vec::new();
-            let mut left_edge = to_px(-chord_cm * 0.5, eye_cm - depth_cm);
-            let mut right_edge = to_px(chord_cm * 0.5, eye_cm - depth_cm);
-
-            if screens >= 3 {
-                // Left angled screen -> Center screen -> Right angled screen
-                let half_c = chord_cm * 0.5;
-                let lx_outer = -half_c - chord_cm * side_ang_rad.cos();
-                let ly_outer = (eye_cm - depth_cm) - chord_cm * side_ang_rad.sin();
-                let rx_outer = half_c + chord_cm * side_ang_rad.cos();
-                let ry_outer = (eye_cm - depth_cm) - chord_cm * side_ang_rad.sin();
-
-                left_edge = to_px(lx_outer, ly_outer);
-                right_edge = to_px(rx_outer, ry_outer);
-
-                screen_pts.push(left_edge);
-                screen_pts.push(to_px(-half_c, eye_cm - depth_cm));
-                if curve_r_cm > 0.0 {
-                    let steps = 12;
-                    let half_th = (arc_cm / (2.0 * curve_r_cm)).min(1.4);
-                    for i in 1..steps {
-                        let t = -half_th + (2.0 * half_th) * (i as f32 / steps as f32);
-                        let sx = curve_r_cm * t.sin();
-                        let sy = eye_cm - curve_r_cm * (1.0 - t.cos());
-                        screen_pts.push(to_px(sx, sy));
+    div()
+        .w_full()
+        .h(px(300.0))
+        .rounded(px(6.0))
+        .bg(T::surface())
+        .border_1()
+        .border_color(T::border())
+        .overflow_hidden()
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let w: f32 = bounds.size.width.into();
+                    let h: f32 = bounds.size.height.into();
+                    let ox: f32 = bounds.origin.x.into();
+                    let oy: f32 = bounds.origin.y.into();
+                    if w < 20.0 || h < 20.0 {
+                        return;
                     }
-                }
-                screen_pts.push(to_px(half_c, eye_cm - depth_cm));
-                screen_pts.push(right_edge);
-            } else if curve_r_cm > 0.0 {
-                let steps = 28;
-                let half_th = (arc_cm / (2.0 * curve_r_cm)).min(1.45);
-                for i in 0..=steps {
-                    let t = -half_th + (2.0 * half_th) * (i as f32 / steps as f32);
-                    let sx = curve_r_cm * t.sin();
-                    let sy = eye_cm - curve_r_cm * (1.0 - t.cos());
-                    screen_pts.push(to_px(sx, sy));
-                }
-                if let (Some(&l), Some(&r)) = (screen_pts.first(), screen_pts.last()) {
-                    left_edge = l;
-                    right_edge = r;
-                }
-            } else {
-                screen_pts.push(left_edge);
-                screen_pts.push(right_edge);
-            }
 
-            // 1. Shaded Horizontal FOV Sightline Cone
-            {
-                let mut pb = PathBuilder::fill();
-                pb.move_to(eye_px);
-                for &pt in &screen_pts {
-                    pb.line_to(pt);
-                }
-                pb.line_to(eye_px);
-                if let Ok(path) = pb.build() {
-                    window.paint_path(path, T::accent_bg());
-                }
-            }
+                    // Helper: generates local panel arc points from left edge (-chord/2, 0) to right edge (+chord/2, 0)
+                    // with center bowing outward (+y = depth_cm away from driver, concave toward eyes).
+                    let make_panel_arc = |steps: usize| -> Vec<(f32, f32)> {
+                        let mut pts = Vec::with_capacity(steps + 1);
+                        if curve_r_cm > 0.0 && depth_cm > 0.01 {
+                            let half_th = (arc_cm / (2.0 * curve_r_cm)).min(1.42);
+                            for i in 0..=steps {
+                                let t = -half_th + (2.0 * half_th) * (i as f32 / steps as f32);
+                                let lx = curve_r_cm * t.sin();
+                                let ly = depth_cm - curve_r_cm * (1.0 - t.cos());
+                                pts.push((lx, ly));
+                            }
+                        } else {
+                            pts.push((-chord_cm * 0.5, 0.0));
+                            pts.push((chord_cm * 0.5, 0.0));
+                        }
+                        pts
+                    };
 
-            // 2. Outer Sightline Rays (Eyes -> Left/Right Screen Edges)
-            for edge in [left_edge, right_edge] {
-                let mut pb = PathBuilder::stroke(px(1.5));
-                pb.move_to(eye_px);
-                pb.line_to(edge);
-                if let Ok(path) = pb.build() {
-                    window.paint_path(path, T::accent_border());
-                }
-            }
+                    // Build world-space (cm) coordinates for all screens (eye is at (0, 0), +y is forward)
+                    let mut center_world: Vec<(f32, f32)> = Vec::new();
+                    let mut left_world: Vec<(f32, f32)> = Vec::new();
+                    let mut right_world: Vec<(f32, f32)> = Vec::new();
 
-            // 3. Center Viewing Distance Reference Axis (Eyes -> Screen Center)
-            {
-                let center_pt = to_px(0.0, eye_cm);
-                let mut pb = PathBuilder::stroke(px(1.2));
-                pb.move_to(eye_px);
-                pb.line_to(center_pt);
-                if let Ok(path) = pb.build() {
-                    window.paint_path(path, T::border_strong());
-                }
-            }
+                    let base_y = eye_cm - depth_cm;
+                    let half_c = chord_cm * 0.5;
+                    let center_local = make_panel_arc(24);
+                    for &(lx, ly) in &center_local {
+                        center_world.push((lx, base_y + ly));
+                    }
 
-            // 4. Flat reference chord line when curved (visually demonstrates curve wrap-around!)
-            if curve_r_cm > 0.0 && screens == 1 {
-                let mut pb = PathBuilder::stroke(px(1.0));
-                pb.move_to(to_px(-arc_cm * 0.5, eye_cm));
-                pb.line_to(to_px(arc_cm * 0.5, eye_cm));
-                if let Ok(path) = pb.build() {
-                    window.paint_path(path, T::muted());
-                }
-            }
+                    let left_joint_w = (-half_c, base_y);
+                    let right_joint_w = (half_c, base_y);
 
-            // 5. Screen Panel Arc / Triple Monitor Bezel Stroke
-            if screen_pts.len() >= 2 {
-                let mut pb = PathBuilder::stroke(px(5.0));
-                pb.move_to(screen_pts[0]);
-                for &pt in &screen_pts[1..] {
-                    pb.line_to(pt);
-                }
-                if let Ok(path) = pb.build() {
-                    window.paint_path(path, T::accent());
-                }
-            }
+                    if screens >= 3 {
+                        let cos_a = side_ang_rad.cos();
+                        let sin_a = side_ang_rad.sin();
+                        let wing_local = make_panel_arc(18);
 
-            // 6. Driver Head / Eyes Marker
-            {
-                let mut pb = PathBuilder::stroke(px(4.5));
-                let r = 7.0f32;
-                let segs = 20;
-                let ex: f32 = eye_px.x.into();
-                let ey: f32 = eye_px.y.into();
-                for i in 0..=segs {
-                    let a = (i as f32 / segs as f32) * std::f32::consts::TAU;
-                    let pt = point(px(ex + a.cos() * r), px(ey + a.sin() * r));
-                    if i == 0 {
-                        pb.move_to(pt);
+                        // Left wing hinged at left_joint_w: shift local right edge (+half_c, 0) to origin, rotate CCW by +side_ang_rad
+                        for &(px_l, py_l) in &wing_local {
+                            let dx = px_l - half_c; // in [-chord_cm, 0]
+                            let dy = py_l;          // >= 0 outward bow
+                            let wx = left_joint_w.0 + dx * cos_a - dy * sin_a;
+                            let wy = left_joint_w.1 + dx * sin_a + dy * cos_a;
+                            left_world.push((wx, wy));
+                        }
+
+                        // Right wing hinged at right_joint_w: shift local left edge (-half_c, 0) to origin, rotate CW by -side_ang_rad
+                        for &(px_r, py_r) in &wing_local {
+                            let dx = px_r + half_c; // in [0, +chord_cm]
+                            let dy = py_r;          // >= 0 outward bow
+                            let wx = right_joint_w.0 + dx * cos_a + dy * sin_a;
+                            let wy = right_joint_w.1 - dx * sin_a + dy * cos_a;
+                            right_world.push((wx, wy));
+                        }
+                    }
+
+                    // Combined ordered polyline of all screen points (leftmost -> rightmost)
+                    let mut all_world: Vec<(f32, f32)> = Vec::new();
+                    if screens >= 3 {
+                        all_world.extend_from_slice(&left_world);
+                        all_world.extend_from_slice(&center_world[1..]);
+                        all_world.extend_from_slice(&right_world[1..]);
                     } else {
-                        pb.line_to(pt);
+                        all_world.extend_from_slice(&center_world);
                     }
-                }
-                if let Ok(path) = pb.build() {
-                    window.paint_path(path, T::ok());
-                }
-            }
-        },
-    )
-    .w_full()
-    .h(px(164.0))
+
+                    // Compute exact bounding box across ALL screen points + driver head/shoulders marker
+                    let mut min_x = -16.0f32;
+                    let mut max_x = 16.0f32;
+                    let mut min_y = -14.0f32; // room below eye for driver shoulders marker
+                    let mut max_y = eye_cm.max(20.0);
+                    for &(x, y) in &all_world {
+                        min_x = min_x.min(x);
+                        max_x = max_x.max(x);
+                        min_y = min_y.min(y);
+                        max_y = max_y.max(y);
+                    }
+
+                    // Auto-fit uniform scale with generous clean padding so diagram is large & NEVER clips!
+                    let pad_x = 32.0f32;
+                    let pad_y = 22.0f32;
+                    let world_w = (max_x - min_x).max(40.0);
+                    let world_h = (max_y - min_y).max(40.0);
+                    let scale = ((w - pad_x * 2.0) / world_w).min((h - pad_y * 2.0) / world_h);
+                    let mid_x = (min_x + max_x) * 0.5;
+                    let mid_y = (min_y + max_y) * 0.5;
+
+                    let to_px = |x_cm: f32, y_cm: f32| -> Point<Pixels> {
+                        point(
+                            px(ox + w * 0.5 + (x_cm - mid_x) * scale),
+                            px(oy + h * 0.5 - (y_cm - mid_y) * scale),
+                        )
+                    };
+
+                    let eye_px = to_px(0.0, 0.0);
+                    let screen_pts: Vec<Point<Pixels>> =
+                        all_world.iter().map(|&(x, y)| to_px(x, y)).collect();
+                    let left_edge = screen_pts.first().copied().unwrap_or(eye_px);
+                    let right_edge = screen_pts.last().copied().unwrap_or(eye_px);
+
+                    // 0. Subtle range arcs centered on driver eyes (every 30cm up to eye distance)
+                    for r_cm in [30.0f32, 60.0, 90.0, 120.0] {
+                        if r_cm > eye_cm + 10.0 {
+                            break;
+                        }
+                        let mut pb = PathBuilder::stroke(px(1.0));
+                        let segs = 36;
+                        for i in 0..=segs {
+                            let a = -std::f32::consts::FRAC_PI_2
+                                + std::f32::consts::PI * (i as f32 / segs as f32);
+                            let pt = to_px(r_cm * a.sin(), r_cm * a.cos());
+                            if i == 0 {
+                                pb.move_to(pt);
+                            } else {
+                                pb.line_to(pt);
+                            }
+                        }
+                        if let Ok(path) = pb.build() {
+                            window.paint_path(path, rgba(0xFFFFFF0D));
+                        }
+                    }
+
+                    // 1. Shaded Horizontal FOV Sightline Cone
+                    if screen_pts.len() >= 2 {
+                        let mut pb = PathBuilder::fill();
+                        pb.move_to(eye_px);
+                        for &pt in &screen_pts {
+                            pb.line_to(pt);
+                        }
+                        pb.line_to(eye_px);
+                        if let Ok(path) = pb.build() {
+                            window.paint_path(path, T::accent_bg());
+                        }
+                    }
+
+                    // 2. Outer Sightline Rays (Eyes -> Outer Left & Right Screen Edges)
+                    for edge in [left_edge, right_edge] {
+                        let mut pb = PathBuilder::stroke(px(1.8));
+                        pb.move_to(eye_px);
+                        pb.line_to(edge);
+                        if let Ok(path) = pb.build() {
+                            window.paint_path(path, T::accent_border());
+                        }
+                    }
+
+                    // 2b. For triples, subtle inner sector rays from eyes to L/C and C/R bezel joints
+                    if screens >= 3 {
+                        for joint in [to_px(left_joint_w.0, left_joint_w.1), to_px(right_joint_w.0, right_joint_w.1)] {
+                            let mut pb = PathBuilder::stroke(px(1.1));
+                            pb.move_to(eye_px);
+                            pb.line_to(joint);
+                            if let Ok(path) = pb.build() {
+                                window.paint_path(path, rgba(0x38BDF844));
+                            }
+                        }
+                    }
+
+                    // 3. Center Viewing Distance Reference Axis (Eyes -> Center Screen Apex)
+                    {
+                        let center_pt = to_px(0.0, eye_cm);
+                        let mut pb = PathBuilder::stroke(px(1.3));
+                        pb.move_to(eye_px);
+                        pb.line_to(center_pt);
+                        if let Ok(path) = pb.build() {
+                            window.paint_path(path, T::border_strong());
+                        }
+                    }
+
+                    // 4. Flat reference chord line when single curved (visually demonstrates curve wrap-around!)
+                    if curve_r_cm > 0.0 && screens == 1 {
+                        let mut pb = PathBuilder::stroke(px(1.1));
+                        pb.move_to(to_px(-arc_cm * 0.5, eye_cm));
+                        pb.line_to(to_px(arc_cm * 0.5, eye_cm));
+                        if let Ok(path) = pb.build() {
+                            window.paint_path(path, T::muted());
+                        }
+                    }
+
+                    // 5. Screen Panels (thick crisp strokes; distinct accent glow for L/C/R panels)
+                    {
+                        let mut paint_polyline = |pts_w: &[(f32, f32)], stroke_w: f32, col: Rgba| {
+                            if pts_w.len() < 2 {
+                                return;
+                            }
+                            let mut pb = PathBuilder::stroke(px(stroke_w));
+                            pb.move_to(to_px(pts_w[0].0, pts_w[0].1));
+                            for &(x, y) in &pts_w[1..] {
+                                pb.line_to(to_px(x, y));
+                            }
+                            if let Ok(path) = pb.build() {
+                                window.paint_path(path, col);
+                            }
+                        };
+
+                        if screens >= 3 {
+                            paint_polyline(&left_world, 5.5, T::cyan());
+                            paint_polyline(&center_world, 6.0, T::accent());
+                            paint_polyline(&right_world, 5.5, T::cyan());
+                        } else {
+                            paint_polyline(&center_world, 6.0, T::accent());
+                        }
+                    }
+
+                    // Crisp bezel hinge joint dots between L/C and C/R
+                    if screens >= 3 {
+                        for j in [left_joint_w, right_joint_w] {
+                            let jp = to_px(j.0, j.1);
+                            let jx: f32 = jp.x.into();
+                            let jy: f32 = jp.y.into();
+                            let mut pb = PathBuilder::fill();
+                            let r = 4.2f32;
+                            for i in 0..=14 {
+                                let a = (i as f32 / 14.0) * std::f32::consts::TAU;
+                                let pt = point(px(jx + a.cos() * r), px(jy + a.sin() * r));
+                                if i == 0 { pb.move_to(pt); } else { pb.line_to(pt); }
+                            }
+                            if let Ok(path) = pb.build() {
+                                window.paint_path(path, T::warn());
+                            }
+                        }
+                    }
+
+                    // 6. Subtle Steering Wheel Reference Arc in front of Driver (~28cm in front of eyes)
+                    if eye_cm >= 40.0 {
+                        let wheel_y = (eye_cm * 0.42).min(30.0);
+                        let wheel_half_w = 15.0f32; // ~30cm steering wheel rim
+                        let mut pb = PathBuilder::stroke(px(3.0));
+                        pb.move_to(to_px(-wheel_half_w, wheel_y));
+                        pb.line_to(to_px(wheel_half_w, wheel_y));
+                        if let Ok(path) = pb.build() {
+                            window.paint_path(path, rgba(0x94A3B866));
+                        }
+                    }
+
+                    // 7. Driver Shoulders + Head / Eyes Marker
+                    {
+                        // Subtle bucket-seat shoulder arc behind eyes
+                        let mut pb = PathBuilder::stroke(px(2.5));
+                        let segs = 16;
+                        for i in 0..=segs {
+                            let t = -1.0 + 2.0 * (i as f32 / segs as f32);
+                            let sx = t * 14.0;
+                            let sy = -5.5 - (1.0 - t * t) * 4.5;
+                            let pt = to_px(sx, sy);
+                            if i == 0 { pb.move_to(pt); } else { pb.line_to(pt); }
+                        }
+                        if let Ok(path) = pb.build() {
+                            window.paint_path(path, rgba(0x22C55E55));
+                        }
+
+                        // Driver Head / Eye Point Ring
+                        let mut pb = PathBuilder::stroke(px(4.5));
+                        let r = 8.0f32;
+                        let segs = 22;
+                        let ex: f32 = eye_px.x.into();
+                        let ey: f32 = eye_px.y.into();
+                        for i in 0..=segs {
+                            let a = (i as f32 / segs as f32) * std::f32::consts::TAU;
+                            let pt = point(px(ex + a.cos() * r), px(ey + a.sin() * r));
+                            if i == 0 {
+                                pb.move_to(pt);
+                            } else {
+                                pb.line_to(pt);
+                            }
+                        }
+                        if let Ok(path) = pb.build() {
+                            window.paint_path(path, T::ok());
+                        }
+                    }
+                },
+            )
+            .size_full(),
+        )
 }
 
 /// Side-view optical diagram painted natively with GPUI `canvas()` + `PathBuilder`.
@@ -2216,92 +2359,108 @@ fn render_sideview_fov_canvas(cfg: &FovRigConfig, calc: &FovCalculation) -> impl
     let eye_cm = cfg.eye_distance_cm.clamp(30.0, 180.0);
     let scr_h_cm = calc.screen_height_cm;
 
-    canvas(
-        |_, _, _| {},
-        move |bounds, _, window, _| {
-            let w: f32 = bounds.size.width.into();
-            let h: f32 = bounds.size.height.into();
-            let ox: f32 = bounds.origin.x.into();
-            let oy: f32 = bounds.origin.y.into();
-
-            let pad_x = 34.0;
-            let eye_pt = point(px(ox + pad_x), px(oy + h * 0.52));
-            let scale_x = (w - pad_x * 2.0) / (eye_cm.max(50.0));
-            let scale_y = (h - 38.0) / (scr_h_cm * 1.45).max(40.0);
-            let scale = scale_x.min(scale_y);
-
-            let dist_px = (eye_cm * scale).clamp(90.0, w - pad_x * 2.2);
-            let half_h_px = (scr_h_cm * 0.5 * scale).clamp(24.0, h * 0.40);
-            let scr_x = ox + pad_x + dist_px;
-            let mid_y = oy + h * 0.52;
-            let top_pt = point(px(scr_x), px(mid_y - half_h_px));
-            let bot_pt = point(px(scr_x), px(mid_y + half_h_px));
-            let mid_pt = point(px(scr_x), px(mid_y));
-
-            // 1. Shaded Vertical FOV Cone
-            {
-                let mut pb = PathBuilder::fill();
-                pb.move_to(eye_pt);
-                pb.line_to(top_pt);
-                pb.line_to(bot_pt);
-                pb.line_to(eye_pt);
-                if let Ok(path) = pb.build() {
-                    window.paint_path(path, T::ok_bg());
-                }
-            }
-
-            // 2. Top & Bottom Sightlines
-            for target in [top_pt, bot_pt] {
-                let mut pb = PathBuilder::stroke(px(1.5));
-                pb.move_to(eye_pt);
-                pb.line_to(target);
-                if let Ok(path) = pb.build() {
-                    window.paint_path(path, T::ok());
-                }
-            }
-
-            // 3. Horizontal Eye-Level Centerline
-            {
-                let mut pb = PathBuilder::stroke(px(1.1));
-                pb.move_to(eye_pt);
-                pb.line_to(mid_pt);
-                if let Ok(path) = pb.build() {
-                    window.paint_path(path, T::border_strong());
-                }
-            }
-
-            // 4. Vertical Screen Cross-Section Bar
-            {
-                let mut pb = PathBuilder::stroke(px(5.5));
-                pb.move_to(top_pt);
-                pb.line_to(bot_pt);
-                if let Ok(path) = pb.build() {
-                    window.paint_path(path, T::accent());
-                }
-            }
-
-            // 5. Driver Eye Marker
-            {
-                let mut pb = PathBuilder::stroke(px(4.5));
-                let r = 6.5f32;
-                let segs = 20;
-                let ex: f32 = eye_pt.x.into();
-                let ey: f32 = eye_pt.y.into();
-                for i in 0..=segs {
-                    let a = (i as f32 / segs as f32) * std::f32::consts::TAU;
-                    let pt = point(px(ex + a.cos() * r), px(ey + a.sin() * r));
-                    if i == 0 {
-                        pb.move_to(pt);
-                    } else {
-                        pb.line_to(pt);
+    div()
+        .w_full()
+        .h(px(300.0))
+        .rounded(px(6.0))
+        .bg(T::surface())
+        .border_1()
+        .border_color(T::border())
+        .overflow_hidden()
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let w: f32 = bounds.size.width.into();
+                    let h: f32 = bounds.size.height.into();
+                    let ox: f32 = bounds.origin.x.into();
+                    let oy: f32 = bounds.origin.y.into();
+                    if w < 20.0 || h < 20.0 {
+                        return;
                     }
-                }
-                if let Ok(path) = pb.build() {
-                    window.paint_path(path, T::ok());
-                }
-            }
-        },
-    )
-    .w_full()
-    .h(px(164.0))
+
+                    let pad_x = 38.0;
+                    let pad_y = 28.0;
+                    let scale_x = (w - pad_x * 2.0) / (eye_cm.max(40.0));
+                    let scale_y = (h - pad_y * 2.0) / (scr_h_cm.max(25.0));
+                    let scale = scale_x.min(scale_y);
+
+                    let dist_px = (eye_cm * scale).clamp(80.0, w - pad_x * 2.0);
+                    let half_h_px = (scr_h_cm * 0.5 * scale).clamp(24.0, h * 0.42);
+                    let total_draw_w = dist_px;
+                    let start_x = ox + (w - total_draw_w) * 0.5;
+                    let mid_y = oy + h * 0.5;
+
+                    let eye_pt = point(px(start_x), px(mid_y));
+                    let scr_x = start_x + dist_px;
+                    let top_pt = point(px(scr_x), px(mid_y - half_h_px));
+                    let bot_pt = point(px(scr_x), px(mid_y + half_h_px));
+                    let mid_pt = point(px(scr_x), px(mid_y));
+
+                    // 1. Shaded Vertical FOV Cone
+                    {
+                        let mut pb = PathBuilder::fill();
+                        pb.move_to(eye_pt);
+                        pb.line_to(top_pt);
+                        pb.line_to(bot_pt);
+                        pb.line_to(eye_pt);
+                        if let Ok(path) = pb.build() {
+                            window.paint_path(path, T::ok_bg());
+                        }
+                    }
+
+                    // 2. Top & Bottom Sightlines
+                    for target in [top_pt, bot_pt] {
+                        let mut pb = PathBuilder::stroke(px(1.8));
+                        pb.move_to(eye_pt);
+                        pb.line_to(target);
+                        if let Ok(path) = pb.build() {
+                            window.paint_path(path, T::ok());
+                        }
+                    }
+
+                    // 3. Horizontal Eye-Level Centerline
+                    {
+                        let mut pb = PathBuilder::stroke(px(1.3));
+                        pb.move_to(eye_pt);
+                        pb.line_to(mid_pt);
+                        if let Ok(path) = pb.build() {
+                            window.paint_path(path, T::border_strong());
+                        }
+                    }
+
+                    // 4. Vertical Screen Cross-Section Bar
+                    {
+                        let mut pb = PathBuilder::stroke(px(6.0));
+                        pb.move_to(top_pt);
+                        pb.line_to(bot_pt);
+                        if let Ok(path) = pb.build() {
+                            window.paint_path(path, T::accent());
+                        }
+                    }
+
+                    // 5. Driver Eye Marker
+                    {
+                        let mut pb = PathBuilder::stroke(px(4.5));
+                        let r = 7.5f32;
+                        let segs = 22;
+                        let ex: f32 = eye_pt.x.into();
+                        let ey: f32 = eye_pt.y.into();
+                        for i in 0..=segs {
+                            let a = (i as f32 / segs as f32) * std::f32::consts::TAU;
+                            let pt = point(px(ex + a.cos() * r), px(ey + a.sin() * r));
+                            if i == 0 {
+                                pb.move_to(pt);
+                            } else {
+                                pb.line_to(pt);
+                            }
+                        }
+                        if let Ok(path) = pb.build() {
+                            window.paint_path(path, T::ok());
+                        }
+                    }
+                },
+            )
+            .size_full(),
+        )
 }
