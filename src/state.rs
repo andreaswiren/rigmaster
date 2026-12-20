@@ -1,6 +1,6 @@
 use crate::backend::{
     app_installer::{self, InstallerSnapshot},
-    app_snapshots::{self, AppSnapshotInventory},
+    app_snapshots::{self, AppSnapshotInventory, SnapshotStorageConfig},
     audio_meter::AudioMeterSnapshot,
     audio_sonar::SonarStatus,
     autostart::StartupMode,
@@ -342,6 +342,13 @@ pub struct PersistedSettings {
     pub close_to_tray: bool,
     #[serde(default)]
     pub autostart_initialized: bool,
+    /// Per-app Global Health Check toggles (`app.name -> bool`). When `false`, app is ignored by
+    /// global drift counts and `Fix All` (while per-game policies can still require or stop it!).
+    #[serde(default)]
+    pub global_app_checks: std::collections::HashMap<String, bool>,
+    /// Configurable Rigmaster snapshot & backup root folder (`Documents\RigMaster`, `AppData`, or Custom)
+    #[serde(default)]
+    pub snapshot_storage: SnapshotStorageConfig,
 }
 
 impl Default for PersistedSettings {
@@ -374,6 +381,8 @@ impl Default for PersistedSettings {
             start_minimized: true,
             close_to_tray: true,
             autostart_initialized: false,
+            global_app_checks: std::collections::HashMap::new(),
+            snapshot_storage: SnapshotStorageConfig::default(),
         }
     }
 }
@@ -386,6 +395,7 @@ impl PersistedSettings {
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
         s.game_profiles.normalize();
+        app_snapshots::set_snapshot_storage_config(&s.snapshot_storage);
         s
     }
 
@@ -1117,7 +1127,8 @@ impl AppBackend {
                     // even while in-game, while pausing TCP server pings during races.
                     if tick % 2 == 0 {
                         let include_pings = tick % 6 == 0 && !paused_flg.load(Ordering::Relaxed);
-                        let mut sys_snap = sys_mon.poll(include_pings);
+                        let global_checks = sets.read().global_app_checks.clone();
+                        let mut sys_snap = sys_mon.poll(include_pings, &global_checks);
                         let mut w = snap.write();
                         if !include_pings {
                             sys_snap.pings = w.system.pings.clone();
@@ -1620,13 +1631,111 @@ impl AppBackend {
         }
     }
 
+    pub fn set_snapshot_storage(&self, cfg: SnapshotStorageConfig) {
+        app_snapshots::set_snapshot_storage_config(&cfg);
+        {
+            let mut s = self.settings.write();
+            s.snapshot_storage = cfg.clone();
+            s.save();
+        }
+        if let Ok(val) = serde_json::to_value(&*self.settings.read()) {
+            let _ = app_snapshots::ensure_daily_snapshot(&val);
+        }
+        self.snapshot.write().app_snapshots = app_snapshots::scan_snapshots();
+        self.set_toast(format!(
+            "Rigmaster snapshot folder → {} ✓",
+            cfg.resolved_dir().to_string_lossy()
+        ));
+    }
+
+    pub fn set_global_app_check(&self, app_name: &str, enabled: bool) {
+        {
+            let mut s = self.settings.write();
+            s.global_app_checks.insert(app_name.to_string(), enabled);
+            s.save();
+        }
+        {
+            let mut snap = self.snapshot.write();
+            for a in &mut snap.system.apps {
+                if a.name == app_name {
+                    a.enabled = enabled;
+                }
+            }
+        }
+        self.set_toast(format!(
+            "Global check for {app_name}: {}",
+            if enabled { "ENABLED" } else { "IGNORED" }
+        ));
+    }
+
+    /// Applies a Game Profile's per-game companion app policies (starting `RequireRunning` apps
+    /// minimized and stopping `MustBeStopped` apps such as Marvin AIRA for non-iRacing sims).
+    pub fn apply_game_profile_app_policies(
+        &self,
+        prof: &crate::backend::iracing_quickrace::GameProfileConfig,
+    ) -> Vec<String> {
+        use crate::backend::iracing_quickrace::AppProfilePolicy;
+        let global_checks = self.settings.read().global_app_checks.clone();
+        let apps = self.snapshot.read().system.apps.clone();
+        let mut actions = Vec::new();
+
+        for app in &apps {
+            let global_on = global_checks
+                .get(&app.name)
+                .copied()
+                .unwrap_or(app.enabled);
+            let policy = prof.effective_app_policy(&app.name, global_on);
+            match policy {
+                AppProfilePolicy::MustBeStopped => {
+                    if app.running {
+                        if let Ok(msg) = crate::backend::system_health::stop_app(app) {
+                            actions.push(msg);
+                        }
+                    }
+                }
+                AppProfilePolicy::RequireRunning => {
+                    if !app.is_healthy() && !app.launch_path.is_empty() {
+                        let _ = crate::backend::system_health::launch_app_minimized(
+                            &app.launch_path,
+                            &app.launch_args,
+                            &app.kill_match,
+                        );
+                        actions.push(format!("Started {}", app.name));
+                    }
+                }
+                AppProfilePolicy::Ignore | AppProfilePolicy::UseGlobal => {}
+            }
+        }
+        actions
+    }
+
     fn launch_sim_with_profile_struct(
         &self,
         sim: &SimGameEntry,
         prof: &crate::backend::iracing_quickrace::GameProfileConfig,
         force_vr: Option<bool>,
     ) {
+        // 0. Active-game launch lock: NEVER allow launching another sim while one is already active!
+        let active_sim_name = self
+            .snapshot
+            .read()
+            .watchdog
+            .phase
+            .active_sim_name()
+            .map(|s| s.to_string())
+            .or_else(crate::backend::game_watchdog::detect_running_sim_now);
+        if let Some(running) = active_sim_name {
+            self.set_toast(format!(
+                "🔒 Launch blocked: {running} is already active — exit it before launching {}",
+                sim.name
+            ));
+            return;
+        }
+
         let use_vr = force_vr.unwrap_or(prof.display_mode == DisplayOutputMode::Vr);
+
+        // 0B. Enforce Per-Game Companion App Policies (e.g. stop Marvin AIRA for LMU/ACE/AMS2, start required apps)
+        let app_notes = self.apply_game_profile_app_policies(prof);
 
         // 1. Apply Fanatec base tuning slot when Wheel/Base vendor is Fanatec
         if prof
@@ -1672,12 +1781,20 @@ impl AppBackend {
         } else {
             "🖥 Normal Display".into()
         };
+        let app_suffix = if app_notes.is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", app_notes.join(", "))
+        };
         match crate::backend::game_watchdog::launch_sim_game_with_args(
             sim,
             prof.custom_launcher_path.as_deref(),
             if args.is_empty() { None } else { Some(args.as_str()) },
         ) {
-            Ok(msg) => self.set_toast(format!("[{} · {mode_lbl}] {msg}", prof.profile_name)),
+            Ok(msg) => self.set_toast(format!(
+                "[{} · {mode_lbl}{app_suffix}] {msg}",
+                prof.profile_name
+            )),
             Err(e) => self.set_toast(e),
         }
     }

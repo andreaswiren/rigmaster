@@ -1,8 +1,8 @@
 use crate::backend::fanatec_hid_tuning::slot_index_to_label;
 use crate::backend::iracing_quickrace::{
-    DeviceAssignment, GameLaunchMode, GameProfileConfig, QuickRaceClickStep, RIG_VENDORS,
-    detect_iracing_ui_exe, scan_iracing_ai_presets, scan_iracing_ui_controls, sim_display_name,
-    suggested_models_for, suggested_profiles_for,
+    AppProfilePolicy, DeviceAssignment, GameLaunchMode, GameProfileConfig, QuickRaceClickStep,
+    RIG_VENDORS, detect_iracing_ui_exe, scan_iracing_ai_presets, scan_iracing_ui_controls,
+    sim_display_name, suggested_models_for, suggested_profiles_for,
 };
 use crate::backend::rig_controller::vk_name;
 use crate::backend::vr_runtime::{DisplayOutputMode, VrRuntimePref};
@@ -742,28 +742,40 @@ pub fn render_game_profiles(shell: &RigmasterShell, cx: &mut Context<RigmasterSh
                     )),
                 )
             })
-            .child(
+            .child({
+                let active_sim = snap.watchdog.phase.active_sim_name().map(|s| s.to_string());
+                let lbl = if let Some(ref running) = active_sim {
+                    format!("🔒 {running} Active")
+                } else {
+                    "▶ Launch Flat".into()
+                };
                 pill_btn(
                     "gp-launch-flat",
-                    "▶ Launch Flat",
-                    sel_prof.display_mode == DisplayOutputMode::FlatScreen,
+                    lbl,
+                    active_sim.is_none() && sel_prof.display_mode == DisplayOutputMode::FlatScreen,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.backend.launch_sim_profile(&pid_launch_flat, Some(false));
                     cx.notify();
-                })),
-            )
-            .child(
+                }))
+            })
+            .child({
+                let active_sim = snap.watchdog.phase.active_sim_name().map(|s| s.to_string());
+                let lbl: String = if active_sim.is_some() {
+                    "🔒 Locked (Sim Running)".into()
+                } else {
+                    "🥽 Launch VR".into()
+                };
                 pill_btn(
                     "gp-launch-vr",
-                    "🥽 Launch VR",
-                    sel_prof.display_mode == DisplayOutputMode::Vr,
+                    lbl,
+                    active_sim.is_none() && sel_prof.display_mode == DisplayOutputMode::Vr,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.backend.launch_sim_profile(&pid_launch_vr, Some(true));
                     cx.notify();
-                })),
-            ),
+                }))
+            }),
         div()
             .flex()
             .flex_col()
@@ -1748,6 +1760,145 @@ pub fn render_game_profiles(shell: &RigmasterShell, cx: &mut Context<RigmasterSh
             }),
     );
 
+    // ===================== 3B-2. PER-GAME COMPANION APPS & PROCESS POLICY CARD =====================
+    let monitored_apps = snap.system.apps.clone();
+    let prof_for_apply = sel_prof.clone();
+    let mut app_policy_rows = div().flex().flex_col().gap(px(5.0));
+    for (idx, app) in monitored_apps.iter().enumerate() {
+        let cur_pol = sel_prof
+            .app_policies
+            .get(&app.name)
+            .copied()
+            .unwrap_or(AppProfilePolicy::UseGlobal);
+        let global_on = sets
+            .global_app_checks
+            .get(&app.name)
+            .copied()
+            .unwrap_or(app.enabled);
+        let mut pol_pills = div().flex().items_center().gap(px(4.0));
+        for &pol in AppProfilePolicy::all() {
+            let active = cur_pol == pol;
+            let pid_pol = sel_pid.clone();
+            let aname_pol = app.name.clone();
+            let (bg, bd, fg) = if active {
+                match pol {
+                    AppProfilePolicy::RequireRunning => (T::ok_bg(), T::ok(), T::ok()),
+                    AppProfilePolicy::MustBeStopped => (T::err_bg(), T::err(), T::err()),
+                    AppProfilePolicy::UseGlobal => (T::accent_bg(), T::accent(), T::accent()),
+                    AppProfilePolicy::Ignore => (T::surface(), T::border_strong(), T::text()),
+                }
+            } else {
+                (T::surface(), T::border(), T::text_sec())
+            };
+            pol_pills = pol_pills.child(
+                div()
+                    .id(SharedString::from(format!("gp-app-pol-{idx}-{:?}", pol)))
+                    .px(px(7.0))
+                    .py(px(2.5))
+                    .rounded(px(5.0))
+                    .bg(bg)
+                    .border_1()
+                    .border_color(bd)
+                    .hover(|s| s.bg(T::hover()))
+                    .font_family("Consolas")
+                    .text_size(px(9.5))
+                    .font_weight(if active { FontWeight::BOLD } else { FontWeight::MEDIUM })
+                    .text_color(fg)
+                    .cursor_pointer()
+                    .child(pol.label())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let mut s = this.backend.settings.write();
+                        if let Some(p) = s.game_profiles.get_by_id_mut(&pid_pol) {
+                            if pol == AppProfilePolicy::UseGlobal {
+                                p.app_policies.remove(&aname_pol);
+                            } else {
+                                p.app_policies.insert(aname_pol.clone(), pol);
+                            }
+                        }
+                        s.save();
+                        cx.notify();
+                    })),
+            );
+        }
+
+        app_policy_rows = app_policy_rows.child(
+            div()
+                .px(px(9.0))
+                .py(px(5.5))
+                .rounded(px(6.0))
+                .bg(T::elevated())
+                .border_1()
+                .border_color(T::border())
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .w(px(7.0))
+                                .h(px(7.0))
+                                .rounded_full()
+                                .bg(if app.is_healthy() { T::ok() } else { T::muted() }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(T::text())
+                                .child(app.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .font_family("Consolas")
+                                .text_size(px(9.5))
+                                .text_color(T::muted())
+                                .child(if global_on {
+                                    "(Global: Checked)"
+                                } else {
+                                    "(Global: Ignored)"
+                                }),
+                        ),
+                )
+                .child(pol_pills),
+        );
+    }
+
+    let app_policy_card = modular_card(
+        format!(
+            "Per-Game Companion Apps & Process Policy — {}",
+            sel_prof.profile_name
+        ),
+        shell.edit_layout,
+        pill_btn("gp-apply-app-pol-now", "⚡ Apply Policy Now", true).on_click(cx.listener(
+            move |this, _, _, cx| {
+                let notes = this.backend.apply_game_profile_app_policies(&prof_for_apply);
+                this.backend.set_toast(if notes.is_empty() {
+                    "All companion apps already match this profile's policy ✓".into()
+                } else {
+                    format!("Applied policy: {}", notes.join(" · "))
+                });
+                cx.notify();
+            },
+        )),
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(T::text_sec())
+                    .child("Automatically enforced on game launch: 'Require ON' starts the app minimized, 'Force OFF' terminates it (e.g. close Marvin AIRA before launching LMU/ACE/AMS2), 'Global' inherits Apps & Installer checks."),
+            )
+            .child(app_policy_rows),
+    );
+
     let right_col = div()
         .flex_1()
         .min_w_0()
@@ -1755,6 +1906,7 @@ pub fn render_game_profiles(shell: &RigmasterShell, cx: &mut Context<RigmasterSh
         .flex_col()
         .gap(px(10.0))
         .child(profile_launch_card)
+        .child(app_policy_card)
         .child(hardware_card)
         .child(quickrace_card);
 

@@ -17,6 +17,37 @@ fn default_slot_1() -> u8 {
     1
 }
 
+/// Per-game companion app policy — allows each Game Profile to override Global App Checks,
+/// e.g. requiring Marvin AIRA ON for iRacing while automatically stopping it for LMU / AC Evo / AMS2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AppProfilePolicy {
+    #[default]
+    UseGlobal,
+    RequireRunning,
+    MustBeStopped,
+    Ignore,
+}
+
+impl AppProfilePolicy {
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::UseGlobal,
+            Self::RequireRunning,
+            Self::MustBeStopped,
+            Self::Ignore,
+        ]
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::UseGlobal => "Global",
+            Self::RequireRunning => "Require ON",
+            Self::MustBeStopped => "Force OFF",
+            Self::Ignore => "Ignore",
+        }
+    }
+}
+
 /// How a Game Profile launches its sim.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum GameLaunchMode {
@@ -276,6 +307,9 @@ pub struct GameProfileConfig {
     /// Recorded UIA-labeled + coordinate-fallback Quick Race click sequence
     #[serde(default)]
     pub custom_click_steps: Vec<QuickRaceClickStep>,
+    /// Per-game companion app policies (e.g. `Marvin AIRA` -> `MustBeStopped` for LMU/ACE/AMS2, `RequireRunning` for iRacing)
+    #[serde(default)]
+    pub app_policies: HashMap<String, AppProfilePolicy>,
 }
 
 pub fn sim_display_name(sim_id: &str) -> &'static str {
@@ -326,6 +360,16 @@ impl GameProfileConfig {
             String::new()
         };
 
+        let mut app_policies = HashMap::new();
+        app_policies.insert("SimHub".into(), AppProfilePolicy::RequireRunning);
+        if is_iracing {
+            app_policies.insert("Marvin AIRA".into(), AppProfilePolicy::RequireRunning);
+            app_policies.insert("Garage 61".into(), AppProfilePolicy::RequireRunning);
+        } else {
+            // Marvin AIRA is iRacing-only; stop it automatically when launching non-iRacing sims!
+            app_policies.insert("Marvin AIRA".into(), AppProfilePolicy::MustBeStopped);
+        }
+
         Self {
             profile_id: profile_id.to_string(),
             profile_name: profile_name.to_string(),
@@ -361,6 +405,26 @@ impl GameProfileConfig {
             quick_race_hid: None,
             quick_race_vk: if is_iracing { Some(0x77) } else { None },
             custom_click_steps: Vec::new(),
+            app_policies,
+        }
+    }
+
+    /// Resolves effective app policy for a given monitored app name, falling back to Global check state.
+    pub fn effective_app_policy(&self, app_name: &str, global_enabled: bool) -> AppProfilePolicy {
+        match self
+            .app_policies
+            .get(app_name)
+            .copied()
+            .unwrap_or(AppProfilePolicy::UseGlobal)
+        {
+            AppProfilePolicy::UseGlobal => {
+                if global_enabled {
+                    AppProfilePolicy::RequireRunning
+                } else {
+                    AppProfilePolicy::Ignore
+                }
+            }
+            other => other,
         }
     }
 

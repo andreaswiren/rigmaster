@@ -81,6 +81,109 @@ pub struct GameWatchdogSnapshot {
     pub phase: WatchdogPhase,
     pub running_process: Option<String>,
     pub active_launcher_sim: Option<String>,
+    /// Live Windows Focus Assist / Do Not Disturb / Fullscreen D3D Game Mode status
+    pub windows_dnd_active: bool,
+    pub windows_dnd_reason: String,
+}
+
+/// Result of Rigmaster's pre-window quiet startup check (runs while window is still hidden).
+#[derive(Clone, Debug, Default)]
+pub struct QuietLaunchCheck {
+    pub active_sim: Option<String>,
+    pub windows_dnd_active: bool,
+    pub windows_dnd_reason: String,
+}
+
+impl QuietLaunchCheck {
+    pub fn should_stay_hidden(&self) -> bool {
+        self.active_sim.is_some() || self.windows_dnd_active
+    }
+
+    pub fn summary(&self) -> String {
+        if let Some(ref sim) = self.active_sim {
+            format!("Active sim detected ({sim})")
+        } else if self.windows_dnd_active {
+            self.windows_dnd_reason.clone()
+        } else {
+            "Ready".into()
+        }
+    }
+}
+
+/// Fast synchronous scan checking whether any supported racing sim (or launcher) is currently active.
+pub fn detect_running_sim_now() -> Option<String> {
+    let sims = build_sim_library();
+    let mut sys = System::new();
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    let running: HashSet<String> = sys
+        .processes()
+        .values()
+        .map(|p| {
+            let n = p.name().to_string_lossy().to_lowercase();
+            n.strip_suffix(".exe").unwrap_or(&n).to_string()
+        })
+        .collect();
+
+    for sim in &sims {
+        if sim
+            .process_names
+            .iter()
+            .any(|pn| running.contains(&pn.to_lowercase()))
+        {
+            return Some(sim.name.clone());
+        }
+    }
+    for sim in &sims {
+        if sim
+            .launcher_process_names
+            .iter()
+            .any(|pn| running.contains(&pn.to_lowercase()))
+        {
+            return Some(sim.name.clone());
+        }
+    }
+    None
+}
+
+/// Queries Windows Shell Notification State (`SHQueryUserNotificationState`) to detect:
+/// - Fullscreen 3D Game Mode (`QUNS_RUNNING_D3D_FULL_SCREEN`)
+/// - Fullscreen Busy App (`QUNS_BUSY`)
+/// - Presentation / Do Not Disturb (`QUNS_PRESENTATION_MODE`)
+/// - Windows Focus Assist / Quiet Hours (`QUNS_QUIET_TIME`)
+pub fn check_windows_dnd_or_game_mode() -> (bool, String) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::Shell::{
+            QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_QUIET_TIME, QUNS_RUNNING_D3D_FULL_SCREEN,
+            SHQueryUserNotificationState,
+        };
+        if let Ok(state) = unsafe { SHQueryUserNotificationState() } {
+            if state == QUNS_RUNNING_D3D_FULL_SCREEN {
+                return (true, "Windows Fullscreen 3D Game Mode active".into());
+            }
+            if state == QUNS_QUIET_TIME {
+                return (true, "Windows Focus Assist / Do Not Disturb active".into());
+            }
+            if state == QUNS_PRESENTATION_MODE {
+                return (true, "Windows Presentation / DND Mode active".into());
+            }
+            if state == QUNS_BUSY {
+                return (true, "Windows Fullscreen / Busy App active".into());
+            }
+        }
+    }
+    (false, "Normal".into())
+}
+
+/// Runs both pre-launch quiet checks (active racing sim + Windows DND/Game Mode) before showing UI.
+pub fn check_quiet_launch_state() -> QuietLaunchCheck {
+    let active_sim = detect_running_sim_now();
+    let (windows_dnd_active, windows_dnd_reason) = check_windows_dnd_or_game_mode();
+    QuietLaunchCheck {
+        active_sim,
+        windows_dnd_active,
+        windows_dnd_reason,
+    }
 }
 
 /// Scans Steam `libraryfolders.vdf` to detect which Steam App IDs are installed locally.
@@ -439,11 +542,14 @@ impl GameWatchdog {
                 } else {
                     WatchdogPhase::GameRunningPaused { sim_name }
                 };
+                let (dnd_on, dnd_reason) = check_windows_dnd_or_game_mode();
                 return GameWatchdogSnapshot {
                     sims: self.sims.clone(),
                     phase: self.phase.clone(),
                     running_process: Some(proc_name),
                     active_launcher_sim: None,
+                    windows_dnd_active: dnd_on,
+                    windows_dnd_reason: dnd_reason,
                 };
             }
             // Game Launcher open (e.g. iRacingUI.exe) -> show Game Launcher Overlay & keep HID active!
@@ -454,11 +560,14 @@ impl GameWatchdog {
                     sim_id: sim_id.clone(),
                     sim_name,
                 };
+                let (dnd_on, dnd_reason) = check_windows_dnd_or_game_mode();
                 return GameWatchdogSnapshot {
                     sims: self.sims.clone(),
                     phase: self.phase.clone(),
                     running_process: Some(proc_name),
                     active_launcher_sim: Some(sim_id),
+                    windows_dnd_active: dnd_on,
+                    windows_dnd_reason: dnd_reason,
                 };
             }
             // Still launching (up to 25s grace period while launcher/sim spawns)
@@ -498,11 +607,14 @@ impl GameWatchdog {
             (WatchdogPhase::Idle, None, None) => {}
         }
 
+        let (dnd_on, dnd_reason) = check_windows_dnd_or_game_mode();
         GameWatchdogSnapshot {
             sims: self.sims.clone(),
             phase: self.phase.clone(),
             running_process: None,
             active_launcher_sim: None,
+            windows_dnd_active: dnd_on,
+            windows_dnd_reason: dnd_reason,
         }
     }
 }

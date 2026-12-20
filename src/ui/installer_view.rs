@@ -1,6 +1,7 @@
 use crate::backend::app_installer::{
     self, AppCategory, AppInstallState, CatalogApp, InstallMethod,
 };
+use crate::backend::system_health;
 use crate::theme::PitwallTheme as T;
 use crate::ui::app_shell::RigmasterShell;
 use crate::ui::{modular_card, pill_btn, status_pill};
@@ -8,6 +9,8 @@ use gpui_kit::*;
 
 pub fn render_installer(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) -> Div {
     let inst = shell.backend.installer.read().clone();
+    let snap = shell.backend.snapshot.read().clone();
+    let global_checks = shell.backend.settings.read().global_app_checks.clone();
     let total_count = inst.apps.len();
     let installed_count = inst.apps.iter().filter(|a| a.installed).count();
     let missing_apps: Vec<CatalogApp> = inst.apps.iter().filter(|a| !a.installed).cloned().collect();
@@ -224,12 +227,148 @@ pub fn render_installer(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>
         },
     );
 
+    // ===================== GLOBAL HEALTH CHECKS — REQUIRED RUNNING APPS =====================
+    let monitored_apps = snap.system.apps.clone();
+    let checked_count = monitored_apps
+        .iter()
+        .filter(|a| {
+            global_checks
+                .get(&a.name)
+                .copied()
+                .unwrap_or(a.enabled)
+        })
+        .count();
+
+    let mut global_app_rows = div().flex().flex_wrap().gap(px(6.0));
+    for (a_idx, app) in monitored_apps.iter().enumerate() {
+        let is_checked = global_checks
+            .get(&app.name)
+            .copied()
+            .unwrap_or(app.enabled);
+        let aname_toggle = app.name.clone();
+        let app_start = app.clone();
+        let app_stop = app.clone();
+        let (st_lbl, st_col) = if app.is_healthy() {
+            ("● RUNNING", T::ok())
+        } else if app.running {
+            ("▲ DEGRADED", T::warn())
+        } else {
+            ("○ STOPPED", T::muted())
+        };
+        global_app_rows = global_app_rows.child(
+            div()
+                .w(px(330.0))
+                .p(px(8.0))
+                .rounded(px(7.0))
+                .bg(T::elevated())
+                .border_1()
+                .border_color(if is_checked && !app.is_healthy() {
+                    T::warn()
+                } else if is_checked {
+                    T::accent_border()
+                } else {
+                    T::border()
+                })
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(T::text())
+                                .child(app.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .font_family("Consolas")
+                                .text_size(px(9.5))
+                                .text_color(st_col)
+                                .child(format!("{st_lbl} · {}", app.process_name)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .flex_shrink_0()
+                        .child(
+                            pill_btn(
+                                SharedString::from(format!("gchk-tog-{a_idx}")),
+                                if is_checked { "✓ Global Check" } else { "○ Ignored" },
+                                is_checked,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.backend
+                                    .set_global_app_check(&aname_toggle, !is_checked);
+                                cx.notify();
+                            })),
+                        )
+                        .child(if app.running {
+                            pill_btn(SharedString::from(format!("gchk-stop-{a_idx}")), "■", false)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    match system_health::stop_app(&app_stop) {
+                                        Ok(m) => this.backend.set_toast(m),
+                                        Err(e) => this.backend.set_toast(e),
+                                    }
+                                    cx.notify();
+                                }))
+                        } else {
+                            pill_btn(SharedString::from(format!("gchk-start-{a_idx}")), "▶", false)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    match system_health::launch_app_minimized(
+                                        &app_start.launch_path,
+                                        &app_start.launch_args,
+                                        &app_start.kill_match,
+                                    ) {
+                                        Ok(m) => this.backend.set_toast(m),
+                                        Err(e) => this.backend.set_toast(e),
+                                    }
+                                    cx.notify();
+                                }))
+                        }),
+                ),
+        );
+    }
+
+    let global_checks_card = modular_card(
+        "Global App Checks — Select Which Companion Processes Must Be Running",
+        shell.edit_layout,
+        status_pill(
+            true,
+            &format!("{checked_count}/{} CHECKED GLOBALLY", monitored_apps.len()),
+            "",
+        ),
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(7.0))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(T::text_sec())
+                    .child("Disable global check on optional apps (e.g. Marvin AIRA) so they don't trigger Cockpit drifts or global Fix All — you can still require or force-stop them per game inside Game Profiles!"),
+            )
+            .child(global_app_rows),
+    );
+
     div()
         .flex_1()
         .min_h_full()
         .flex()
         .flex_col()
         .gap(px(10.0))
+        // Global App Check configuration card
+        .child(global_checks_card)
         // Header + bulk actions card
         .child(
             div()

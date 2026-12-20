@@ -95,6 +95,7 @@ pub struct RigmasterShell {
     pub app_snap_filter: String,
     pub selected_app_snap_id: Option<String>,
     pub app_snap_diff_vs_live: bool,
+    pub snapshot_custom_dir_input: Entity<InputState>,
     pub scanned_iracing_controls: Vec<ScannedUiControl>,
     pub cached_iracing_ai_presets: Vec<String>,
     pub launcher_overlay_window: Option<AnyWindowHandle>,
@@ -236,6 +237,18 @@ impl RigmasterShell {
             st.set_value(init_extra_folder, window, cx);
             st
         });
+        let init_snap_dir = backend
+            .settings
+            .read()
+            .snapshot_storage
+            .custom_dir
+            .clone();
+        let snapshot_custom_dir_input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx)
+                .placeholder(r"Custom folder path (e.g. D:\SimBackups\RigMaster)");
+            st.set_value(init_snap_dir, window, cx);
+            st
+        });
         if start_bigscreen {
             backend.set_big_screen_active(true);
         }
@@ -356,6 +369,7 @@ impl RigmasterShell {
             app_snap_filter: "ALL".into(),
             selected_app_snap_id: None,
             app_snap_diff_vs_live: false,
+            snapshot_custom_dir_input,
             scanned_iracing_controls: Vec::new(),
             cached_iracing_ai_presets: scan_iracing_ai_presets(),
             launcher_overlay_window: None,

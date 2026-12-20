@@ -554,33 +554,52 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
                                         .items_center()
                                         .gap(px(12.0))
                                         .pt(px(8.0))
-                                        // Primary Launch Pill
-                                        .child(
+                                        // Primary Launch Pill (locked automatically if any racing sim is already active!)
+                                        .child({
+                                            let active_sim_running = snap.watchdog.phase.active_sim_name().map(|s| s.to_string());
+                                            let locked_by_active = active_sim_running.is_some();
                                             div()
                                                 .id("bs-hero-launch")
                                                 .px(px(24.0))
                                                 .py(px(13.0))
                                                 .rounded(px(999.0))
-                                                .bg(if ig_pct > 0 { T::ok() } else { T::accent_cta() })
-                                                .hover(|s| s.bg(T::accent()))
+                                                .bg(if locked_by_active {
+                                                    T::warn_bg()
+                                                } else if ig_pct > 0 {
+                                                    T::ok()
+                                                } else {
+                                                    T::accent_cta()
+                                                })
+                                                .when(locked_by_active, |d| d.border_1().border_color(T::warn()))
+                                                .when(!locked_by_active, |d| d.hover(|s| s.bg(T::accent())))
                                                 .text_size(px(13.5))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(T::cta_text())
-                                        .cursor_pointer()
-                                        .child(if ig_pct > 0 {
-                                            format!("▶ IGNITION {ig_pct}% — HOLD THROTTLE…")
-                                        } else if sim_is_vr {
-                                            format!("🥽 LAUNCH {} IN VR (OR HOLD THROTTLE)", sim_name.to_uppercase())
-                                        } else {
-                                            format!("▶ LAUNCH {} (OR HOLD THROTTLE)", sim_name.to_uppercase())
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(if locked_by_active {
+                                                    T::warn()
+                                                } else {
+                                                    T::cta_text()
+                                                })
+                                                .cursor(if locked_by_active {
+                                                    CursorStyle::Arrow
+                                                } else {
+                                                    CursorStyle::PointingHand
+                                                })
+                                                .child(if let Some(ref running) = active_sim_running {
+                                                    format!("🔒 {running} IS RUNNING — EXIT ACTIVE SIM FIRST")
+                                                } else if ig_pct > 0 {
+                                                    format!("▶ IGNITION {ig_pct}% — HOLD THROTTLE…")
+                                                } else if sim_is_vr {
+                                                    format!("🥽 LAUNCH {} IN VR (OR HOLD THROTTLE)", sim_name.to_uppercase())
+                                                } else {
+                                                    format!("▶ LAUNCH {} (OR HOLD THROTTLE)", sim_name.to_uppercase())
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(ref s) = sim_to_launch {
+                                                        this.backend.launch_sim_entry(s);
+                                                        cx.notify();
+                                                    }
+                                                }))
                                         })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Some(ref s) = sim_to_launch {
-                                                this.backend.launch_sim_entry(s);
-                                                cx.notify();
-                                            }
-                                        })),
-                                )
                                 // 1-Click VR / Normal Display Mode Toggle for active sim
                                 .child(
                                     div()

@@ -1,12 +1,73 @@
 use crate::backend::config_timeline::{DiffLine, DiffLineKind, compute_line_diff};
 use crate::backend::paths;
 use chrono::Local;
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Where Rigmaster stores its daily (30-rev) & per-change full configuration snapshots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SnapshotStorageMode {
+    #[default]
+    Documents,
+    AppData,
+    Custom,
+}
+
+impl SnapshotStorageMode {
+    pub fn all() -> &'static [Self] {
+        &[Self::Documents, Self::AppData, Self::Custom]
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Documents => "Documents\\RigMaster",
+            Self::AppData => "AppData\\Rigmaster",
+            Self::Custom => "Custom Folder",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SnapshotStorageConfig {
+    #[serde(default)]
+    pub mode: SnapshotStorageMode,
+    #[serde(default)]
+    pub custom_dir: String,
+}
+
+impl SnapshotStorageConfig {
+    pub fn resolved_dir(&self) -> PathBuf {
+        let dir = match self.mode {
+            SnapshotStorageMode::Documents => paths::rigmaster_documents_dir(),
+            SnapshotStorageMode::AppData => paths::app_data_dir().join("snapshots"),
+            SnapshotStorageMode::Custom => {
+                let trimmed = self.custom_dir.trim();
+                if trimmed.is_empty() {
+                    paths::rigmaster_documents_dir()
+                } else {
+                    PathBuf::from(trimmed)
+                }
+            }
+        };
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+}
+
+static ACTIVE_STORAGE_CFG: LazyLock<RwLock<SnapshotStorageConfig>> =
+    LazyLock::new(|| RwLock::new(SnapshotStorageConfig::default()));
+
+pub fn set_snapshot_storage_config(cfg: &SnapshotStorageConfig) {
+    *ACTIVE_STORAGE_CFG.write() = cfg.clone();
+    let root = cfg.resolved_dir();
+    ensure_subdirs(&root);
+    bump_generation();
+}
 
 /// Maximum number of rolling daily full snapshots kept in `Documents\RigMaster\daily\`.
 pub const MAX_DAILY_REVISIONS: usize = 30;
@@ -552,7 +613,7 @@ fn read_snapshot_file(path: &Path) -> Result<AppSnapshotFile, String> {
 // ===================== DEFAULT PRODUCTION WRAPPERS (Documents\RigMaster) =====================
 
 pub fn snapshot_root() -> PathBuf {
-    paths::rigmaster_documents_dir()
+    ACTIVE_STORAGE_CFG.read().resolved_dir()
 }
 
 pub fn ensure_daily_snapshot(settings_val: &Value) -> Result<bool, String> {
@@ -651,5 +712,21 @@ mod tests {
         assert_eq!(inv2.change_count, 1);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_snapshot_storage_modes_resolve_cleanly() {
+        let custom = std::env::temp_dir().join(format!("rigmaster_custom_{}", std::process::id()));
+        let cfg_custom = SnapshotStorageConfig {
+            mode: SnapshotStorageMode::Custom,
+            custom_dir: custom.to_string_lossy().to_string(),
+        };
+        assert_eq!(cfg_custom.resolved_dir(), custom);
+        let cfg_app = SnapshotStorageConfig {
+            mode: SnapshotStorageMode::AppData,
+            custom_dir: String::new(),
+        };
+        assert!(cfg_app.resolved_dir().ends_with("snapshots"));
+        let _ = std::fs::remove_dir_all(&custom);
     }
 }

@@ -1137,13 +1137,39 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
                                 .py(px(4.5))
                                 .px(px(8.0))
                                 .rounded(px(6.0))
-                                .bg(if installed { accent_bg } else { T::surface() })
+                                .bg({
+                                    let active_sim = snap.watchdog.phase.active_sim_name();
+                                    let is_this_running = active_sim == Some(sim.name.as_str());
+                                    let other_running = active_sim.is_some() && !is_this_running;
+                                    if is_this_running {
+                                        T::ok_bg()
+                                    } else if other_running {
+                                        T::warn_bg()
+                                    } else if installed {
+                                        accent_bg
+                                    } else {
+                                        T::surface()
+                                    }
+                                })
                                 .border_1()
-                                .border_color(if installed { accent_bd } else { T::border() })
-                                .when(installed, |d| {
+                                .border_color({
+                                    let active_sim = snap.watchdog.phase.active_sim_name();
+                                    let is_this_running = active_sim == Some(sim.name.as_str());
+                                    let other_running = active_sim.is_some() && !is_this_running;
+                                    if is_this_running {
+                                        T::ok()
+                                    } else if other_running {
+                                        T::warn()
+                                    } else if installed {
+                                        accent_bd
+                                    } else {
+                                        T::border()
+                                    }
+                                })
+                                .when(installed && snap.watchdog.phase.active_sim_name().is_none(), |d| {
                                     d.hover(move |s| s.bg(accent).text_color(rgb(0x06090F)))
                                 })
-                                .cursor(if installed {
+                                .cursor(if installed && snap.watchdog.phase.active_sim_name().is_none() {
                                     CursorStyle::PointingHand
                                 } else {
                                     CursorStyle::Arrow
@@ -1153,13 +1179,31 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
                                 .justify_center()
                                 .text_size(px(10.5))
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(if installed { T::text() } else { T::muted() })
-                                .child(if !installed {
-                                    "Missing"
-                                } else if is_vr {
-                                    "🥽 Launch VR"
-                                } else {
-                                    "▶ Launch"
+                                .text_color({
+                                    let active_sim = snap.watchdog.phase.active_sim_name();
+                                    if active_sim == Some(sim.name.as_str()) {
+                                        T::ok()
+                                    } else if active_sim.is_some() {
+                                        T::warn()
+                                    } else if installed {
+                                        T::text()
+                                    } else {
+                                        T::muted()
+                                    }
+                                })
+                                .child({
+                                    let active_sim = snap.watchdog.phase.active_sim_name();
+                                    if active_sim == Some(sim.name.as_str()) {
+                                        "● RUNNING"
+                                    } else if active_sim.is_some() {
+                                        "🔒 Sim Active"
+                                    } else if !installed {
+                                        "Missing"
+                                    } else if is_vr {
+                                        "🥽 Launch VR"
+                                    } else {
+                                        "▶ Launch"
+                                    }
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if installed {
@@ -1270,6 +1314,126 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
         sim_launcher_grid,
     );
 
+    // Prominent Big "Fix All" Pitwall Action Banner at top of Cockpit
+    let active_sim_banner = snap.watchdog.phase.active_sim_name().map(|s| s.to_string());
+    let cockpit_fix_all_banner = div()
+        .px(px(14.0))
+        .py(px(10.0))
+        .rounded(px(10.0))
+        .bg(if drifts > 0 { T::warn_bg() } else { T::surface() })
+        .border_1()
+        .border_color(if drifts > 0 { T::warn() } else { T::border() })
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(if drifts > 0 { T::warn() } else { T::ok() })
+                                .child(if drifts > 0 {
+                                    format!("▲ {drifts} Rig Compliance Issue(s) Detected")
+                                } else {
+                                    "● All Rig Systems Compliant & Ready to Race".into()
+                                }),
+                        )
+                        .when_some(active_sim_banner.clone(), |d, sim_n| {
+                            d.child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(2.0))
+                                    .rounded(px(999.0))
+                                    .bg(T::ok_bg())
+                                    .border_1()
+                                    .border_color(T::ok())
+                                    .font_family("Consolas")
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(T::ok())
+                                    .child(format!("🔒 ACTIVE SIM: {sim_n} (Other launches locked)")),
+                            )
+                        })
+                        .when(snap.watchdog.windows_dnd_active, |d| {
+                            d.child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(2.0))
+                                    .rounded(px(999.0))
+                                    .bg(T::elevated())
+                                    .border_1()
+                                    .border_color(T::border_strong())
+                                    .font_family("Consolas")
+                                    .text_size(px(10.0))
+                                    .text_color(T::cyan())
+                                    .child(format!("🌙 {}", snap.watchdog.windows_dnd_reason)),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(T::text_sec())
+                        .child(if drifts > 0 {
+                            "One click repairs stopped global apps, audio routing, monitor layout compliance, and drifted configs."
+                        } else {
+                            "Displays, Audio Sonar, Global Companion Apps, SimHub Shakers, Marvin FFB, and Sim Configs all pass."
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    pill_btn("cockpit-cfg-global-apps", "⚙ Configure App Checks", false).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.workspace = ActiveWorkspace::Installer;
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .child(
+                    div()
+                        .id("cockpit-big-fix-all-btn")
+                        .px(px(22.0))
+                        .py(px(10.0))
+                        .rounded(px(9.0))
+                        .bg(if drifts > 0 { T::accent_cta() } else { T::ok_bg() })
+                        .border_1()
+                        .border_color(if drifts > 0 { T::accent() } else { T::ok() })
+                        .hover(|s| s.bg(T::accent()).text_color(T::cta_text()))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(if drifts > 0 { T::cta_text() } else { T::ok() })
+                        .child(if drifts > 0 {
+                            format!("⚡ FIX ALL ({drifts})")
+                        } else {
+                            "✓ FIX ALL · RE-VERIFY".into()
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.run_fix_all();
+                            cx.notify();
+                        })),
+                ),
+        );
+
     // Concept C Modular Pitwall Bento Grid (full-height scalable layout)
     div()
         .flex_1()
@@ -1291,6 +1455,8 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
                     .child("Edit Layout Mode Active — Arke Modular Pitwall cards highlighted. Click 'Done Editing' in the ribbon to lock layout."),
             )
         })
+        // Prominent Cockpit Big "Fix All" Command Banner
+        .child(cockpit_fix_all_banner)
         // Full-width Quick-Launch Racing Sims dock with game icons
         .child(sim_launcher_card)
         // Top 2-column row (6 + 6, scales vertically)

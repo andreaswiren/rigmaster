@@ -1,3 +1,4 @@
+use crate::backend::app_snapshots::{SnapshotStorageConfig, SnapshotStorageMode};
 use crate::backend::autostart::{self, StartupMode};
 use crate::backend::rig_controller::{BigScreenMinimizeAction, RigControllerConfig, vk_name};
 use crate::backend::screen_power::{ExtraScreenMode, FocusedLayoutMode, ScreenIdlePhase};
@@ -10,6 +11,7 @@ use crate::ui::osd_popup;
 use crate::ui::{modular_card, pill_btn, status_pill};
 use gpui_kit::component::Sizable;
 use gpui_kit::component::input::Input;
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 pub fn render_settings(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) -> Div {
@@ -1907,8 +1909,30 @@ pub fn render_settings(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
     );
 
     let app_snaps = &snap.app_snapshots;
+    let snap_storage = sets.snapshot_storage.clone();
+    let mut storage_mode_pills = div().flex().flex_wrap().items_center().gap(px(5.0));
+    for &sm in SnapshotStorageMode::all() {
+        let on = snap_storage.mode == sm;
+        storage_mode_pills = storage_mode_pills.child(
+            pill_btn(SharedString::from(format!("set-snap-loc-{:?}", sm)), sm.label(), on)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let custom = this
+                        .snapshot_custom_dir_input
+                        .read(cx)
+                        .value()
+                        .trim()
+                        .to_string();
+                    this.backend.set_snapshot_storage(SnapshotStorageConfig {
+                        mode: sm,
+                        custom_dir: custom,
+                    });
+                    cx.notify();
+                })),
+        );
+    }
+
     let backups_card = modular_card(
-        "Rigmaster Full Config Snapshots & Daily Backups (Documents\\RigMaster)",
+        "Rigmaster Data & Snapshot Storage Folder (Daily 30-Rev + On-Change Timeline)",
         shell.edit_layout,
         status_pill(
             app_snaps.daily_count > 0,
@@ -1926,8 +1950,56 @@ pub fn render_settings(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                 div()
                     .text_size(px(11.0))
                     .text_color(T::text_sec())
-                    .child("Automatically saves a daily full Rigmaster configuration snapshot (rolling 30-day history) plus an automatic on-change snapshot whenever any setting is modified, so you can diff and roll back the entire app cleanly."),
+                    .child("Automatically saves daily full Rigmaster configuration backups (up to 30 rolling days) plus a snapshot on every change. Choose Documents\\RigMaster, AppData\\Rigmaster, or any custom folder."),
             )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(storage_mode_pills)
+                    .child(
+                        div()
+                            .font_family("Consolas")
+                            .text_size(px(10.0))
+                            .text_color(T::cyan())
+                            .child(format!(
+                                "Active: {}",
+                                app_snaps.root_dir.to_string_lossy()
+                            )),
+                    ),
+            )
+            .when(snap_storage.mode == SnapshotStorageMode::Custom, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(div().flex_1().child(Input::new(&shell.snapshot_custom_dir_input).small()))
+                        .child(pill_btn("set-snap-save-custom", "💾 Save Custom Path", true).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                let custom = this
+                                    .snapshot_custom_dir_input
+                                    .read(cx)
+                                    .value()
+                                    .trim()
+                                    .to_string();
+                                if custom.is_empty() {
+                                    this.backend
+                                        .set_toast("Enter a folder path first (e.g. D:\\SimBackups\\RigMaster)");
+                                } else {
+                                    this.backend.set_snapshot_storage(SnapshotStorageConfig {
+                                        mode: SnapshotStorageMode::Custom,
+                                        custom_dir: custom,
+                                    });
+                                }
+                                cx.notify();
+                            }),
+                        )),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -1939,11 +2011,15 @@ pub fn render_settings(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                         div()
                             .font_family("Consolas")
                             .text_size(px(10.5))
-                            .text_color(T::text())
+                            .text_color(T::text_sec())
                             .child(format!(
-                                "Folder: {} ({} total snapshots)",
-                                app_snaps.root_dir.to_string_lossy(),
-                                app_snaps.entries.len()
+                                "{} total revisions · Pre-launch quiet check: {}",
+                                app_snaps.entries.len(),
+                                if snap.watchdog.windows_dnd_active {
+                                    snap.watchdog.windows_dnd_reason.as_str()
+                                } else {
+                                    "Windows Normal (DND/Game-Mode Aware ✓)"
+                                }
                             )),
                     )
                     .child(

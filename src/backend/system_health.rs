@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -242,11 +243,21 @@ impl SystemHealthMonitor {
         }
     }
 
-    pub fn poll(&mut self, include_pings: bool) -> SystemHealthSnapshot {
+    pub fn poll(
+        &mut self,
+        include_pings: bool,
+        global_app_checks: &HashMap<String, bool>,
+    ) -> SystemHealthSnapshot {
         self.sys.refresh_cpu_all();
         self.sys.refresh_memory();
         self.sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
         self.disks.refresh(true);
+
+        for app in &mut self.apps {
+            if let Some(&ov) = global_app_checks.get(&app.name) {
+                app.enabled = ov;
+            }
+        }
 
         let cpu_pct = self.sys.global_cpu_usage();
         let ram_used_gb = self.sys.used_memory() as f32 / (1024.0 * 1024.0 * 1024.0);
@@ -491,6 +502,40 @@ pub fn launch_app_minimized(path: &str, args: &str, process_hint: &str) -> Resul
     }
 
     Ok(format!("Launched {label} minimized in background"))
+}
+
+/// Cleanly terminates all matching processes for a companion app (used by Per-Game "Must Be Stopped" policies,
+/// e.g. stopping Marvin AIRA automatically before launching non-iRacing sims). Never kills Windows system services.
+pub fn stop_app(app: &MonitoredApp) -> Result<String, String> {
+    let name = app.name.clone();
+    let kill_needle = if !app.kill_match.is_empty() {
+        app.kill_match.to_lowercase()
+    } else {
+        app.process_name.to_lowercase()
+    };
+    if kill_needle.is_empty() {
+        return Err(format!("No process match configured for {name}"));
+    }
+
+    let mut sys = System::new_all();
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    let mut killed = 0usize;
+    for proc_ in sys.processes().values() {
+        let pname = proc_.name().to_string_lossy().to_lowercase();
+        let matched = if kill_needle.ends_with(".exe") {
+            pname == kill_needle
+        } else {
+            pname.contains(&kill_needle) && !pname.contains("service") && !pname.contains("rigmaster")
+        };
+        if matched && proc_.kill() {
+            killed += 1;
+        }
+    }
+    if killed > 0 {
+        Ok(format!("Stopped {name} ({killed} process(es))"))
+    } else {
+        Ok(format!("{name} already stopped"))
+    }
 }
 
 /// Cleanly kills all matching processes for a companion app and relaunches it minimized in the background.
