@@ -782,25 +782,6 @@ pub fn render_settings(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
             .child(swatch_row),
     );
 
-    // ===================== GAME PROFILES WORKSPACE SHORTCUT =====================
-    let gp_card = modular_card(
-        format!(
-            "Game Profiles, VR / Flat Modes, Multi-Vendor Hardware & Quick AI Race ({} profiles)",
-            sets.game_profiles.profiles.len()
-        ),
-        shell.edit_layout,
-        pill_btn("set-open-gp-ws", "◈ Open Game Profiles Workspace ↗", true).on_click(cx.listener(
-            |this, _, _, cx| {
-                this.workspace = ActiveWorkspace::GameProfiles;
-                cx.notify();
-            },
-        )),
-        div()
-            .text_size(px(11.0))
-            .text_color(T::text_sec())
-            .child("Manage multiple profiles per sim (Normal Display & VR Mode), independent vendor/device assignments (Wheel/Base, Brake, Throttle, Clutch, Handbrake, Shifter), CLI launch flags, Quick AI Race UIA sequences, and live VR runtime detection in the dedicated Game Profiles tab."),
-    );
-
     // ===================== BIG SCREEN COCKPIT & RECOMMENDED RIG CONTROLLER CARD =====================
     let rig = &sets.rig_controller;
     let bigscreen_card = modular_card(
@@ -2390,7 +2371,6 @@ pub fn render_settings(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                 .child(div().flex_1().child(overlay_card)),
         )
         .child(brand_card)
-        .child(gp_card)
         .child(bigscreen_card)
         .child(bigscreen_power_extra_card)
         .child(backups_card)
