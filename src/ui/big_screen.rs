@@ -1276,18 +1276,18 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
             "HBP HANDBRAKE: Pitwall Fixes   ·   SGP ▲▼: Row   ·   PADDLES: DD2 Slot   ·   CLUTCH: HUD{toggle_hint}"
         ));
 
-    // Outer full-bleed Apex Glass canvas with Surround-safe centered cockpit container
+    // Outer full-bleed Apex Glass canvas with 21:9/5K2K hero-ratio-safe & Surround-safe cockpit container
     div()
         .size_full()
         .bg(T::bg())
-        .p(px(28.0))
+        .p(px(24.0))
         .flex()
         .flex_col()
         .items_center()
         .child(
             div()
                 .w_full()
-                .max_w(px(2560.0))
+                .max_w(px(2680.0))
                 .flex_1()
                 .flex()
                 .flex_col()
