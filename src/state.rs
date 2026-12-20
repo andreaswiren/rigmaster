@@ -18,6 +18,7 @@ use crate::backend::{
     simhub::SimHubComplianceSnapshot,
     social_status::{self, DiscordStatus, SocialStatusSnapshot, SteamStatus},
     system_health::SystemHealthSnapshot,
+    vr_runtime::{DisplayOutputMode, VrEnvironmentSnapshot},
 };
 use crate::theme::BrandThemeConfig;
 use parking_lot::RwLock;
@@ -28,6 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ActiveWorkspace {
     Cockpit,
+    GameProfiles,
     Displays,
     Audio,
     Hardware,
@@ -41,6 +43,7 @@ impl ActiveWorkspace {
     pub fn all() -> &'static [ActiveWorkspace] {
         &[
             Self::Cockpit,
+            Self::GameProfiles,
             Self::Displays,
             Self::Audio,
             Self::Hardware,
@@ -54,6 +57,7 @@ impl ActiveWorkspace {
     pub fn label(&self) -> &'static str {
         match self {
             Self::Cockpit => "Cockpit",
+            Self::GameProfiles => "Game Profiles",
             Self::Displays => "Monitor Setup",
             Self::Audio => "Audio & Overlay",
             Self::Hardware => "Hardware Live",
@@ -67,6 +71,7 @@ impl ActiveWorkspace {
     pub fn short_icon(&self) -> &'static str {
         match self {
             Self::Cockpit => "⌂",
+            Self::GameProfiles => "◈",
             Self::Displays => "▣",
             Self::Audio => "♪",
             Self::Hardware => "◎",
@@ -369,10 +374,12 @@ impl Default for PersistedSettings {
 impl PersistedSettings {
     pub fn load() -> Self {
         let p = paths::app_data_dir().join("rigmaster-v2.json");
-        std::fs::read_to_string(p)
+        let mut s: Self = std::fs::read_to_string(p)
             .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        s.game_profiles.normalize();
+        s
     }
 
     pub fn save(&self) {
@@ -396,6 +403,8 @@ pub struct SharedSnapshot {
     pub simhub: SimHubComplianceSnapshot,
     pub social: SocialStatusSnapshot,
     pub watchdog: GameWatchdogSnapshot,
+    /// Purely informational VR headset & OpenXR/OpenVR/SteamVR availability (never counted as drift!)
+    pub vr: VrEnvironmentSnapshot,
     pub last_toast: Option<String>,
 }
 
@@ -874,7 +883,12 @@ impl AppBackend {
                     }
 
                     let marvin = crate::backend::marvin_ffb::load_marvin_snapshot();
-                    snap.write().marvin = marvin;
+                    let vr = crate::backend::vr_runtime::scan_vr_environment();
+                    {
+                        let mut w = snap.write();
+                        w.marvin = marvin;
+                        w.vr = vr;
+                    }
 
                     did_initial_scan = true;
                     std::thread::sleep(std::time::Duration::from_secs(3));
@@ -1323,26 +1337,129 @@ impl AppBackend {
         }
     }
 
-    pub fn launch_sim_entry(&self, sim: &SimGameEntry) {
-        // Respect Game Profile bound DD2 Setup & custom native launcher path
-        let (slot_num, custom_launcher) = {
-            let s = self.settings.read();
-            if let Some(p) = s.game_profiles.get(&sim.id) {
-                (p.default_dd2_slot, p.custom_launcher_path.clone())
+    pub fn rescan_vr_environment(&self) {
+        let snap = self.snapshot.clone();
+        self.set_toast("Scanning VR headsets & OpenXR / OpenVR / SteamVR runtimes…");
+        std::thread::spawn(move || {
+            let vr = crate::backend::vr_runtime::scan_vr_environment();
+            let msg = if let Some(h) = &vr.headset_name {
+                format!(
+                    "VR Scan: {h} · OpenXR: {} · OpenVR: {} · SteamVR: {}",
+                    if vr.openxr_available { &vr.openxr_runtime_name } else { "No" },
+                    if vr.openvr_available { "Yes" } else { "No" },
+                    if vr.steamvr_available { "Yes" } else { "No" },
+                )
             } else {
-                (sim.default_slot, sim.native_launcher_exe.clone())
-            }
+                format!(
+                    "VR Scan: No headset detected · OpenXR: {} · OpenVR: {} · SteamVR: {}",
+                    if vr.openxr_available { &vr.openxr_runtime_name } else { "No" },
+                    if vr.openvr_available { "Yes" } else { "No" },
+                    if vr.steamvr_available { "Yes" } else { "No" },
+                )
+            };
+            let mut w = snap.write();
+            w.vr = vr;
+            w.last_toast = Some(msg);
+        });
+    }
+
+    pub fn launch_sim_entry(&self, sim: &SimGameEntry) {
+        self.launch_sim_entry_with_mode(sim, None);
+    }
+
+    pub fn launch_sim_entry_with_mode(&self, sim: &SimGameEntry, force_vr: Option<bool>) {
+        let prof_opt = {
+            let s = self.settings.read();
+            s.game_profiles.get(&sim.id).cloned()
         };
-        if (1..=6).contains(&slot_num) {
-            self.request_fanatec_select_slot(slot_num);
+        if let Some(prof) = prof_opt {
+            self.launch_sim_with_profile_struct(sim, &prof, force_vr);
+        } else {
+            let def = crate::backend::iracing_quickrace::GameProfileConfig::default_for(&sim.id);
+            self.launch_sim_with_profile_struct(sim, &def, force_vr);
         }
-        // Reset dismissal so the Game Launcher Overlay appears cleanly for the new launcher session
+    }
+
+    pub fn launch_sim_profile(&self, profile_id: &str, force_vr: Option<bool>) {
+        let prof_opt = {
+            let s = self.settings.read();
+            s.game_profiles.get_by_id(profile_id).cloned()
+        };
+        let Some(prof) = prof_opt else {
+            self.set_toast("Game profile not found");
+            return;
+        };
+        let sim_opt = self
+            .snapshot
+            .read()
+            .watchdog
+            .sims
+            .iter()
+            .find(|s| s.id == prof.sim_id)
+            .cloned();
+        if let Some(sim) = sim_opt {
+            self.launch_sim_with_profile_struct(&sim, &prof, force_vr);
+        }
+    }
+
+    fn launch_sim_with_profile_struct(
+        &self,
+        sim: &SimGameEntry,
+        prof: &crate::backend::iracing_quickrace::GameProfileConfig,
+        force_vr: Option<bool>,
+    ) {
+        let use_vr = force_vr.unwrap_or(prof.display_mode == DisplayOutputMode::Vr);
+
+        // 1. Apply Fanatec base tuning slot when Wheel/Base vendor is Fanatec
+        if prof
+            .rig_hardware
+            .wheel_and_base
+            .vendor
+            .eq_ignore_ascii_case("Fanatec")
+            && (1..=6).contains(&prof.default_dd2_slot)
+        {
+            self.request_fanatec_select_slot(prof.default_dd2_slot);
+        }
+
+        // 2. Apply Moza Handbrake curve preset if Handbrake vendor is Moza
+        if prof
+            .rig_hardware
+            .handbrake
+            .vendor
+            .eq_ignore_ascii_case("Moza")
+        {
+            use crate::backend::hardware_inputs::CurvePreset;
+            let want = match prof.rig_hardware.handbrake.profile_slot.to_lowercase().as_str() {
+                s if s.contains("linear") => Some(CurvePreset::Linear),
+                s if s.contains("s-curve") => Some(CurvePreset::SCurve),
+                s if s.contains("rally") => Some(CurvePreset::RallyQuickBite),
+                s if s.contains("prog") => Some(CurvePreset::Progressive),
+                _ => None,
+            };
+            if let Some(preset) = want {
+                let mut s = self.settings.write();
+                s.handbrake.preset = preset;
+                s.save();
+            }
+        }
+
+        // 3. Reset launcher overlay dismissal & notify watchdog
         self.launcher_overlay_dismissed.store(false, Ordering::Relaxed);
-        // Notify watchdog immediately so Big Screen drops topmost & suspends HID before sim starts
         *self.pending_launch_sim.write() = Some(sim.name.clone());
         crate::backend::tray::set_main_window_topmost(false);
-        match crate::backend::game_watchdog::launch_sim_game(sim, custom_launcher.as_deref()) {
-            Ok(msg) => self.set_toast(msg),
+
+        let args = prof.effective_launch_args(Some(use_vr));
+        let mode_lbl = if use_vr {
+            format!("🥽 VR ({})", prof.vr_runtime.label())
+        } else {
+            "🖥 Normal Display".into()
+        };
+        match crate::backend::game_watchdog::launch_sim_game_with_args(
+            sim,
+            prof.custom_launcher_path.as_deref(),
+            if args.is_empty() { None } else { Some(args.as_str()) },
+        ) {
+            Ok(msg) => self.set_toast(format!("[{} · {mode_lbl}] {msg}", prof.profile_name)),
             Err(e) => self.set_toast(e),
         }
     }
@@ -1357,8 +1474,29 @@ impl AppBackend {
                     crate::backend::iracing_quickrace::GameProfileConfig::default_for(sim_id)
                 })
         };
+        self.trigger_quick_ai_race_profile_struct(profile, source);
+    }
+
+    pub fn trigger_quick_ai_race_for_profile(&self, profile_id: &str, source: Option<&str>) {
+        let profile = {
+            let s = self.settings.read();
+            s.game_profiles.get_by_id(profile_id).cloned()
+        };
+        if let Some(p) = profile {
+            self.trigger_quick_ai_race_profile_struct(p, source);
+        }
+    }
+
+    fn trigger_quick_ai_race_profile_struct(
+        &self,
+        profile: crate::backend::iracing_quickrace::GameProfileConfig,
+        source: Option<&str>,
+    ) {
         if let Some(src) = source {
-            self.set_toast(format!("Quick AI Race triggered ({src})…"));
+            self.set_toast(format!(
+                "Quick AI Race ({}) triggered ({src})…",
+                profile.profile_name
+            ));
         }
         crate::backend::iracing_quickrace::trigger_iracing_quick_ai_race(
             profile,
@@ -1380,8 +1518,18 @@ impl AppBackend {
     }
 
     pub fn start_quick_race_recording(&self, sim_id: &str, clear_existing: bool) {
+        self.start_quick_race_recording_for_profile(sim_id, None, clear_existing);
+    }
+
+    pub fn start_quick_race_recording_for_profile(
+        &self,
+        sim_id: &str,
+        profile_id: Option<String>,
+        clear_existing: bool,
+    ) {
         crate::backend::iracing_quickrace::start_continuous_click_recording(
             sim_id.to_string(),
+            profile_id,
             clear_existing,
             self.settings.clone(),
             self.quick_race_record.clone(),

@@ -19,3 +19,4 @@ pub mod simhub;
 pub mod social_status;
 pub mod system_health;
 pub mod tray;
+pub mod vr_runtime;

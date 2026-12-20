@@ -231,6 +231,16 @@ pub fn launch_sim_game(
     sim: &SimGameEntry,
     custom_launcher_override: Option<&str>,
 ) -> Result<String, String> {
+    launch_sim_game_with_args(sim, custom_launcher_override, None)
+}
+
+pub fn launch_sim_game_with_args(
+    sim: &SimGameEntry,
+    custom_launcher_override: Option<&str>,
+    launch_args: Option<&str>,
+) -> Result<String, String> {
+    let args_clean = launch_args.map(|s| s.trim()).filter(|s| !s.is_empty());
+
     // 1. iRacing strictly uses native iRacingUI.exe (never Steam!)
     if sim.id == "iracing" {
         let exe_path = custom_launcher_override
@@ -244,7 +254,7 @@ pub fn launch_sim_game(
             })
             .or_else(crate::backend::iracing_quickrace::detect_iracing_ui_exe)
             .ok_or_else(|| {
-                "iRacing Launcher (iRacingUI.exe) not found — set path in Settings → Game Profiles".to_string()
+                "iRacing Launcher (iRacingUI.exe) not found — set path in Game Profiles".to_string()
             })?;
 
         let exe_str = exe_path.to_string_lossy().to_string();
@@ -257,6 +267,7 @@ pub fn launch_sim_game(
         {
             let exe_bg = exe_str.clone();
             let dir_bg = work_dir.to_string_lossy().to_string();
+            let args_bg = args_clean.map(|s| s.to_string()).unwrap_or_default();
             std::thread::spawn(move || {
                 use windows::Win32::System::Com::{
                     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx,
@@ -268,6 +279,7 @@ pub fn launch_sim_game(
 
                 let op: Vec<u16> = "open\0".encode_utf16().collect();
                 let wfile: Vec<u16> = exe_bg.encode_utf16().chain(std::iter::once(0)).collect();
+                let wargs: Vec<u16> = args_bg.encode_utf16().chain(std::iter::once(0)).collect();
                 let wdir: Vec<u16> = dir_bg.encode_utf16().chain(std::iter::once(0)).collect();
                 unsafe {
                     let com_ok = CoInitializeEx(
@@ -279,7 +291,11 @@ pub fn launch_sim_game(
                         None,
                         PCWSTR(op.as_ptr()),
                         PCWSTR(wfile.as_ptr()),
-                        PCWSTR::null(),
+                        if args_bg.is_empty() {
+                            PCWSTR::null()
+                        } else {
+                            PCWSTR(wargs.as_ptr())
+                        },
                         if dir_bg.is_empty() {
                             PCWSTR::null()
                         } else {
@@ -296,18 +312,28 @@ pub fn launch_sim_game(
         return Ok("Launching iRacing Launcher (iRacingUI.exe · direct, no Steam)…".into());
     }
 
-    // 2. Other sims: custom EXE override if set, else Steam protocol URI
-    let target = if let Some(custom) = custom_launcher_override.filter(|s| !s.trim().is_empty()) {
-        custom.trim().to_string()
-    } else if let Some(app_id) = sim.steam_app_id {
-        format!("steam://rungameid/{app_id}")
-    } else {
-        return Err(format!("No launcher configured for {}", sim.name));
-    };
+    // 2. Other sims: custom EXE override if set, else Steam protocol URI (with optional VR / CLI args)
+    let (target, exec_args) =
+        if let Some(custom) = custom_launcher_override.filter(|s| !s.trim().is_empty()) {
+            (
+                custom.trim().to_string(),
+                args_clean.map(|s| s.to_string()).unwrap_or_default(),
+            )
+        } else if let Some(app_id) = sim.steam_app_id {
+            if let Some(a) = args_clean {
+                let enc = a.replace(' ', "%20");
+                (format!("steam://run/{app_id}//{enc}/"), String::new())
+            } else {
+                (format!("steam://rungameid/{app_id}"), String::new())
+            }
+        } else {
+            return Err(format!("No launcher configured for {}", sim.name));
+        };
 
     #[cfg(windows)]
     {
         let target_bg = target.clone();
+        let args_bg = exec_args.clone();
         std::thread::spawn(move || {
             use windows::Win32::System::Com::{
                 COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
@@ -318,6 +344,7 @@ pub fn launch_sim_game(
 
             let op: Vec<u16> = "open\0".encode_utf16().collect();
             let wtarget: Vec<u16> = target_bg.encode_utf16().chain(std::iter::once(0)).collect();
+            let wargs: Vec<u16> = args_bg.encode_utf16().chain(std::iter::once(0)).collect();
             unsafe {
                 let com_ok =
                     CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
@@ -325,7 +352,11 @@ pub fn launch_sim_game(
                     None,
                     PCWSTR(op.as_ptr()),
                     PCWSTR(wtarget.as_ptr()),
-                    PCWSTR::null(),
+                    if args_bg.is_empty() {
+                        PCWSTR::null()
+                    } else {
+                        PCWSTR(wargs.as_ptr())
+                    },
                     PCWSTR::null(),
                     SW_SHOWNORMAL,
                 );

@@ -235,11 +235,17 @@ impl Render for GameLauncherOverlayView {
                 }
                 let is_newest = is_rec && idx + 1 == step_count;
                 let sid_del = self.sim_id.clone();
-                let short_lbl = if step.label.chars().count() > 16 {
-                    let s: String = step.label.chars().take(15).collect();
+                let ct_prefix = if step.control_type.is_empty() {
+                    String::new()
+                } else {
+                    format!("[{}] ", step.control_type)
+                };
+                let full_lbl = format!("{ct_prefix}{}", step.label);
+                let short_lbl = if full_lbl.chars().count() > 22 {
+                    let s: String = full_lbl.chars().take(21).collect();
                     format!("{s}…")
                 } else {
-                    step.label.clone()
+                    full_lbl
                 };
                 steps_strip = steps_strip.child(
                     div()
@@ -374,7 +380,11 @@ impl Render for GameLauncherOverlayView {
                                     .text_size(px(9.5))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(T::accent())
-                                    .child(slot_lbl),
+                                    .child(format!(
+                                        "{} · {}",
+                                        profile.display_mode.short_label(),
+                                        slot_lbl
+                                    )),
                             ),
                     )
                     .child(

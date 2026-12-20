@@ -258,12 +258,16 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
     let sim_ffb = active_sim
         .map(|s| s.ffb_summary.clone())
         .unwrap_or_default();
-    let sim_slot_num = sets
+    let active_prof = sets
         .game_profiles
         .get(&sim_id)
-        .map(|p| p.default_dd2_slot)
-        .unwrap_or_else(|| active_sim.map(|s| s.default_slot).unwrap_or(1));
+        .cloned()
+        .unwrap_or_else(|| crate::backend::iracing_quickrace::GameProfileConfig::default_for(&sim_id));
+    let sim_slot_num = active_prof.default_dd2_slot;
     let sim_slot_lbl = slot_index_to_label(sim_slot_num);
+    let sim_is_vr = active_prof.display_mode == crate::backend::vr_runtime::DisplayOutputMode::Vr;
+    let sim_id_vr_toggle = sim_id.clone();
+    let vr_headset_connected = snap.vr.headset_connected;
     let sim_uses_native_launcher = active_sim
         .map(|s| s.id == "iracing" || s.native_launcher_exe.is_some())
         .unwrap_or(false);
@@ -440,6 +444,8 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
                                         .cursor_pointer()
                                         .child(if ig_pct > 0 {
                                             format!("▶ IGNITION {ig_pct}% — HOLD THROTTLE…")
+                                        } else if sim_is_vr {
+                                            format!("🥽 LAUNCH {} IN VR (OR HOLD THROTTLE)", sim_name.to_uppercase())
                                         } else {
                                             format!("▶ LAUNCH {} (OR HOLD THROTTLE)", sim_name.to_uppercase())
                                         })
@@ -448,6 +454,53 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
                                                 this.backend.launch_sim_entry(s);
                                                 cx.notify();
                                             }
+                                        })),
+                                )
+                                // 1-Click VR / Normal Display Mode Toggle for active sim
+                                .child(
+                                    div()
+                                        .id("bs-hero-vr-toggle")
+                                        .px(px(18.0))
+                                        .py(px(13.0))
+                                        .rounded(px(999.0))
+                                        .bg(if sim_is_vr {
+                                            rgba(0x38BDF82C)
+                                        } else {
+                                            T::elevated()
+                                        })
+                                        .border_1()
+                                        .border_color(if sim_is_vr {
+                                            T::cyan()
+                                        } else {
+                                            T::border_strong()
+                                        })
+                                        .hover(|s| s.bg(T::hover()))
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(if sim_is_vr { T::cyan() } else { T::text() })
+                                        .cursor_pointer()
+                                        .child(if sim_is_vr {
+                                            format!(
+                                                "🥽 VR MODE ({}){}",
+                                                active_prof.vr_runtime.label(),
+                                                if vr_headset_connected { " ●" } else { "" }
+                                            )
+                                        } else {
+                                            "🖥 NORMAL DISPLAY (Click for VR)".into()
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let (mode, pname) = {
+                                                let mut s = this.backend.settings.write();
+                                                let res = s.game_profiles.toggle_vr_for_sim(&sim_id_vr_toggle);
+                                                s.save();
+                                                res
+                                            };
+                                            this.backend.set_toast(format!(
+                                                "Switched to {} ({})",
+                                                pname,
+                                                mode.label()
+                                            ));
+                                            cx.notify();
                                         })),
                                 )
                                 // Handbrake Fixes Pill

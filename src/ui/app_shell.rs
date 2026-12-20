@@ -1,6 +1,8 @@
 use crate::backend::{
     autostart, config_timeline,
-    iracing_quickrace::{QuickRaceBindEvent, QuickRaceBindingWatcher, scan_iracing_ai_presets},
+    iracing_quickrace::{
+        QuickRaceBindEvent, QuickRaceBindingWatcher, ScannedUiControl, scan_iracing_ai_presets,
+    },
     marvin_ffb,
     nvidia_surround::{self, DisplayInfo, SupportedDisplayMode},
     rig_controller::{
@@ -16,8 +18,8 @@ use crate::ui::monitor_id_overlay::MonitorIdBadgeView;
 use crate::ui::osd_popup::OsdPopupView;
 use crate::ui::sound_overlay::SoundOverlayView;
 use crate::ui::{
-    audio_view, big_screen, compliance_view, dashboard, displays_view, hardware_view,
-    installer_view, pill_btn, render_led_meters, settings_view, timeline_view,
+    audio_view, big_screen, compliance_view, dashboard, displays_view, game_profiles_view,
+    hardware_view, installer_view, pill_btn, render_led_meters, settings_view, timeline_view,
 };
 use gpui_kit::component::input::{EditorState, InputState};
 use gpui_kit::prelude::FluentBuilder;
@@ -62,6 +64,11 @@ pub struct RigmasterShell {
     pub bs_toggle_watcher: BigScreenToggleWatcher,
     pub qr_watcher: QuickRaceBindingWatcher,
     pub selected_game_profile: String,
+    pub selected_game_profile_id: String,
+    pub gp_sim_filter: String,
+    pub gp_name_input: Entity<InputState>,
+    pub gp_cli_args_input: Entity<InputState>,
+    pub scanned_iracing_controls: Vec<ScannedUiControl>,
     pub cached_iracing_ai_presets: Vec<String>,
     pub launcher_overlay_window: Option<AnyWindowHandle>,
     pub launcher_overlay_opening: bool,
@@ -86,6 +93,35 @@ pub struct RigmasterShell {
 impl RigmasterShell {
     pub fn has_overlay(&self) -> bool {
         self.overlay_window.is_some()
+    }
+
+    pub fn select_game_profile(
+        &mut self,
+        profile_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let found = self
+            .backend
+            .settings
+            .read()
+            .game_profiles
+            .get_by_id(profile_id)
+            .cloned();
+        if let Some(p) = found {
+            self.selected_game_profile_id = p.profile_id.clone();
+            self.selected_game_profile = p.sim_id.clone();
+            self.qr_watcher.cancel_learn();
+            let nm = p.profile_name.clone();
+            let cli = p.cli_launch_args.clone();
+            self.gp_name_input.update(cx, |st, cx| {
+                st.set_value(nm, window, cx);
+            });
+            self.gp_cli_args_input.update(cx, |st, cx| {
+                st.set_value(cli, window, cx);
+            });
+        }
+        cx.notify();
     }
 
     pub fn open_config_in_editor(
@@ -132,6 +168,28 @@ impl RigmasterShell {
         let brand_tagline_input = cx.new(|cx| {
             let mut st = InputState::new(window, cx).placeholder("Tagline (e.g. APEX GLASS PITWALL)");
             st.set_value(init_brand_tag, window, cx);
+            st
+        });
+        let (init_gp_id, init_gp_sim, init_gp_name, init_gp_cli) = {
+            let s = backend.settings.read();
+            let p = s
+                .game_profiles
+                .get("iracing")
+                .or_else(|| s.game_profiles.profiles.first())
+                .cloned()
+                .unwrap_or_else(|| {
+                    crate::backend::iracing_quickrace::GameProfileConfig::default_for("iracing")
+                });
+            (p.profile_id, p.sim_id, p.profile_name, p.cli_launch_args)
+        };
+        let gp_name_input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx).placeholder("Profile Name (e.g. iRacing · VR OpenXR)");
+            st.set_value(init_gp_name, window, cx);
+            st
+        });
+        let gp_cli_args_input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx).placeholder("CLI Launch Args (e.g. -openxr -vr)");
+            st.set_value(init_gp_cli, window, cx);
             st
         });
         let rx = Arc::new(Mutex::new(tray_rx));
@@ -217,7 +275,12 @@ impl RigmasterShell {
             rig_visual: RigControllerVisualState::default(),
             bs_toggle_watcher: BigScreenToggleWatcher::new(),
             qr_watcher: QuickRaceBindingWatcher::new(),
-            selected_game_profile: "iracing".into(),
+            selected_game_profile: init_gp_sim,
+            selected_game_profile_id: init_gp_id,
+            gp_sim_filter: "all".into(),
+            gp_name_input,
+            gp_cli_args_input,
+            scanned_iracing_controls: Vec::new(),
             cached_iracing_ai_presets: scan_iracing_ai_presets(),
             launcher_overlay_window: None,
             launcher_overlay_opening: false,
@@ -326,30 +389,38 @@ impl RigmasterShell {
         };
         match self.qr_watcher.poll(&hw, &game_profiles, qr_sim_active) {
             QuickRaceBindEvent::None => {}
-            QuickRaceBindEvent::BoundHid { sim_id, binding } => {
+            QuickRaceBindEvent::BoundHid { profile_id, binding } => {
                 let lbl = binding.short_label();
-                {
+                let pname = {
                     let mut s = self.backend.settings.write();
-                    if let Some(p) = s.game_profiles.get_mut(&sim_id) {
+                    let nm = if let Some(p) = s.game_profiles.get_by_id_mut(&profile_id) {
                         p.quick_race_hid = Some(binding);
-                    }
+                        p.profile_name.clone()
+                    } else {
+                        profile_id.clone()
+                    };
                     s.save();
-                }
+                    nm
+                };
                 self.backend
-                    .set_toast(format!("Bound {sim_id} Quick AI Race button → {lbl}"));
+                    .set_toast(format!("Bound {pname} Quick Race button → {lbl}"));
                 cx.notify();
             }
-            QuickRaceBindEvent::BoundKey { sim_id, vk } => {
+            QuickRaceBindEvent::BoundKey { profile_id, vk } => {
                 let kn = vk_name(vk);
-                {
+                let pname = {
                     let mut s = self.backend.settings.write();
-                    if let Some(p) = s.game_profiles.get_mut(&sim_id) {
+                    let nm = if let Some(p) = s.game_profiles.get_by_id_mut(&profile_id) {
                         p.quick_race_vk = Some(vk);
-                    }
+                        p.profile_name.clone()
+                    } else {
+                        profile_id.clone()
+                    };
                     s.save();
-                }
+                    nm
+                };
                 self.backend
-                    .set_toast(format!("Bound {sim_id} Quick AI Race hotkey → {kn}"));
+                    .set_toast(format!("Bound {pname} Quick Race hotkey → {kn}"));
                 cx.notify();
             }
             QuickRaceBindEvent::LearnTimedOut => {
@@ -1109,6 +1180,7 @@ impl Render for RigmasterShell {
         // Active Workspace Body
         let content = match self.workspace {
             ActiveWorkspace::Cockpit => dashboard::render_cockpit(self, cx),
+            ActiveWorkspace::GameProfiles => game_profiles_view::render_game_profiles(self, cx),
             ActiveWorkspace::Displays => {
                 self.ensure_display_draft();
                 displays_view::render_displays(self, cx)
