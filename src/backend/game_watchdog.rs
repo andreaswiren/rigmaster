@@ -198,7 +198,7 @@ pub fn build_sim_library() -> Vec<SimGameEntry> {
             steam_app_id: Some(3917090),
             native_launcher_exe: None,
             launcher_process_names: Vec::new(),
-            process_names: vec!["assettocorsarally".into(), "acrally".into()],
+            process_names: vec!["assettocorsarally".into(), "acrally".into(), "acr.exe".into()],
             default_slot: 5,
             ffb_summary: "DD2 Rally · HBP Handbrake · Setup 5".into(),
             companion_apps: vec!["SimHub".into(), "MOZA Pit House".into()],

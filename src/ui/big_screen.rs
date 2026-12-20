@@ -3,7 +3,7 @@ use crate::backend::social_status::{DiscordStatus, SteamStatus};
 use crate::backend::system_health;
 use crate::theme::PitwallTheme as T;
 use crate::ui::app_shell::RigmasterShell;
-use crate::ui::hardware_assets::sim_hero_image;
+use crate::ui::hardware_assets::{sim_hero_image, sim_icon_image};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
@@ -277,6 +277,10 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
     let sim_installed = active_sim.map(|s| s.installed).unwrap_or(false);
     let sim_to_launch = active_sim.cloned();
     let hero_art = sim_hero_image(&sim_id);
+    let hero_icon = sim_icon_image(&sim_id);
+    let sim_short_for_icon = active_sim
+        .map(|s| s.short_name.clone())
+        .unwrap_or_else(|| "iR".into());
 
     let hero_stage = div()
         .flex_1()
@@ -411,10 +415,46 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(50.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(rgb(0xF8FAFC))
-                                        .child(sim_name.clone()),
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(14.0))
+                                        .child(
+                                            div()
+                                                .w(px(52.0))
+                                                .h(px(52.0))
+                                                .rounded(px(12.0))
+                                                .bg(rgba(0x090E18DD))
+                                                .border_1()
+                                                .border_color(sim_glow_border)
+                                                .overflow_hidden()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .flex_shrink_0()
+                                                .child(if let Some(icon) = hero_icon {
+                                                    img(icon)
+                                                        .w(px(44.0))
+                                                        .h(px(44.0))
+                                                        .rounded(px(8.0))
+                                                        .object_fit(ObjectFit::Contain)
+                                                        .into_any_element()
+                                                } else {
+                                                    div()
+                                                        .font_family("Consolas")
+                                                        .text_size(px(17.0))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(sim_accent)
+                                                        .child(sim_short_for_icon)
+                                                        .into_any_element()
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(48.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(0xF8FAFC))
+                                                .child(sim_name.clone()),
+                                        ),
                                 )
                                 .child(
                                     div()
@@ -749,6 +789,7 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
             let accent = rgb(sim.accent_hex);
             let slot_s = slot_index_to_label(sim.default_slot);
             let card_art = sim_hero_image(&sim.id);
+            let card_icon = sim_icon_image(&sim.id);
             sim_row = sim_row.child(
                 div()
                     .id(SharedString::from(format!("bs-sim-card-{idx}")))
@@ -832,29 +873,67 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
                                     ),
                             ),
                     )
-                    // Crisp title & bound DD2 slot strip
+                    // Crisp game icon + title & bound DD2 slot strip
                     .child(
                         div()
-                            .px(px(12.0))
-                            .py(px(10.0))
+                            .px(px(10.0))
+                            .py(px(9.0))
                             .flex()
-                            .flex_col()
-                            .gap(px(2.0))
+                            .items_center()
+                            .gap(px(9.0))
                             .child(
                                 div()
-                                    .text_size(px(13.5))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(T::text())
+                                    .w(px(30.0))
+                                    .h(px(30.0))
+                                    .rounded(px(7.0))
+                                    .bg(T::well())
+                                    .border_1()
+                                    .border_color(if selected { accent } else { T::border() })
                                     .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .child(sim.name.clone()),
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .child(if let Some(icon) = card_icon {
+                                        img(icon)
+                                            .w(px(26.0))
+                                            .h(px(26.0))
+                                            .rounded(px(5.0))
+                                            .object_fit(ObjectFit::Contain)
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .font_family("Consolas")
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(accent)
+                                            .child(sim.short_name.clone())
+                                            .into_any_element()
+                                    }),
                             )
                             .child(
                                 div()
-                                    .font_family("Consolas")
-                                    .text_size(px(10.5))
-                                    .text_color(if selected { accent } else { T::text_sec() })
-                                    .child(slot_s),
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.5))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(T::text())
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .child(sim.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family("Consolas")
+                                            .text_size(px(10.0))
+                                            .text_color(if selected { accent } else { T::text_sec() })
+                                            .child(slot_s),
+                                    ),
                             ),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {

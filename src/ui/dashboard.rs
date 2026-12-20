@@ -1,7 +1,10 @@
+use crate::backend::fanatec_hid_tuning::slot_index_to_label;
+use crate::backend::vr_runtime::DisplayOutputMode;
 use crate::backend::{config_timeline, nvidia_surround, system_health};
 use crate::state::ActiveWorkspace;
 use crate::theme::PitwallTheme as T;
 use crate::ui::app_shell::RigmasterShell;
+use crate::ui::hardware_assets::sim_icon_image;
 use crate::ui::{modular_card, pill_btn, render_led_meters, sim_badge, status_pill};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -996,6 +999,277 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
             ),
     );
 
+    // --- CARD: SIM GAME LAUNCHER SHORTCUTS (ALL SUPPORTED & INSTALLED SIMS WITH GAME ICONS) ---
+    let sets_for_launcher = shell.backend.settings.read().clone();
+    let installed_count = snap.watchdog.sims.iter().filter(|s| s.installed).count();
+    let total_sims = snap.watchdog.sims.len();
+    let mut sim_launcher_grid = div().w_full().flex().flex_row().gap(px(8.0));
+
+    for sim in &snap.watchdog.sims {
+        let accent = rgb(sim.accent_hex);
+        let accent_bg = rgba((sim.accent_hex << 8) | 0x1A);
+        let accent_bd = rgba((sim.accent_hex << 8) | 0x66);
+        let icon = sim_icon_image(&sim.id);
+        let active_prof = sets_for_launcher
+            .game_profiles
+            .get(&sim.id)
+            .cloned()
+            .unwrap_or_else(|| {
+                crate::backend::iracing_quickrace::GameProfileConfig::default_for(&sim.id)
+            });
+        let is_vr = active_prof.display_mode == DisplayOutputMode::Vr;
+        let slot_lbl = slot_index_to_label(active_prof.default_dd2_slot);
+        let installed = sim.installed;
+        let sim_for_launch = sim.clone();
+        let sim_id_vr = sim.id.clone();
+        let sim_id_prof = sim.id.clone();
+
+        sim_launcher_grid = sim_launcher_grid.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .p(px(9.0))
+                .rounded(px(9.0))
+                .bg(if installed { T::elevated() } else { T::well() })
+                .border_1()
+                .border_color(if installed { T::border_strong() } else { T::border() })
+                .opacity(if installed { 1.0 } else { 0.58 })
+                .flex()
+                .flex_col()
+                .gap(px(7.0))
+                // Top row: Game Icon + Name + Installed / Profile metadata
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .w(px(34.0))
+                                .h(px(34.0))
+                                .rounded(px(7.0))
+                                .bg(if installed { accent_bg } else { T::surface() })
+                                .border_1()
+                                .border_color(if installed { accent_bd } else { T::border() })
+                                .overflow_hidden()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .child(if let Some(ic) = icon {
+                                    img(ic)
+                                        .w(px(28.0))
+                                        .h(px(28.0))
+                                        .rounded(px(5.0))
+                                        .object_fit(ObjectFit::Contain)
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .font_family("Consolas")
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(accent)
+                                        .child(sim.short_name.clone())
+                                        .into_any_element()
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.5))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .w(px(6.5))
+                                                .h(px(6.5))
+                                                .rounded_full()
+                                                .flex_shrink_0()
+                                                .bg(if installed { T::ok() } else { T::muted() }),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(T::text())
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .child(sim.name.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .font_family("Consolas")
+                                        .text_size(px(9.5))
+                                        .text_color(T::text_sec())
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(if installed {
+                                            format!(
+                                                "{} · {}",
+                                                if is_vr { "VR" } else { "Flat" },
+                                                slot_lbl
+                                            )
+                                        } else {
+                                            "Not Installed".into()
+                                        }),
+                                ),
+                        ),
+                )
+                // Bottom action bar: Primary Launch button + VR/Flat quick toggle + Profile gear
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("cockpit-launch-sim-{}", sim.id)))
+                                .flex_1()
+                                .py(px(4.5))
+                                .px(px(8.0))
+                                .rounded(px(6.0))
+                                .bg(if installed { accent_bg } else { T::surface() })
+                                .border_1()
+                                .border_color(if installed { accent_bd } else { T::border() })
+                                .when(installed, |d| {
+                                    d.hover(move |s| s.bg(accent).text_color(rgb(0x06090F)))
+                                })
+                                .cursor(if installed {
+                                    CursorStyle::PointingHand
+                                } else {
+                                    CursorStyle::Arrow
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(if installed { T::text() } else { T::muted() })
+                                .child(if !installed {
+                                    "Missing"
+                                } else if is_vr {
+                                    "🥽 Launch VR"
+                                } else {
+                                    "▶ Launch"
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if installed {
+                                        this.backend.launch_sim_entry(&sim_for_launch);
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .when(installed, |d| {
+                            d.child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "cockpit-sim-vr-toggle-{}",
+                                        sim.id
+                                    )))
+                                    .px(px(6.0))
+                                    .py(px(4.5))
+                                    .rounded(px(6.0))
+                                    .bg(if is_vr { rgba(0x38BDF824) } else { T::surface() })
+                                    .border_1()
+                                    .border_color(if is_vr { T::cyan() } else { T::border() })
+                                    .hover(|s| s.bg(T::hover()).border_color(T::cyan()))
+                                    .cursor_pointer()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(if is_vr { T::cyan() } else { T::text_sec() })
+                                    .child(if is_vr { "VR" } else { "🖥" })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let (mode, pname) = {
+                                            let mut s = this.backend.settings.write();
+                                            let res = s.game_profiles.toggle_vr_for_sim(&sim_id_vr);
+                                            s.save();
+                                            res
+                                        };
+                                        this.backend.set_toast(format!(
+                                            "Switched {} → {} ({})",
+                                            sim_id_vr.to_uppercase(),
+                                            pname,
+                                            mode.label()
+                                        ));
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("cockpit-sim-prof-{}", sim.id)))
+                                .px(px(6.0))
+                                .py(px(4.5))
+                                .rounded(px(6.0))
+                                .bg(T::surface())
+                                .border_1()
+                                .border_color(T::border())
+                                .hover(|s| s.bg(T::hover()).border_color(T::accent()))
+                                .cursor_pointer()
+                                .text_size(px(10.0))
+                                .text_color(T::text_sec())
+                                .child("⚙")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.gp_sim_filter = sim_id_prof.clone();
+                                    let pid = this
+                                        .backend
+                                        .settings
+                                        .read()
+                                        .game_profiles
+                                        .get(&sim_id_prof)
+                                        .map(|p| p.profile_id.clone());
+                                    if let Some(pid) = pid {
+                                        this.select_game_profile(&pid, window, cx);
+                                    }
+                                    this.workspace = ActiveWorkspace::GameProfiles;
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+        );
+    }
+
+    let sim_launcher_card = modular_card(
+        "Sim Game Launcher",
+        edit,
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .font_family("Consolas")
+                    .text_size(px(10.5))
+                    .text_color(T::ok())
+                    .child(format!("● {installed_count}/{total_sims} installed")),
+            )
+            .child(
+                pill_btn("cockpit-open-profiles", "◈ Profiles ↗", false).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.workspace = ActiveWorkspace::GameProfiles;
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                pill_btn("cockpit-open-bigscreen", "⛶ Big Screen ↗", true).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.set_big_screen(true, cx);
+                    }),
+                ),
+            ),
+        sim_launcher_grid,
+    );
+
     // Concept C Modular Pitwall Bento Grid (full-height scalable layout)
     div()
         .flex_1()
@@ -1017,6 +1291,8 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
                     .child("Edit Layout Mode Active — Arke Modular Pitwall cards highlighted. Click 'Done Editing' in the ribbon to lock layout."),
             )
         })
+        // Full-width Quick-Launch Racing Sims dock with game icons
+        .child(sim_launcher_card)
         // Top 2-column row (6 + 6, scales vertically)
         .child(
             div()
