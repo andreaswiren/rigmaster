@@ -136,47 +136,53 @@ impl RigmasterShell {
         });
         let rx = Arc::new(Mutex::new(tray_rx));
         // 30Hz UI repaint + tray command pump + game-aware watchdog + Big Screen rig controller
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(Duration::from_millis(33)).await;
-            let mut cmds = Vec::new();
-            if let Ok(guard) = rx.lock() {
-                while let Ok(cmd) = guard.try_recv() {
-                    cmds.push(cmd);
+        cx.spawn(async move |this, cx| {
+            let mut ui_ticks = 0u32;
+            loop {
+                cx.background_executor().timer(Duration::from_millis(33)).await;
+                ui_ticks = ui_ticks.wrapping_add(1);
+                let mut cmds = Vec::new();
+                if let Ok(guard) = rx.lock() {
+                    while let Ok(cmd) = guard.try_recv() {
+                        cmds.push(cmd);
+                    }
                 }
-            }
-            let ok = this
-                .update(cx, |shell, cx| {
-                    for cmd in cmds {
-                        match cmd {
-                            tray::TrayCommand::ToggleWindow => tray::toggle_main_window_visibility(),
-                            tray::TrayCommand::ToggleBigScreen => {
-                                let next = !shell.big_screen_mode;
-                                shell.set_big_screen(next, cx);
-                            }
-                            tray::TrayCommand::ToggleOverlay => shell.toggle_sound_overlay(cx),
-                            tray::TrayCommand::FixAll => shell.run_fix_all(),
-                            tray::TrayCommand::ToggleAutostart => {
-                                let cur = autostart::is_autostart_enabled();
-                                let mode = shell.backend.settings.read().startup_mode;
-                                match autostart::set_autostart_mode(!cur, mode) {
-                                    Ok(m) => shell.backend.set_toast(m),
-                                    Err(e) => shell.backend.set_toast(e),
+                let ok = this
+                    .update(cx, |shell, cx| {
+                        for cmd in cmds {
+                            match cmd {
+                                tray::TrayCommand::ToggleWindow => tray::toggle_main_window_visibility(),
+                                tray::TrayCommand::ToggleBigScreen => {
+                                    let next = !shell.big_screen_mode;
+                                    shell.set_big_screen(next, cx);
                                 }
+                                tray::TrayCommand::ToggleOverlay => shell.toggle_sound_overlay(cx),
+                                tray::TrayCommand::FixAll => shell.run_fix_all(),
+                                tray::TrayCommand::ToggleAutostart => {
+                                    let cur = autostart::is_autostart_enabled();
+                                    let mode = shell.backend.settings.read().startup_mode;
+                                    match autostart::set_autostart_mode(!cur, mode) {
+                                        Ok(m) => shell.backend.set_toast(m),
+                                        Err(e) => shell.backend.set_toast(e),
+                                    }
+                                }
+                                tray::TrayCommand::Quit => std::process::exit(0),
                             }
-                            tray::TrayCommand::Quit => std::process::exit(0),
                         }
-                    }
-                    shell.backend.hud_open_flag.store(shell.overlay_window.is_some(), Ordering::Relaxed);
-                    shell.pump_watchdog_and_rig(cx);
-                    shell.sync_osd_popup(cx);
-                    // Skip heavy full UI repaint while game is running paused & Big Screen is hidden
-                    if !shell.backend.game_paused_flag.load(Ordering::Relaxed) {
-                        cx.notify();
-                    }
-                })
-                .is_ok();
-            if !ok {
-                break;
+                        shell.backend.hud_open_flag.store(shell.overlay_window.is_some(), Ordering::Relaxed);
+                        shell.pump_watchdog_and_rig(cx);
+                        shell.sync_osd_popup(cx);
+                        // Full 30Hz UI repaint on desktop; lightweight 1Hz refresh while in-game if main window is visible
+                        if !shell.backend.game_paused_flag.load(Ordering::Relaxed)
+                            || (ui_ticks % 30 == 0 && tray::is_main_window_visible_and_open())
+                        {
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
             }
         })
         .detach();
@@ -740,11 +746,17 @@ impl RigmasterShell {
                 }
             }
         }
-        // 4. Launch enabled stopped companion apps with valid paths
+        // 4. Launch stopped enabled companion apps, or restart degraded/hung ones (e.g. Racelab)
         for app in &snap.system.apps {
-            if app.enabled && !app.running && !app.launch_path.is_empty() {
-                if system_health::launch_app(&app.launch_path).is_ok() {
-                    actions += 1;
+            if app.enabled && !app.launch_path.is_empty() {
+                if app.health == system_health::AppRunHealth::Degraded {
+                    if system_health::restart_app_minimized(app).is_ok() {
+                        actions += 1;
+                    }
+                } else if !app.running {
+                    if system_health::launch_app(&app.launch_path).is_ok() {
+                        actions += 1;
+                    }
                 }
             }
         }

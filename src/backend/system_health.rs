@@ -4,6 +4,16 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use sysinfo::{Disks, System};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AppRunHealth {
+    #[default]
+    Stopped,
+    Healthy,
+    /// Process exists, but a window is hung (`IsHungAppWindow`), stuck as an incomplete stub,
+    /// or its local server (e.g. Racelab `:8080`) is unreachable.
+    Degraded,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MonitoredApp {
     pub name: String,
@@ -13,8 +23,20 @@ pub struct MonitoredApp {
     pub launch_path: String,
     pub launch_args: String,
     pub running: bool,
+    #[serde(default)]
+    pub health: AppRunHealth,
+    #[serde(default)]
+    pub status_detail: String,
+    #[serde(default)]
+    pub process_count: usize,
     pub memory_mb: u64,
     pub enabled: bool,
+}
+
+impl MonitoredApp {
+    pub fn is_healthy(&self) -> bool {
+        self.running && self.health == AppRunHealth::Healthy
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -43,6 +65,34 @@ fn first_existing(candidates: &[String]) -> String {
     candidates.first().cloned().unwrap_or_default()
 }
 
+fn find_racelab_exe(local: &str) -> String {
+    let stub = format!(r"{local}\racelabapps\RacelabApps.exe");
+    if Path::new(&stub).exists() {
+        return stub;
+    }
+    let root = Path::new(local).join("racelabapps");
+    if let Ok(entries) = std::fs::read_dir(&root) {
+        let mut versions: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if p.is_dir() {
+                    let candidate = p.join("RacelabApps.exe");
+                    if candidate.exists() {
+                        return Some(candidate.to_string_lossy().to_string());
+                    }
+                }
+                None
+            })
+            .collect();
+        versions.sort();
+        if let Some(latest) = versions.pop() {
+            return latest;
+        }
+    }
+    String::new()
+}
+
 pub fn default_monitored_apps() -> Vec<MonitoredApp> {
     let user = std::env::var("USERNAME").unwrap_or_default();
     let local = std::env::var("LOCALAPPDATA")
@@ -50,127 +100,128 @@ pub fn default_monitored_apps() -> Vec<MonitoredApp> {
     let roaming = std::env::var("APPDATA")
         .unwrap_or_else(|_| format!(r"C:\Users\{user}\AppData\Roaming"));
 
+    let mk = |name: &str,
+              short_name: &str,
+              process_name: &str,
+              kill_match: &str,
+              launch_path: String,
+              launch_args: &str,
+              enabled: bool| MonitoredApp {
+        name: name.into(),
+        short_name: short_name.into(),
+        process_name: process_name.into(),
+        kill_match: kill_match.into(),
+        launch_path,
+        launch_args: launch_args.into(),
+        running: false,
+        health: AppRunHealth::Stopped,
+        status_detail: String::new(),
+        process_count: 0,
+        memory_mb: 0,
+        enabled,
+    };
+
     vec![
-        MonitoredApp {
-            name: "SimHub".into(),
-            short_name: "SimHub".into(),
-            process_name: "SimHubWPF".into(),
-            kill_match: "simhubwpf".into(),
-            launch_path: first_existing(&[
+        mk(
+            "SimHub",
+            "SimHub",
+            "SimHubWPF",
+            "simhubwpf",
+            first_existing(&[
                 r"C:\Program Files (x86)\SimHub\SimHubWPF.exe".into(),
                 r"C:\Program Files\SimHub\SimHubWPF.exe".into(),
             ]),
-            launch_args: String::new(),
-            running: false,
-            memory_mb: 0,
-            enabled: true,
-        },
-        MonitoredApp {
-            name: "Marvin AIRA".into(),
-            short_name: "Marvin".into(),
-            process_name: "MarvinsAIRA".into(),
-            kill_match: "marvinsaira".into(),
-            launch_path: first_existing(&[
+            "",
+            true,
+        ),
+        mk(
+            "Marvin AIRA",
+            "Marvin",
+            "MarvinsAIRA",
+            "marvinsaira",
+            first_existing(&[
                 r"C:\Program Files\Marvins Awesome iRacing App - Refactored\MarvinsAIRARefactored.exe".into(),
                 r"C:\Program Files (x86)\Marvins Awesome iRacing App - Refactored\MarvinsAIRARefactored.exe".into(),
                 r"C:\Program Files\Marvins Awesome iRacing App\MarvinsAIRA.exe".into(),
             ]),
-            launch_args: String::new(),
-            running: false,
-            memory_mb: 0,
-            enabled: true,
-        },
-        MonitoredApp {
-            name: "Racelab".into(),
-            short_name: "Racelab".into(),
-            process_name: "RaceLabApps".into(),
-            kill_match: "racelabapps".into(),
-            launch_path: first_existing(&[
-                format!(r"{local}\racelabapps\RacelabApps.exe"),
-            ]),
-            launch_args: String::new(),
-            running: false,
-            memory_mb: 0,
-            enabled: true,
-        },
-        MonitoredApp {
-            name: "Garage 61".into(),
-            short_name: "Garage61".into(),
-            process_name: "garage61".into(),
-            kill_match: "garage61".into(),
-            launch_path: first_existing(&[
+            "",
+            true,
+        ),
+        mk(
+            "Racelab",
+            "Racelab",
+            "RacelabApps",
+            "racelabapps",
+            find_racelab_exe(&local),
+            "",
+            true,
+        ),
+        mk(
+            "Garage 61",
+            "Garage61",
+            "garage61",
+            "garage61",
+            first_existing(&[
                 format!(r"{roaming}\garage61-install\garage61-launcher.exe"),
                 format!(r"{local}\garage61-install\garage61-launcher.exe"),
             ]),
-            launch_args: String::new(),
-            running: false,
-            memory_mb: 0,
-            enabled: true,
-        },
-        MonitoredApp {
-            name: "Fanatec App".into(),
-            short_name: "Fanatec".into(),
-            process_name: "Fanatec".into(),
-            kill_match: "fanatec.exe".into(),
-            launch_path: first_existing(&[
+            "",
+            true,
+        ),
+        mk(
+            "Fanatec App",
+            "Fanatec",
+            "Fanatec",
+            "fanatec.exe",
+            first_existing(&[
                 r"C:\Program Files\Fanatec\FanatecUI\UI\Fanatec.exe".into(),
                 r"C:\Program Files\Fanatec\Fanatec Control Panel\FanatecControlPanel.exe".into(),
             ]),
-            launch_args: String::new(),
-            running: false,
-            memory_mb: 0,
-            enabled: true,
-        },
-        MonitoredApp {
-            name: "SteelSeries GG".into(),
-            short_name: "Sonar/GG".into(),
-            process_name: "SteelSeriesGG".into(),
-            kill_match: "steelseriesgg".into(),
-            launch_path: first_existing(&[
+            "",
+            true,
+        ),
+        mk(
+            "SteelSeries GG",
+            "Sonar/GG",
+            "SteelSeriesGG",
+            "steelseriesgg",
+            first_existing(&[
                 r"C:\Program Files\SteelSeries\GG\SteelSeriesGG.exe".into(),
                 r"C:\Program Files\SteelSeries\GG\SteelSeriesGGEZ.exe".into(),
             ]),
-            launch_args: r#"-dataPath="C:\ProgramData\SteelSeries\GG" -dbEnv=production"#.into(),
-            running: false,
-            memory_mb: 0,
-            enabled: true,
-        },
-        MonitoredApp {
-            name: "MOZA Pit House".into(),
-            short_name: "MOZA".into(),
-            process_name: "MOZA Pit House".into(),
-            kill_match: "moza pit house".into(),
-            launch_path: first_existing(&[
+            r#"-dataPath="C:\ProgramData\SteelSeries\GG" -dbEnv=production"#,
+            true,
+        ),
+        mk(
+            "MOZA Pit House",
+            "MOZA",
+            "MOZA Pit House",
+            "moza pit house",
+            first_existing(&[
                 r"C:\Program Files (x86)\MOZA Pit House\MOZA Pit House.exe".into(),
                 r"C:\Program Files\MOZA Pit House\MOZA Pit House.exe".into(),
             ]),
-            launch_args: String::new(),
-            running: false,
-            memory_mb: 0,
-            enabled: false,
-        },
-        MonitoredApp {
-            name: "Discord".into(),
-            short_name: "Discord".into(),
-            process_name: "Discord".into(),
-            kill_match: "discord.exe".into(),
-            launch_path: format!(r"{local}\Discord\Update.exe"),
-            launch_args: "--processStart Discord.exe --process-start-args --start-minimized".into(),
-            running: false,
-            memory_mb: 0,
-            enabled: true,
-        },
-        MonitoredApp {
-            name: "Steam".into(),
-            short_name: "Steam".into(),
-            process_name: "steam".into(),
-            kill_match: "steam.exe".into(),
-            launch_path: r"C:\Program Files (x86)\Steam\steam.exe".into(),
-            launch_args: "-silent".into(),
-            running: false,
-            memory_mb: 0,
-            enabled: true,
-        },
+            "",
+            false,
+        ),
+        mk(
+            "Discord",
+            "Discord",
+            "Discord",
+            "discord.exe",
+            format!(r"{local}\Discord\Update.exe"),
+            "--processStart Discord.exe --process-start-args --start-minimized",
+            true,
+        ),
+        mk(
+            "Steam",
+            "Steam",
+            "steam",
+            "steam.exe",
+            r"C:\Program Files (x86)\Steam\steam.exe".into(),
+            "-silent",
+            true,
+        ),
     ]
 }
 
@@ -209,12 +260,24 @@ impl SystemHealthMonitor {
 
         for app in &mut self.apps {
             let needle = app.process_name.to_lowercase();
-            let mut found = false;
+            let is_racelab = app.name.eq_ignore_ascii_case("Racelab");
+            let mut pids: Vec<u32> = Vec::new();
             let mut mem_bytes = 0u64;
-            for proc_ in self.sys.processes().values() {
+            for (pid, proc_) in self.sys.processes() {
                 let pname = proc_.name().to_string_lossy().to_lowercase();
-                if pname.contains(&needle) {
-                    found = true;
+                let exe_lc = proc_
+                    .exe()
+                    .map(|p| p.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                let matched = if is_racelab {
+                    pname.contains("racelab")
+                        || exe_lc.contains(r"\racelabapps\")
+                        || exe_lc.contains(r"\racelab\")
+                } else {
+                    pname.contains(&needle)
+                };
+                if matched {
+                    pids.push(pid.as_u32());
                     mem_bytes += proc_.memory();
                     if app.launch_path.is_empty() {
                         if let Some(exe) = proc_.exe() {
@@ -223,8 +286,39 @@ impl SystemHealthMonitor {
                     }
                 }
             }
-            app.running = found;
+            app.process_count = pids.len();
             app.memory_mb = mem_bytes / (1024 * 1024);
+
+            if pids.is_empty() {
+                app.running = false;
+                app.health = AppRunHealth::Stopped;
+                app.status_detail.clear();
+            } else {
+                app.running = true;
+                let hung = any_pid_window_hung(&pids);
+                if is_racelab {
+                    let server_ok = probe_local_port(8080);
+                    if hung {
+                        app.health = AppRunHealth::Degraded;
+                        app.status_detail = "Hung window".into();
+                    } else if !server_ok {
+                        app.health = AppRunHealth::Degraded;
+                        app.status_detail = "Server :8080 offline".into();
+                    } else if pids.len() < 2 && app.memory_mb < 80 {
+                        app.health = AppRunHealth::Degraded;
+                        app.status_detail = "Stub / incomplete".into();
+                    } else {
+                        app.health = AppRunHealth::Healthy;
+                        app.status_detail = format!("{}p · :8080 OK", pids.len());
+                    }
+                } else if hung {
+                    app.health = AppRunHealth::Degraded;
+                    app.status_detail = "Not responding".into();
+                } else {
+                    app.health = AppRunHealth::Healthy;
+                    app.status_detail.clear();
+                }
+            }
         }
 
         let pings = if include_pings {
@@ -246,6 +340,59 @@ impl SystemHealthMonitor {
             pings,
         }
     }
+}
+
+fn probe_local_port(port: u16) -> bool {
+    for addr in [format!("127.0.0.1:{port}"), format!("[::1]:{port}")] {
+        if let Ok(mut it) = addr.to_socket_addrs() {
+            if let Some(sa) = it.next() {
+                if TcpStream::connect_timeout(&sa, Duration::from_millis(120)).is_ok() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn any_pid_window_hung(pids: &[u32]) -> bool {
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, IsHungAppWindow, IsWindowVisible,
+    };
+    use windows::core::BOOL;
+
+    struct Ctx<'a> {
+        pids: &'a [u32],
+        hung: bool,
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(lparam.0 as *mut Ctx<'_>) };
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if ctx.pids.contains(&pid)
+                && IsWindowVisible(hwnd).as_bool()
+                && IsHungAppWindow(hwnd).as_bool()
+            {
+                ctx.hung = true;
+                return BOOL(0);
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = Ctx { pids, hung: false };
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+    ctx.hung
+}
+
+#[cfg(not(windows))]
+fn any_pid_window_hung(_pids: &[u32]) -> bool {
+    false
 }
 
 fn tcp_ping(label: &str, host: &str) -> PingResult {

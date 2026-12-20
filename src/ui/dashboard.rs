@@ -13,12 +13,12 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
 
     // --- CARD 1: RIG HEALTH & COMPLIANCE ---
     let apps_enabled = snap.system.apps.iter().filter(|a| a.enabled).count();
-    let apps_up = snap.system.apps.iter().filter(|a| a.enabled && a.running).count();
+    let apps_up = snap.system.apps.iter().filter(|a| a.enabled && a.is_healthy()).count();
     let missing_app = snap
         .system
         .apps
         .iter()
-        .find(|a| a.enabled && !a.running)
+        .find(|a| a.enabled && !a.is_healthy() && !a.launch_path.is_empty())
         .cloned();
 
     let sim_list = ["iRacing", "LMU", "R3E", "ACE", "ACR", "AMS2"];
@@ -167,11 +167,23 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
                         snap.system.cpu_pct, snap.system.ram_used_gb
                     ))
                     .child(if let Some(app) = missing_app {
+                        let is_degraded = app.health == system_health::AppRunHealth::Degraded;
+                        let app_clone = app.clone();
                         let p = app.launch_path.clone();
                         let name = app.name.clone();
-                        pill_btn("cockpit-launch-app", format!("Launch {name}"), false)
+                        let btn_lbl = if is_degraded {
+                            format!("↻ Restart {name}")
+                        } else {
+                            format!("Launch {name}")
+                        };
+                        pill_btn("cockpit-launch-app", btn_lbl, is_degraded)
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                match system_health::launch_app(&p) {
+                                let res = if is_degraded {
+                                    system_health::restart_app_minimized(&app_clone)
+                                } else {
+                                    system_health::launch_app(&p)
+                                };
+                                match res {
                                     Ok(m) => this.backend.set_toast(m),
                                     Err(e) => this.backend.set_toast(e),
                                 }
@@ -868,8 +880,15 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
     let mut app_chips = div().flex().flex_wrap().gap(px(6.0));
     for (idx, a) in snap.system.apps.iter().enumerate() {
         let p = a.launch_path.clone();
-        let can_launch = !a.running && !p.is_empty();
-        let mem_s = if a.running && a.memory_mb > 0 {
+        let a_clone = a.clone();
+        let is_healthy = a.is_healthy();
+        let is_degraded = a.health == system_health::AppRunHealth::Degraded;
+        let can_click = (!a.running || is_degraded) && !p.is_empty();
+        let detail_s = if is_degraded && !a.status_detail.is_empty() {
+            format!(" · {} (click ↻)", a.status_detail)
+        } else if is_healthy && !a.status_detail.is_empty() {
+            format!(" · {} · {}M", a.status_detail, a.memory_mb)
+        } else if a.running && a.memory_mb > 0 {
             format!(" · {}M", a.memory_mb)
         } else {
             String::new()
@@ -880,11 +899,11 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
                 .px(px(8.0))
                 .py(px(4.0))
                 .rounded(px(5.0))
-                .bg(T::elevated())
+                .bg(if is_degraded { T::warn_bg() } else { T::elevated() })
                 .border_1()
-                .border_color(if a.running {
+                .border_color(if is_healthy {
                     T::border()
-                } else if a.enabled {
+                } else if is_degraded || a.enabled {
                     T::warn()
                 } else {
                     T::border()
@@ -893,22 +912,35 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
                 .items_center()
                 .gap(px(5.0))
                 .text_size(px(11.0))
-                .cursor(if can_launch { CursorStyle::PointingHand } else { CursorStyle::Arrow })
+                .cursor(if can_click { CursorStyle::PointingHand } else { CursorStyle::Arrow })
                 .child(
                     div()
-                        .text_color(if a.running {
+                        .text_color(if is_healthy {
                             T::ok()
+                        } else if is_degraded {
+                            T::warn()
                         } else if a.enabled {
                             T::err()
                         } else {
                             T::muted()
                         })
-                        .child(if a.running { "●" } else { "○" }),
+                        .child(if is_healthy {
+                            "●"
+                        } else if is_degraded {
+                            "▲"
+                        } else {
+                            "○"
+                        }),
                 )
-                .child(format!("{}{}", a.name, mem_s))
+                .child(format!("{}{}", a.name, detail_s))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if can_launch {
-                        match system_health::launch_app(&p) {
+                    if can_click {
+                        let res = if is_degraded {
+                            system_health::restart_app_minimized(&a_clone)
+                        } else {
+                            system_health::launch_app(&p)
+                        };
+                        match res {
                             Ok(m) => this.backend.set_toast(m),
                             Err(e) => this.backend.set_toast(e),
                         }

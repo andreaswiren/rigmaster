@@ -410,7 +410,7 @@ impl SharedSnapshot {
         }
         n += self.timeline.drifted_count();
         n += self.marvin.drifted_contexts.len();
-        n += self.system.apps.iter().filter(|a| a.enabled && !a.running).count();
+        n += self.system.apps.iter().filter(|a| a.enabled && !a.is_healthy()).count();
         n
     }
 }
@@ -848,7 +848,6 @@ impl AppBackend {
             let sets = settings.clone();
             let paused_flg = game_paused_flag.clone();
             std::thread::spawn(move || {
-                let mut sys_mon = crate::backend::system_health::SystemHealthMonitor::new();
                 let mut did_initial_scan = false;
                 let mut was_paused = false;
                 loop {
@@ -876,13 +875,6 @@ impl AppBackend {
 
                     let marvin = crate::backend::marvin_ffb::load_marvin_snapshot();
                     snap.write().marvin = marvin;
-
-                    let mut system = sys_mon.poll(false);
-                    {
-                        let mut w = snap.write();
-                        system.pings = w.system.pings.clone();
-                        w.system = system;
-                    }
 
                     did_initial_scan = true;
                     std::thread::sleep(std::time::Duration::from_secs(3));
@@ -1038,9 +1030,16 @@ impl AppBackend {
                     }
                     snap.write().sonar = sonar;
 
-                    if tick % 3 == 0 && !paused_flg.load(Ordering::Relaxed) {
-                        let ping_snap = sys_mon.poll(true);
-                        snap.write().system.pings = ping_snap.pings;
+                    // Keep companion app liveness (Racelab :8080/hung, SimHub, Marvin, etc.) fresh
+                    // even while in-game, while pausing TCP server pings during races.
+                    if tick % 2 == 0 {
+                        let include_pings = tick % 6 == 0 && !paused_flg.load(Ordering::Relaxed);
+                        let mut sys_snap = sys_mon.poll(include_pings);
+                        let mut w = snap.write();
+                        if !include_pings {
+                            sys_snap.pings = w.system.pings.clone();
+                        }
+                        w.system = sys_snap;
                     }
                     tick = tick.wrapping_add(1);
 
