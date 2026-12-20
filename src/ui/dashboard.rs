@@ -478,8 +478,46 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
                                     .to_string(),
                             ),
                     )
-                    .child(status_pill(snap.sonar.healthy(), "SONAR OK", "SONAR CHECK")),
+                    .child(status_pill(
+                        snap.sonar.fully_compliant(),
+                        "SONAR 4/4 OK",
+                        &if !snap.sonar.healthy() {
+                            "SONAR CHECK".into()
+                        } else {
+                            format!("{} CH DRIFT", snap.sonar.drifted_channel_count())
+                        },
+                    )),
             )
+            // Compact 4-channel Sonar strip (Gaming · Chat · Media · Aux)
+            .when(!snap.sonar.channels.is_empty(), |d| {
+                let mut row = div().flex().flex_wrap().gap(px(4.0));
+                for ch in &snap.sonar.channels {
+                    let ok = ch.is_compliant();
+                    let vol_s = ch
+                        .volume_pct
+                        .map(|v| if ch.muted == Some(true) { "MUTE".into() } else { format!("{v}%") })
+                        .unwrap_or_else(|| "—".into());
+                    row = row.child(
+                        div()
+                            .px(px(5.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(if ok { T::elevated() } else { T::warn_bg() })
+                            .border_1()
+                            .border_color(if ok { T::border() } else { T::warn() })
+                            .font_family("Consolas")
+                            .text_size(px(9.5))
+                            .text_color(if ok { T::text_sec() } else { T::warn() })
+                            .child(format!(
+                                "{} {} {}",
+                                if ok { "✓" } else { "▲" },
+                                ch.label,
+                                vol_s
+                            )),
+                    );
+                }
+                d.child(row)
+            })
             .child(render_led_meters(
                 &snap.audio_meter.channel_labels,
                 &snap.audio_meter.peaks,

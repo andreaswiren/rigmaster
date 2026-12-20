@@ -3,6 +3,188 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
+fn default_true_sonar() -> bool {
+    true
+}
+
+fn default_headset_match_sonar() -> String {
+    "Arctis Nova".into()
+}
+
+fn default_speaker_match_sonar() -> String {
+    "Sound Blaster".into()
+}
+
+/// Canonical 4 Sonar playback channels in UI display order:
+/// `(route_id, volume_api_key, display_label)`
+pub const SONAR_PLAYBACK_CHANNELS: &[(&str, &str, &str)] = &[
+    ("game", "game", "Gaming"),
+    ("chat", "chatRender", "Chat"),
+    ("media", "media", "Media"),
+    ("aux", "aux", "Aux"),
+];
+
+pub fn sonar_channel_meta(id: &str) -> (&'static str, &'static str, &'static str) {
+    match id.to_lowercase().as_str() {
+        "game" | "gaming" => ("game", "game", "Gaming"),
+        "chat" | "chatrender" => ("chat", "chatRender", "Chat"),
+        "media" => ("media", "media", "Media"),
+        "aux" => ("aux", "aux", "Aux"),
+        _ => ("game", "game", "Gaming"),
+    }
+}
+
+/// Per-channel compliance policy for SteelSeries Sonar (`Gaming`, `Chat`, `Media`, `Aux`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SonarChannelPolicy {
+    pub channel: String, // "game" | "chat" | "media" | "aux"
+    #[serde(default = "default_true_sonar")]
+    pub check_device: bool,
+    #[serde(default)]
+    pub check_volume: bool,
+    #[serde(default)]
+    pub target_volume_pct: Option<u8>, // 0..100
+    #[serde(default)]
+    pub target_muted: bool,
+}
+
+impl SonarChannelPolicy {
+    pub fn default_for(channel: &str) -> Self {
+        let is_media_or_aux = channel.eq_ignore_ascii_case("media") || channel.eq_ignore_ascii_case("aux");
+        Self {
+            channel: channel.to_lowercase(),
+            check_device: true,
+            check_volume: is_media_or_aux,
+            target_volume_pct: None,
+            target_muted: false,
+        }
+    }
+}
+
+/// Automatic SteelSeries Sonar Headset Priority ↔ Locked Fallback Device Switching &
+/// 4-Channel (Gaming / Chat / Media / Aux) Device + Volume Compliance.
+/// Can fully take over SteelSeries GG's built-in Backup Device Switch.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SonarAutoRouteConfig {
+    /// Master switch: Auto-fix Sound Devices & Volumes (takes over SteelSeries GG Backup Switching).
+    #[serde(default = "default_true_sonar")]
+    pub enabled: bool,
+    #[serde(default = "default_headset_match_sonar")]
+    pub primary_headset_match: String,
+    #[serde(default = "default_speaker_match_sonar")]
+    pub fallback_speaker_match: String,
+    /// Optional exact locked physical render device ID when wireless headset is ON.
+    #[serde(default)]
+    pub headset_device_id: Option<String>,
+    #[serde(default)]
+    pub headset_device_name: Option<String>,
+    /// Exact locked physical render device ID when wireless headset is OFF (e.g. SPDIF Sound Blaster X4).
+    #[serde(default)]
+    pub fallback_device_id: Option<String>,
+    #[serde(default)]
+    pub fallback_device_name: Option<String>,
+    /// True when the user explicitly picked & locked the Headset-OFF fallback output device.
+    #[serde(default)]
+    pub fallback_locked: bool,
+    /// When enabled, continuously enforces device & volume compliance across all checked channels,
+    /// taking over from SteelSeries GG's Backup Device Switch whenever GG drifts a channel.
+    #[serde(default = "default_true_sonar")]
+    pub override_gg_backup_switch: bool,
+    /// Set true once initial live Sonar channel volumes have been safely captured as baseline targets.
+    #[serde(default)]
+    pub volumes_initialized: bool,
+    /// Per-channel device & volume check policies (`game`, `chat`, `media`, `aux`).
+    #[serde(default = "default_sonar_channels")]
+    pub channels: Vec<SonarChannelPolicy>,
+}
+
+fn default_sonar_channels() -> Vec<SonarChannelPolicy> {
+    SONAR_PLAYBACK_CHANNELS
+        .iter()
+        .map(|(id, _, _)| SonarChannelPolicy::default_for(id))
+        .collect()
+}
+
+impl Default for SonarAutoRouteConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            primary_headset_match: default_headset_match_sonar(),
+            fallback_speaker_match: default_speaker_match_sonar(),
+            headset_device_id: None,
+            headset_device_name: None,
+            fallback_device_id: None,
+            fallback_device_name: None,
+            fallback_locked: false,
+            override_gg_backup_switch: true,
+            volumes_initialized: false,
+            channels: default_sonar_channels(),
+        }
+    }
+}
+
+impl SonarAutoRouteConfig {
+    pub fn ensure_all_channels(&mut self) {
+        for (id, _, _) in SONAR_PLAYBACK_CHANNELS {
+            if !self.channels.iter().any(|c| c.channel.eq_ignore_ascii_case(id)) {
+                self.channels.push(SonarChannelPolicy::default_for(id));
+            }
+        }
+        // Keep canonical order: game, chat, media, aux
+        self.channels.sort_by_key(|c| {
+            SONAR_PLAYBACK_CHANNELS
+                .iter()
+                .position(|(id, _, _)| id.eq_ignore_ascii_case(&c.channel))
+                .unwrap_or(99)
+        });
+    }
+
+    pub fn policy_for(&self, channel_id: &str) -> SonarChannelPolicy {
+        self.channels
+            .iter()
+            .find(|c| c.channel.eq_ignore_ascii_case(channel_id))
+            .cloned()
+            .unwrap_or_else(|| SonarChannelPolicy::default_for(channel_id))
+    }
+
+    pub fn policy_mut(&mut self, channel_id: &str) -> &mut SonarChannelPolicy {
+        self.ensure_all_channels();
+        let idx = self
+            .channels
+            .iter()
+            .position(|c| c.channel.eq_ignore_ascii_case(channel_id))
+            .unwrap_or(0);
+        &mut self.channels[idx]
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SonarChannelState {
+    pub id: String,      // "game", "chat", "media", "aux"
+    pub vol_key: String, // "game", "chatRender", "media", "aux"
+    pub label: String,   // "Gaming", "Chat", "Media", "Aux"
+    pub device_id: String,
+    pub device_name: String,
+    pub is_running: bool,
+    pub volume_pct: Option<u8>,
+    pub muted: Option<bool>,
+    // Compliance evaluation fields (updated against SonarAutoRouteConfig + headset state)
+    pub check_device: bool,
+    pub check_volume: bool,
+    pub expected_device_id: Option<String>,
+    pub expected_device_name: Option<String>,
+    pub target_volume_pct: Option<u8>,
+    pub target_muted: bool,
+    pub device_compliant: bool,
+    pub volume_compliant: bool,
+}
+
+impl SonarChannelState {
+    pub fn is_compliant(&self) -> bool {
+        (!self.check_device || self.device_compliant) && (!self.check_volume || self.volume_compliant)
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SonarStatus {
     pub gg_installed: bool,
@@ -11,9 +193,14 @@ pub struct SonarStatus {
     pub sonar_ready: bool,
     pub sonar_running: bool,
     pub sonar_base_url: Option<String>,
+    pub mode: String, // "classic" | "streamer"
     pub routing_summary: Vec<(String, String, bool)>, // (channel, device_id, is_running)
     pub active_game_device_id: Option<String>,
     pub active_game_device_name: Option<String>,
+    pub master_volume_pct: Option<u8>,
+    pub master_muted: Option<bool>,
+    pub channels: Vec<SonarChannelState>,
+    pub expected_route_summary: String,
     pub physical_outputs: Vec<(String, String)>, // (device_id, friendly_name)
     pub error: Option<String>,
 }
@@ -25,6 +212,18 @@ impl SonarStatus {
             && self.sonar_ready
             && self.sonar_running
             && self.sonar_base_url.is_some()
+    }
+
+    pub fn drifted_channel_count(&self) -> usize {
+        self.channels.iter().filter(|c| !c.is_compliant()).count()
+    }
+
+    pub fn channels_compliant(&self) -> bool {
+        self.drifted_channel_count() == 0
+    }
+
+    pub fn fully_compliant(&self) -> bool {
+        self.healthy() && self.channels_compliant()
     }
 }
 
@@ -39,6 +238,15 @@ fn sonar_http() -> Option<reqwest::blocking::Client> {
         .timeout(Duration::from_secs(3))
         .build()
         .ok()
+}
+
+fn parse_vol_entry(v: &serde_json::Value) -> (Option<u8>, Option<bool>) {
+    let pct = v
+        .get("volume")
+        .and_then(|x| x.as_f64())
+        .map(|f| (f.clamp(0.0, 1.0) * 100.0).round() as u8);
+    let muted = v.get("muted").and_then(|x| x.as_bool());
+    (pct, muted)
 }
 
 pub fn check_sonar_status() -> SonarStatus {
@@ -83,7 +291,15 @@ pub fn check_sonar_status() -> SonarStatus {
                 }
             }
             if let Some(base) = &st.sonar_base_url {
-                // Fetch physical render devices for clean name resolution & UI display
+                // Detect Classic vs Streamer mode
+                st.mode = client
+                    .get(format!("{base}/mode/"))
+                    .send()
+                    .ok()
+                    .and_then(|r| r.json::<String>().ok())
+                    .unwrap_or_else(|| "classic".into());
+
+                // Fetch physical render devices for clean name resolution & UI device picker
                 let mut dev_name_map = std::collections::HashMap::<String, String>::new();
                 if let Ok(r) = client.get(format!("{base}/audioDevices")).send() {
                     if let Ok(arr) = r.json::<Vec<serde_json::Value>>() {
@@ -96,11 +312,12 @@ pub fn check_sonar_status() -> SonarStatus {
                                 .to_string();
                             let flow = d.get("dataFlow").and_then(|v| v.as_str()).unwrap_or("");
                             let role = d.get("role").and_then(|v| v.as_str()).unwrap_or("none");
+                            let state = d.get("state").and_then(|v| v.as_str()).unwrap_or("active");
                             if !id.is_empty() && !name.is_empty() {
                                 dev_name_map.insert(id.clone(), name.clone());
                                 let is_virtual = role != "none"
                                     || name.to_lowercase().contains("steelseries sonar");
-                                if flow == "render" && !is_virtual {
+                                if flow == "render" && !is_virtual && state.eq_ignore_ascii_case("active") {
                                     st.physical_outputs.push((id, name));
                                 }
                             }
@@ -108,8 +325,8 @@ pub fn check_sonar_status() -> SonarStatus {
                     }
                 }
 
-                // Read Classic Mode redirections first (most users), falling back to Streamer Mode
-                let mut loaded_routes = false;
+                // Read per-channel device redirections (Classic first, Streamer fallback)
+                let mut route_map = std::collections::HashMap::<String, (String, bool)>::new();
                 for ep in ["classicRedirections", "streamRedirections"] {
                     if let Ok(r) = client.get(format!("{base}/{ep}")).send() {
                         if let Ok(arr) = r.json::<Vec<serde_json::Value>>() {
@@ -138,15 +355,92 @@ pub fn check_sonar_status() -> SonarStatus {
                                                 crate::backend::osd_watcher::resolve_audio_device_friendly_name(&dev)
                                             });
                                     }
-                                    st.routing_summary.push((id, dev, running));
+                                    if !id.is_empty() {
+                                        route_map.insert(id.to_lowercase(), (dev.clone(), running));
+                                        st.routing_summary.push((id, dev, running));
+                                    }
                                 }
-                                loaded_routes = true;
                                 break;
                             }
                         }
                     }
                 }
-                let _ = loaded_routes;
+
+                // Read live Sonar channel volumes & mute states (`/volumeSettings/classic` or `/streamer`)
+                let mut vol_map = std::collections::HashMap::<String, (Option<u8>, Option<bool>)>::new();
+                let is_streamer = st.mode.eq_ignore_ascii_case("streamer");
+                let vol_ep = if is_streamer {
+                    "volumeSettings/streamer"
+                } else {
+                    "volumeSettings/classic"
+                };
+                if let Ok(r) = client.get(format!("{base}/{vol_ep}")).send() {
+                    if let Ok(vjson) = r.json::<serde_json::Value>() {
+                        let master_node = if is_streamer {
+                            vjson.pointer("/masters/stream/monitoring")
+                        } else {
+                            vjson.pointer("/masters/classic")
+                        };
+                        if let Some(m) = master_node {
+                            let (mp, mm) = parse_vol_entry(m);
+                            st.master_volume_pct = mp;
+                            st.master_muted = mm;
+                        }
+                        if let Some(devs) = vjson.get("devices").and_then(|v| v.as_object()) {
+                            for (k, node) in devs {
+                                let entry = if is_streamer {
+                                    node.pointer("/stream/monitoring").or_else(|| node.get("classic"))
+                                } else {
+                                    node.get("classic").or_else(|| node.pointer("/stream/monitoring"))
+                                };
+                                if let Some(e) = entry {
+                                    vol_map.insert(k.to_lowercase(), parse_vol_entry(e));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Assemble structured 4-channel state (`Gaming`, `Chat`, `Media`, `Aux`)
+                for &(route_id, vol_key, label) in SONAR_PLAYBACK_CHANNELS {
+                    let (dev_id, running) = route_map
+                        .get(route_id)
+                        .cloned()
+                        .unwrap_or_else(|| (String::new(), false));
+                    let dev_name = if dev_id.is_empty() {
+                        "Unassigned".into()
+                    } else {
+                        dev_name_map
+                            .get(&dev_id)
+                            .cloned()
+                            .or_else(|| {
+                                crate::backend::osd_watcher::resolve_audio_device_friendly_name(&dev_id)
+                            })
+                            .unwrap_or_else(|| dev_id.clone())
+                    };
+                    let (vol_pct, muted) = vol_map
+                        .get(&vol_key.to_lowercase())
+                        .copied()
+                        .unwrap_or((None, None));
+                    st.channels.push(SonarChannelState {
+                        id: route_id.into(),
+                        vol_key: vol_key.into(),
+                        label: label.into(),
+                        device_id: dev_id,
+                        device_name: dev_name,
+                        is_running: running,
+                        volume_pct: vol_pct,
+                        muted,
+                        check_device: true,
+                        check_volume: false,
+                        expected_device_id: None,
+                        expected_device_name: None,
+                        target_volume_pct: None,
+                        target_muted: false,
+                        device_compliant: true,
+                        volume_compliant: true,
+                    });
+                }
             }
         }
         Ok(resp) => {
@@ -159,53 +453,307 @@ pub fn check_sonar_status() -> SonarStatus {
     st
 }
 
+/// Resolves the physical output `(device_id, friendly_name)` to use when the wireless headset is ON.
+pub fn resolve_target_headset_device(
+    cfg: &SonarAutoRouteConfig,
+    physical_outputs: &[(String, String)],
+) -> Option<(String, String)> {
+    if let Some(id) = &cfg.headset_device_id {
+        if let Some(found) = physical_outputs.iter().find(|(did, _)| did == id) {
+            return Some(found.clone());
+        }
+    }
+    if let Some(name) = &cfg.headset_device_name {
+        let nl = name.to_lowercase();
+        if let Some(found) = physical_outputs.iter().find(|(_, n)| n.to_lowercase() == nl) {
+            return Some(found.clone());
+        }
+    }
+    let frag = cfg.primary_headset_match.trim().to_lowercase();
+    if !frag.is_empty() {
+        if let Some(found) = physical_outputs.iter().find(|(_, n)| n.to_lowercase().contains(&frag)) {
+            return Some(found.clone());
+        }
+    }
+    None
+}
+
+/// Resolves the physical output `(device_id, friendly_name)` to use when the wireless headset is OFF.
+/// Strictly honors the user's locked fallback device (including SPDIF Sound Blaster X4!).
+pub fn resolve_target_fallback_device(
+    cfg: &SonarAutoRouteConfig,
+    physical_outputs: &[(String, String)],
+) -> Option<(String, String)> {
+    // 1. Exact locked device ID
+    if let Some(id) = &cfg.fallback_device_id {
+        if let Some(found) = physical_outputs.iter().find(|(did, _)| did == id) {
+            return Some(found.clone());
+        }
+    }
+    // 2. Exact locked device friendly name (survives Windows GUID re-enumeration)
+    if let Some(name) = &cfg.fallback_device_name {
+        let nl = name.to_lowercase();
+        if let Some(found) = physical_outputs
+            .iter()
+            .find(|(_, n)| n.to_lowercase() == nl || n.to_lowercase().contains(&nl))
+        {
+            return Some(found.clone());
+        }
+    }
+    // 3. Configured fallback match substring (allows SPDIF!)
+    let fb_frag = cfg.fallback_speaker_match.trim().to_lowercase();
+    let head_l = cfg.primary_headset_match.trim().to_lowercase();
+    if !fb_frag.is_empty() {
+        // Prefer SPDIF variant if user typed "spdif" or if multiple Sound Blaster outputs exist and SPDIF is present
+        if let Some(found) = physical_outputs.iter().find(|(_, n)| {
+            let nl = n.to_lowercase();
+            nl.contains(&fb_frag) && nl.contains("spdif") && (head_l.is_empty() || !nl.contains(&head_l))
+        }) {
+            return Some(found.clone());
+        }
+        if let Some(found) = physical_outputs.iter().find(|(_, n)| {
+            let nl = n.to_lowercase();
+            nl.contains(&fb_frag) && (head_l.is_empty() || !nl.contains(&head_l))
+        }) {
+            return Some(found.clone());
+        }
+    }
+    // 4. Auto-pick any non-headset, non-Oculus, non-SimHub-USB2.0 output (SPDIF allowed!)
+    physical_outputs
+        .iter()
+        .find(|(_, n)| {
+            let nl = n.to_lowercase();
+            (head_l.is_empty() || !nl.contains(&head_l))
+                && !nl.contains("oculus")
+                && !nl.contains("usb2.0")
+        })
+        .cloned()
+}
+
+/// Evaluates device & volume compliance across all 4 Sonar channels (`Gaming`, `Chat`, `Media`, `Aux`)
+/// against `cfg` and live wireless headset online status.
+pub fn evaluate_sonar_compliance(
+    status: &mut SonarStatus,
+    cfg: &SonarAutoRouteConfig,
+    headset_detected: bool,
+    headset_online: bool,
+) {
+    let target_dev = if headset_detected {
+        if headset_online {
+            resolve_target_headset_device(cfg, &status.physical_outputs)
+        } else {
+            resolve_target_fallback_device(cfg, &status.physical_outputs)
+        }
+    } else if cfg.fallback_locked {
+        resolve_target_fallback_device(cfg, &status.physical_outputs)
+    } else {
+        None
+    };
+
+    status.expected_route_summary = match (&target_dev, headset_detected, headset_online) {
+        (Some((_, name)), true, true) => format!("Headset ON → {name}"),
+        (Some((_, name)), true, false) => {
+            if cfg.fallback_locked {
+                format!("Headset OFF → 🔒 {name}")
+            } else {
+                format!("Headset OFF → {name}")
+            }
+        }
+        (Some((_, name)), false, _) => format!("Locked Fallback → 🔒 {name}"),
+        (None, true, true) => format!("Headset ON (no match for '{}')", cfg.primary_headset_match),
+        (None, true, false) => "Headset OFF (pick fallback device below)".into(),
+        (None, false, _) => "No wireless headset detected — lock fallback to enforce".into(),
+    };
+
+    for ch in &mut status.channels {
+        let pol = cfg.policy_for(&ch.id);
+        ch.check_device = pol.check_device;
+        ch.check_volume = pol.check_volume;
+        ch.target_volume_pct = pol.target_volume_pct;
+        ch.target_muted = pol.target_muted;
+
+        if let Some((exp_id, exp_name)) = &target_dev {
+            ch.expected_device_id = Some(exp_id.clone());
+            ch.expected_device_name = Some(exp_name.clone());
+            ch.device_compliant = if ch.check_device {
+                ch.device_id.eq_ignore_ascii_case(exp_id)
+                    || ch.device_name.eq_ignore_ascii_case(exp_name)
+            } else {
+                true
+            };
+        } else {
+            ch.expected_device_id = None;
+            ch.expected_device_name = None;
+            ch.device_compliant = true;
+        }
+
+        if ch.check_volume {
+            if let Some(target_pct) = pol.target_volume_pct {
+                let vol_ok = ch
+                    .volume_pct
+                    .map(|cur| cur.abs_diff(target_pct) <= 2)
+                    .unwrap_or(true);
+                let mute_ok = ch.muted.map(|m| m == pol.target_muted).unwrap_or(true);
+                ch.volume_compliant = vol_ok && mute_ok;
+            } else {
+                ch.volume_compliant = true;
+            }
+        } else {
+            ch.volume_compliant = true;
+        }
+    }
+}
+
+fn put_channel_device(
+    client: &reqwest::blocking::Client,
+    base: &str,
+    channel_id: &str,
+    dev_id: &str,
+) -> bool {
+    let encoded_id = url_encode(dev_id);
+    let classic_url = format!("{base}/classicRedirections/{channel_id}/deviceId/{encoded_id}");
+    if client.put(&classic_url).send().map(|r| r.status().is_success()).unwrap_or(false) {
+        return true;
+    }
+    let stream_url = format!("{base}/streamRedirections/{channel_id}/deviceId/{encoded_id}");
+    client.put(&stream_url).send().map(|r| r.status().is_success()).unwrap_or(false)
+}
+
+fn put_channel_volume_and_mute(
+    client: &reqwest::blocking::Client,
+    base: &str,
+    is_streamer: bool,
+    vol_key: &str,
+    volume_pct: u8,
+    muted: bool,
+) -> bool {
+    let val = (volume_pct.min(100) as f32) / 100.0;
+    let val_str = format!("{val:.2}");
+    let mute_str = if muted { "true" } else { "false" };
+    let (vol_url, mute_url) = if is_streamer {
+        (
+            format!("{base}/volumeSettings/streamer/monitoring/{vol_key}/Volume/{val_str}"),
+            format!("{base}/volumeSettings/streamer/monitoring/{vol_key}/Mute/{mute_str}"),
+        )
+    } else {
+        (
+            format!("{base}/volumeSettings/classic/{vol_key}/Volume/{val_str}"),
+            format!("{base}/volumeSettings/classic/{vol_key}/Mute/{mute_str}"),
+        )
+    };
+    let ok1 = client.put(&vol_url).send().map(|r| r.status().is_success()).unwrap_or(false);
+    let ok2 = client.put(&mute_url).send().map(|r| r.status().is_success()).unwrap_or(false);
+    ok1 || ok2
+}
+
+/// Immediately sets a single Sonar channel's volume (0..100%) and mute state.
+pub fn set_sonar_channel_volume(channel_id: &str, volume_pct: u8, muted: bool) -> Result<String, String> {
+    let st = check_sonar_status();
+    let Some(base) = st.sonar_base_url else {
+        return Err(st.error.unwrap_or_else(|| "Sonar web server unavailable".into()));
+    };
+    let client = sonar_http().ok_or("HTTP client init failed")?;
+    let (_, vol_key, label) = sonar_channel_meta(channel_id);
+    let is_streamer = st.mode.eq_ignore_ascii_case("streamer");
+    if put_channel_volume_and_mute(&client, &base, is_streamer, vol_key, volume_pct, muted) {
+        let mute_tag = if muted { " (Muted)" } else { "" };
+        Ok(format!("Sonar {label} → {volume_pct}%{mute_tag}"))
+    } else {
+        Err(format!("Sonar rejected volume update for {label}"))
+    }
+}
+
+/// Immediately routes a single Sonar channel (`game`, `chat`, `media`, `aux`) to `device_id_or_fragment`.
+pub fn set_sonar_channel_device(channel_id: &str, device_id_or_fragment: &str) -> Result<String, String> {
+    let st = check_sonar_status();
+    let Some(base) = st.sonar_base_url else {
+        return Err(st.error.unwrap_or_else(|| "Sonar web server unavailable".into()));
+    };
+    let client = sonar_http().ok_or("HTTP client init failed")?;
+    let (route_id, _, label) = sonar_channel_meta(channel_id);
+    let frag_l = device_id_or_fragment.to_lowercase();
+    let target = st
+        .physical_outputs
+        .iter()
+        .find(|(id, name)| id.eq_ignore_ascii_case(device_id_or_fragment) || name.to_lowercase().contains(&frag_l))
+        .ok_or_else(|| format!("No active render device matching '{device_id_or_fragment}'"))?;
+
+    if put_channel_device(&client, &base, route_id, &target.0) {
+        Ok(format!("Sonar {label} → {}", target.1))
+    } else {
+        Err(format!("Sonar rejected routing {label} → {}", target.1))
+    }
+}
+
+/// Checks and corrects EVERY drifted Sonar channel (`Gaming`, `Chat`, `Media`, `Aux`) for both
+/// active output device (Headset ON → Headset; Headset OFF → Locked Fallback e.g. SPDIF Sound Blaster X4)
+/// and target volume / mute compliance.
+pub fn apply_sonar_compliance(
+    cfg: &SonarAutoRouteConfig,
+    headset_detected: bool,
+    headset_online: bool,
+) -> Result<(SonarStatus, Vec<String>), String> {
+    let mut st = check_sonar_status();
+    let Some(base) = st.sonar_base_url.clone() else {
+        return Err(st.error.unwrap_or_else(|| "Sonar web server unavailable".into()));
+    };
+    evaluate_sonar_compliance(&mut st, cfg, headset_detected, headset_online);
+
+    let client = sonar_http().ok_or("HTTP client init failed")?;
+    let is_streamer = st.mode.eq_ignore_ascii_case("streamer");
+    let mut actions = Vec::new();
+
+    for ch in &st.channels {
+        if ch.check_device && !ch.device_compliant {
+            if let (Some(exp_id), Some(exp_name)) = (&ch.expected_device_id, &ch.expected_device_name) {
+                if put_channel_device(&client, &base, &ch.id, exp_id) {
+                    actions.push(format!("{} → {}", ch.label, exp_name));
+                }
+            }
+        }
+        if ch.check_volume && !ch.volume_compliant {
+            if let Some(target_pct) = ch.target_volume_pct {
+                if put_channel_volume_and_mute(&client, &base, is_streamer, &ch.vol_key, target_pct, ch.target_muted) {
+                    let m = if ch.target_muted { " Muted" } else { "" };
+                    actions.push(format!("{} Vol → {target_pct}%{m}", ch.label));
+                }
+            }
+        }
+    }
+
+    let mut fresh = check_sonar_status();
+    evaluate_sonar_compliance(&mut fresh, cfg, headset_detected, headset_online);
+    Ok((fresh, actions))
+}
+
 pub fn reroute_sonar_to_headset(headset_fragment: &str) -> Result<String, String> {
     reroute_sonar_to_device(headset_fragment)
 }
 
 /// Routes all 4 Sonar playback channels (`game`, `chat`, `media`, `aux`) to the physical
-/// render device matching `device_fragment` (works in both Sonar Classic Mode and Streamer Mode).
-pub fn reroute_sonar_to_device(device_fragment: &str) -> Result<String, String> {
+/// render device matching `device_id_or_fragment` (exact ID OR friendly name substring).
+pub fn reroute_sonar_to_device(device_id_or_fragment: &str) -> Result<String, String> {
     let st = check_sonar_status();
     let Some(base) = st.sonar_base_url else {
         return Err(st.error.unwrap_or_else(|| "Sonar web server unavailable".into()));
     };
     let client = sonar_http().ok_or("HTTP client init failed")?;
 
-    let devices: Vec<serde_json::Value> = client
-        .get(format!("{base}/audioDevices"))
-        .send()
-        .map_err(|e| e.to_string())?
-        .json()
-        .map_err(|e| e.to_string())?;
+    let frag_lower = device_id_or_fragment.to_lowercase();
+    let target = st
+        .physical_outputs
+        .iter()
+        .find(|(id, _)| id.eq_ignore_ascii_case(device_id_or_fragment))
+        .or_else(|| st.physical_outputs.iter().find(|(_, n)| n.to_lowercase() == frag_lower))
+        .or_else(|| st.physical_outputs.iter().find(|(_, n)| n.to_lowercase().contains(&frag_lower)));
 
-    let frag_lower = device_fragment.to_lowercase();
-    let target = devices.iter().find(|d| {
-        let name = d.get("friendlyName").and_then(|v| v.as_str()).unwrap_or("");
-        let nl = name.to_lowercase();
-        let flow = d.get("dataFlow").and_then(|v| v.as_str()).unwrap_or("");
-        let role = d.get("role").and_then(|v| v.as_str()).unwrap_or("none");
-        let is_virtual = role != "none" || nl.contains("steelseries sonar");
-        flow == "render" && !is_virtual && nl.contains(&frag_lower)
-    });
-
-    let Some(dev) = target else {
-        return Err(format!("No active render device matching '{device_fragment}'"));
+    let Some((dev_id, dev_name)) = target else {
+        return Err(format!("No active render device matching '{device_id_or_fragment}'"));
     };
-    let dev_id = dev.get("id").and_then(|v| v.as_str()).ok_or("Missing device id")?;
-    let dev_name = dev.get("friendlyName").and_then(|v| v.as_str()).unwrap_or(device_fragment);
 
-    let encoded_id = url_encode(dev_id);
     let mut routed = 0;
-    for ch in ["game", "chat", "media", "aux"] {
-        // Try Classic Mode first, then Streamer Mode (and chatRender alias)
-        let classic_url = format!("{base}/classicRedirections/{ch}/deviceId/{encoded_id}");
-        if client.put(&classic_url).send().map(|r| r.status().is_success()).unwrap_or(false) {
-            routed += 1;
-            continue;
-        }
-        let stream_url = format!("{base}/streamRedirections/{ch}/deviceId/{encoded_id}");
-        if client.put(&stream_url).send().map(|r| r.status().is_success()).unwrap_or(false) {
+    for &(ch, _, _) in SONAR_PLAYBACK_CHANNELS {
+        if put_channel_device(&client, &base, ch, dev_id) {
             routed += 1;
         }
     }
@@ -215,29 +763,27 @@ pub fn reroute_sonar_to_device(device_fragment: &str) -> Result<String, String> 
     Ok(format!("Sonar ({routed}/4 ch) → {dev_name}"))
 }
 
-/// Routes Sonar to the preferred fallback speaker device (matching `fallback_fragment`, or auto-picking
-/// the first active non-headset, non-Oculus, non-SimHub-shaker physical output).
+/// Routes Sonar to the preferred / locked fallback output device (honoring exact locked device ID/name,
+/// including SPDIF Sound Blaster X4, with zero SPDIF exclusion!).
+pub fn reroute_sonar_to_fallback_cfg(cfg: &SonarAutoRouteConfig) -> Result<String, String> {
+    let st = check_sonar_status();
+    if let Some((dev_id, _)) = resolve_target_fallback_device(cfg, &st.physical_outputs) {
+        return reroute_sonar_to_device(&dev_id);
+    }
+    Err("No fallback speaker / SPDIF device found in Sonar".into())
+}
+
+/// Legacy wrapper kept for backward compatibility.
 pub fn reroute_sonar_to_fallback(
     primary_headset_fragment: &str,
     fallback_fragment: &str,
 ) -> Result<String, String> {
-    if !fallback_fragment.trim().is_empty() {
-        if let Ok(msg) = reroute_sonar_to_device(fallback_fragment) {
-            return Ok(msg);
-        }
-    }
-    let st = check_sonar_status();
-    let head_l = primary_headset_fragment.to_lowercase();
-    if let Some((_, name)) = st.physical_outputs.iter().find(|(_, n)| {
-        let nl = n.to_lowercase();
-        !nl.contains(&head_l)
-            && !nl.contains("oculus")
-            && !nl.contains("usb2.0")
-            && !nl.contains("spdif")
-    }) {
-        return reroute_sonar_to_device(name);
-    }
-    Err("No fallback speaker device found in Sonar".into())
+    let cfg = SonarAutoRouteConfig {
+        primary_headset_match: primary_headset_fragment.into(),
+        fallback_speaker_match: fallback_fragment.into(),
+        ..Default::default()
+    };
+    reroute_sonar_to_fallback_cfg(&cfg)
 }
 
 pub fn restart_steelseries_gg() -> Result<String, String> {
@@ -415,4 +961,126 @@ fn url_encode(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_outputs() -> Vec<(String, String)> {
+        vec![
+            ("{id-oculus}".into(), "Hörlurar (Oculus Virtual Audio Device)".into()),
+            ("{id-spk}".into(), "Högtalare (Sound Blaster X4)".into()),
+            ("{id-spdif}".into(), "SPDIF-gränssnitt (Sound Blaster X4)".into()),
+            ("{id-nova}".into(), "Hörlurar (Arctis Nova Pro Wireless)".into()),
+            ("{id-shaker}".into(), "Högtalare (USB2.0 Device)".into()),
+        ]
+    }
+
+    fn sample_status(aux_dev: &str, aux_vol: u8, media_dev: &str, media_vol: u8) -> SonarStatus {
+        let outputs = sample_outputs();
+        let name_of = |id: &str| {
+            outputs
+                .iter()
+                .find(|(d, _)| d == id)
+                .map(|(_, n)| n.clone())
+                .unwrap_or_default()
+        };
+        SonarStatus {
+            gg_installed: true,
+            api_reachable: true,
+            sonar_enabled: true,
+            sonar_ready: true,
+            sonar_running: true,
+            sonar_base_url: Some("http://127.0.0.1:56058".into()),
+            mode: "classic".into(),
+            physical_outputs: outputs.clone(),
+            channels: vec![
+                SonarChannelState {
+                    id: "game".into(),
+                    vol_key: "game".into(),
+                    label: "Gaming".into(),
+                    device_id: "{id-nova}".into(),
+                    device_name: name_of("{id-nova}"),
+                    is_running: true,
+                    volume_pct: Some(76),
+                    muted: Some(false),
+                    ..Default::default()
+                },
+                SonarChannelState {
+                    id: "chat".into(),
+                    vol_key: "chatRender".into(),
+                    label: "Chat".into(),
+                    device_id: "{id-nova}".into(),
+                    device_name: name_of("{id-nova}"),
+                    is_running: true,
+                    volume_pct: Some(100),
+                    muted: Some(false),
+                    ..Default::default()
+                },
+                SonarChannelState {
+                    id: "media".into(),
+                    vol_key: "media".into(),
+                    label: "Media".into(),
+                    device_id: media_dev.into(),
+                    device_name: name_of(media_dev),
+                    is_running: true,
+                    volume_pct: Some(media_vol),
+                    muted: Some(false),
+                    ..Default::default()
+                },
+                SonarChannelState {
+                    id: "aux".into(),
+                    vol_key: "aux".into(),
+                    label: "Aux".into(),
+                    device_id: aux_dev.into(),
+                    device_name: name_of(aux_dev),
+                    is_running: true,
+                    volume_pct: Some(aux_vol),
+                    muted: Some(false),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn fallback_lock_honors_spdif_soundblaster_x4() {
+        let mut cfg = SonarAutoRouteConfig::default();
+        cfg.fallback_device_id = Some("{id-spdif}".into());
+        cfg.fallback_device_name = Some("SPDIF-gränssnitt (Sound Blaster X4)".into());
+        cfg.fallback_locked = true;
+
+        let resolved = resolve_target_fallback_device(&cfg, &sample_outputs()).unwrap();
+        assert_eq!(resolved.0, "{id-spdif}");
+        assert!(resolved.1.contains("SPDIF"));
+    }
+
+    #[test]
+    fn aux_and_media_device_and_volume_drift_detected() {
+        let mut cfg = SonarAutoRouteConfig::default();
+        cfg.fallback_device_id = Some("{id-spdif}".into());
+        cfg.fallback_device_name = Some("SPDIF-gränssnitt (Sound Blaster X4)".into());
+        cfg.fallback_locked = true;
+        cfg.policy_mut("media").target_volume_pct = Some(10);
+        cfg.policy_mut("aux").target_volume_pct = Some(100);
+
+        // Headset ON: media wrongly on Speakers and aux volume drifted to 45%
+        let mut st_on = sample_status("{id-nova}", 45, "{id-spk}", 10);
+        evaluate_sonar_compliance(&mut st_on, &cfg, true, true);
+        assert_eq!(st_on.drifted_channel_count(), 2);
+        let media = st_on.channels.iter().find(|c| c.id == "media").unwrap();
+        let aux = st_on.channels.iter().find(|c| c.id == "aux").unwrap();
+        assert!(!media.device_compliant);
+        assert!(media.volume_compliant);
+        assert!(aux.device_compliant);
+        assert!(!aux.volume_compliant);
+
+        // Headset OFF: all channels still on Headset instead of locked SPDIF
+        let mut st_off = sample_status("{id-nova}", 100, "{id-nova}", 10);
+        evaluate_sonar_compliance(&mut st_off, &cfg, true, false);
+        assert_eq!(st_off.drifted_channel_count(), 4);
+        assert!(st_off.expected_route_summary.contains("SPDIF"));
+    }
 }

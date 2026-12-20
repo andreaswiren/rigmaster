@@ -982,6 +982,18 @@ impl RigmasterShell {
                 }
             }
         }
+        // 5. Fix SteelSeries Sonar channel devices (Gaming/Chat/Media/Aux) & volume compliance
+        if snap.sonar.gg_installed && snap.sonar.healthy() && !snap.sonar.channels_compliant() {
+            let sonar_cfg = self.backend.settings.read().sonar_auto_route.clone();
+            if let Ok((fresh, sonar_acts)) = crate::backend::audio_sonar::apply_sonar_compliance(
+                &sonar_cfg,
+                snap.headset_battery.detected,
+                snap.headset_battery.headset_online,
+            ) {
+                actions += sonar_acts.len().max(1);
+                self.backend.snapshot.write().sonar = fresh;
+            }
+        }
 
         self.backend.set_toast(format!("Fix All executed ({actions} remediation(s) applied)"));
         self.backend.force_refresh_slow();

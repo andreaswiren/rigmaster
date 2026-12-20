@@ -11,7 +11,6 @@ pub fn render_audio(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) ->
         let s = shell.backend.settings.read();
         (s.overlay.clone(), s.osd.clone(), s.sonar_auto_route.clone())
     };
-    let sonar = &snap.sonar;
     let meter = &snap.audio_meter;
     let simhub = &snap.simhub;
     let batt = &snap.headset_battery;
@@ -160,7 +159,9 @@ pub fn render_audio(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) ->
                     true,
                 )),
         ))
-        // Bottom 3-column row: Sonar Doctor | 7.1 Surround Speaker Test | SimHub Bass Shakers Kerb Test
+        // Full-width SteelSeries GG / Sonar 4-Channel Compliance & Backup-Switch Takeover Panel
+        .child(render_sonar_compliance_card(shell, &snap, &sonar_auto, cx))
+        // Bottom 2-column row: 7.1 Surround Speaker Test | SimHub Bass Shakers Kerb Test
         .child(
             div()
                 .flex_1()
@@ -168,119 +169,6 @@ pub fn render_audio(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) ->
                 .flex_row()
                 .items_stretch()
                 .gap(px(10.0))
-                .child(div().flex_1().child(modular_card(
-                    "SteelSeries GG / Sonar Doctor",
-                    shell.edit_layout,
-                    status_pill(sonar.healthy(), "SONAR OK", "CHECK"),
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .text_size(px(11.0))
-                        .child(sonar_step_row("1. GG coreProps.json", sonar.gg_installed))
-                        .child(sonar_step_row("2. Local GG API (6327)", sonar.api_reachable))
-                        .child(sonar_step_row("3. Sonar Sub-App Running", sonar.sonar_running && sonar.sonar_ready))
-                        .child(sonar_step_row(
-                            &format!("4. Stream Routes ({})", sonar.routing_summary.len()),
-                            !sonar.routing_summary.is_empty(),
-                        ))
-                        .child(
-                            div()
-                                .px(px(8.0))
-                                .py(px(6.0))
-                                .rounded(px(5.0))
-                                .bg(T::well())
-                                .border_1()
-                                .border_color(T::border())
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .text_size(px(10.0))
-                                        .text_color(T::muted())
-                                        .child("Active Sonar Output:"),
-                                )
-                                .child(
-                                    div()
-                                        .font_family("Consolas")
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(T::accent())
-                                        .child(
-                                            sonar
-                                                .active_game_device_name
-                                                .clone()
-                                                .unwrap_or_else(|| "Detecting…".into()),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            pill_btn(
-                                "sonar-auto-fallback",
-                                if sonar_auto.enabled {
-                                    "✓ Auto Headset ON → Speakers Fallback"
-                                } else {
-                                    "○ Auto Headset → Speakers Fallback (OFF)"
-                                },
-                                sonar_auto.enabled,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let enabled = {
-                                    let mut s = this.backend.settings.write();
-                                    s.sonar_auto_route.enabled = !s.sonar_auto_route.enabled;
-                                    s.save();
-                                    s.sonar_auto_route.enabled
-                                };
-                                *this.backend.sonar_override_state.write() = None;
-                                this.backend.set_toast(if enabled {
-                                    "Auto Headset Priority enabled (Arctis Nova ON → Headset, OFF → Speakers)"
-                                } else {
-                                    "Auto Headset Priority disabled"
-                                });
-                                cx.notify();
-                            })),
-                        )
-                        .when_some(sonar.error.clone(), |d, err| {
-                            d.child(div().text_size(px(10.5)).text_color(T::warn()).child(err))
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap(px(6.0))
-                                .pt(px(2.0))
-                                .child(
-                                    pill_btn("sonar-reroute", "🎧 Use Headset", true).on_click(
-                                        cx.listener(|this, _, _, cx| {
-                                            this.backend.request_sonar_route_headset();
-                                            cx.notify();
-                                        }),
-                                    ),
-                                )
-                                .child(
-                                    pill_btn("sonar-speakers", "🔊 Use Speakers", false).on_click(
-                                        cx.listener(|this, _, _, cx| {
-                                            this.backend.request_sonar_route_speakers();
-                                            cx.notify();
-                                        }),
-                                    ),
-                                )
-                                .child(
-                                    pill_btn("sonar-restart", "Restart GG", false).on_click(
-                                        cx.listener(|this, _, _, cx| {
-                                            let res = audio_sonar::restart_steelseries_gg();
-                                            this.backend.set_toast(match res {
-                                                Ok(m) => m,
-                                                Err(e) => e,
-                                            });
-                                            cx.notify();
-                                        }),
-                                    ),
-                                ),
-                        ),
-                )))
                 .child(div().flex_1().child(modular_card(
                     "7.1 Surround Speaker Test (Main Audio)",
                     shell.edit_layout,
@@ -758,23 +646,725 @@ pub fn render_audio(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) ->
         ))
 }
 
-fn sonar_step_row(label: &str, ok: bool) -> Div {
-    div()
-        .px(px(8.0))
-        .py(px(5.0))
-        .rounded(px(5.0))
-        .bg(T::elevated())
-        .border_1()
-        .border_color(T::border())
-        .flex()
-        .items_center()
-        .justify_between()
-        .child(label.to_string())
-        .child(
+fn render_sonar_compliance_card(
+    shell: &RigmasterShell,
+    snap: &crate::state::SharedSnapshot,
+    sonar_auto: &audio_sonar::SonarAutoRouteConfig,
+    cx: &mut Context<RigmasterShell>,
+) -> Div {
+    let sonar = &snap.sonar;
+    let batt = &snap.headset_battery;
+    let drifted_cnt = sonar.drifted_channel_count();
+
+    let resolved_headset =
+        audio_sonar::resolve_target_headset_device(sonar_auto, &sonar.physical_outputs);
+    let resolved_fallback =
+        audio_sonar::resolve_target_fallback_device(sonar_auto, &sonar.physical_outputs);
+
+    // Physical output chips for "Headset ON Device"
+    let mut headset_picker = div().flex().flex_wrap().gap(px(4.0));
+    for (i, (dev_id, dev_name)) in sonar.physical_outputs.iter().enumerate() {
+        let is_selected = resolved_headset
+            .as_ref()
+            .map(|(rid, _)| rid == dev_id)
+            .unwrap_or(false);
+        let is_locked = sonar_auto
+            .headset_device_id
+            .as_deref()
+            .map(|id| id == dev_id)
+            .unwrap_or(false);
+        let id_c = dev_id.clone();
+        let nm_c = dev_name.clone();
+        let label = if is_locked {
+            format!("🔒 {dev_name}")
+        } else {
+            dev_name.clone()
+        };
+        headset_picker = headset_picker.child(
             div()
-                .text_size(px(10.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(if ok { T::ok() } else { T::muted() })
-                .child(if ok { "✓ PASS" } else { "○ CHECK" }),
+                .id(SharedString::from(format!("sonar-pick-hs-{i}")))
+                .px(px(7.0))
+                .py(px(3.5))
+                .rounded(px(4.0))
+                .bg(if is_selected { T::accent_bg() } else { T::elevated() })
+                .border_1()
+                .border_color(if is_selected { T::accent() } else { T::border() })
+                .text_size(px(10.0))
+                .font_weight(if is_selected {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if is_selected { T::accent() } else { T::text_sec() })
+                .cursor_pointer()
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    {
+                        let mut s = this.backend.settings.write();
+                        s.sonar_auto_route.headset_device_id = Some(id_c.clone());
+                        s.sonar_auto_route.headset_device_name = Some(nm_c.clone());
+                        s.save_with_note(&format!("Locked Sonar Headset ON device → {nm_c}"));
+                    }
+                    *this.backend.sonar_override_state.write() = None;
+                    this.backend.reevaluate_sonar_now();
+                    this.backend.set_toast(format!("Headset ON device locked → {nm_c}"));
+                    cx.notify();
+                })),
+        );
+    }
+
+    // Physical output chips for "Headset OFF Fallback Device (Locked)" — includes SPDIF Sound Blaster X4!
+    let mut fallback_picker = div().flex().flex_wrap().gap(px(4.0));
+    for (i, (dev_id, dev_name)) in sonar.physical_outputs.iter().enumerate() {
+        let is_selected = resolved_fallback
+            .as_ref()
+            .map(|(rid, _)| rid == dev_id)
+            .unwrap_or(false);
+        let is_locked = sonar_auto.fallback_locked
+            && sonar_auto
+                .fallback_device_id
+                .as_deref()
+                .map(|id| id == dev_id)
+                .unwrap_or(false);
+        let id_c = dev_id.clone();
+        let nm_c = dev_name.clone();
+        let label = if is_locked {
+            format!("🔒 {dev_name}")
+        } else {
+            dev_name.clone()
+        };
+        fallback_picker = fallback_picker.child(
+            div()
+                .id(SharedString::from(format!("sonar-pick-fb-{i}")))
+                .px(px(7.0))
+                .py(px(3.5))
+                .rounded(px(4.0))
+                .bg(if is_selected { T::ok_bg() } else { T::elevated() })
+                .border_1()
+                .border_color(if is_selected { T::ok() } else { T::border() })
+                .text_size(px(10.0))
+                .font_weight(if is_selected {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if is_selected { T::ok() } else { T::text_sec() })
+                .cursor_pointer()
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    {
+                        let mut s = this.backend.settings.write();
+                        s.sonar_auto_route.fallback_device_id = Some(id_c.clone());
+                        s.sonar_auto_route.fallback_device_name = Some(nm_c.clone());
+                        s.sonar_auto_route.fallback_speaker_match = nm_c.clone();
+                        s.sonar_auto_route.fallback_locked = true;
+                        s.save_with_note(&format!("Locked Sonar Headset-OFF fallback → {nm_c}"));
+                    }
+                    *this.backend.sonar_override_state.write() = None;
+                    this.backend.reevaluate_sonar_now();
+                    this.backend.set_toast(format!("🔒 Headset-OFF fallback locked → {nm_c}"));
+                    cx.notify();
+                })),
+        );
+    }
+
+    // 4-Channel Sonar Compliance Matrix (Gaming | Chat | Media | Aux)
+    let mut ch_grid = div().flex().flex_row().items_stretch().gap(px(8.0));
+    for (idx, ch) in sonar.channels.iter().enumerate() {
+        let ch_id_dev = ch.id.clone();
+        let ch_id_vol = ch.id.clone();
+        let ch_id_dn = ch.id.clone();
+        let ch_id_up = ch.id.clone();
+        let ch_id_mute = ch.id.clone();
+        let ch_id_apply = ch.id.clone();
+
+        let icon = match ch.id.as_str() {
+            "game" => "🎮",
+            "chat" => "💬",
+            "media" => "🎬",
+            "aux" => "🎛",
+            _ => "♪",
+        };
+        let is_ok = ch.is_compliant();
+        let live_vol = ch.volume_pct.unwrap_or(0);
+        let live_muted = ch.muted.unwrap_or(false);
+        let target_vol = ch.target_volume_pct.unwrap_or(live_vol);
+        let target_muted = ch.target_muted;
+
+        let dev_drift = ch.check_device && !ch.device_compliant;
+        let vol_drift = ch.check_volume && !ch.volume_compliant;
+
+        let fill_w = (live_vol as f32 / 100.0).clamp(0.0, 1.0);
+        let target_frac = (target_vol as f32 / 100.0).clamp(0.0, 1.0);
+
+        ch_grid = ch_grid.child(
+            div()
+                .flex_1()
+                .p(px(9.0))
+                .rounded(px(7.0))
+                .bg(T::well())
+                .border_1()
+                .border_color(if !is_ok {
+                    T::warn()
+                } else if ch.id == "media" || ch.id == "aux" {
+                    T::accent()
+                } else {
+                    T::border()
+                })
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                // Channel header
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(T::text())
+                                .child(format!("{icon} {}", ch.label)),
+                        )
+                        .child(status_pill(
+                            is_ok,
+                            if ch.check_device || ch.check_volume { "OK" } else { "IGNORED" },
+                            if dev_drift && vol_drift {
+                                "DEV+VOL DRIFT"
+                            } else if dev_drift {
+                                "DEV DRIFT"
+                            } else {
+                                "VOL DRIFT"
+                            },
+                        )),
+                )
+                // Active device readout
+                .child(
+                    div()
+                        .px(px(7.0))
+                        .py(px(5.0))
+                        .rounded(px(5.0))
+                        .bg(if dev_drift { T::warn_bg() } else { T::elevated() })
+                        .border_1()
+                        .border_color(if dev_drift { T::warn() } else { T::border() })
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .text_color(T::muted())
+                                        .child("ACTIVE DEVICE"),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("sonar-chk-dev-{idx}")))
+                                        .px(px(5.0))
+                                        .py(px(1.5))
+                                        .rounded(px(3.0))
+                                        .bg(if ch.check_device { T::accent_bg() } else { T::well() })
+                                        .border_1()
+                                        .border_color(if ch.check_device { T::accent() } else { T::border() })
+                                        .text_size(px(9.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if ch.check_device { T::accent() } else { T::muted() })
+                                        .cursor_pointer()
+                                        .child(if ch.check_device { "✓ Check Dev" } else { "○ Ignore Dev" })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            {
+                                                let mut s = this.backend.settings.write();
+                                                let p = s.sonar_auto_route.policy_mut(&ch_id_dev);
+                                                p.check_device = !p.check_device;
+                                                s.save();
+                                            }
+                                            this.backend.reevaluate_sonar_now();
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .font_family("Consolas")
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if dev_drift { T::warn() } else { T::text() })
+                                .child(ch.device_name.clone()),
+                        )
+                        .when(dev_drift, |d| {
+                            d.child(
+                                div()
+                                    .font_family("Consolas")
+                                    .text_size(px(9.5))
+                                    .text_color(T::warn())
+                                    .child(format!(
+                                        "Want → {}",
+                                        ch.expected_device_name.as_deref().unwrap_or("—")
+                                    )),
+                            )
+                        }),
+                )
+                // Volume & Mute compliance section
+                .child(
+                    div()
+                        .px(px(7.0))
+                        .py(px(5.0))
+                        .rounded(px(5.0))
+                        .bg(if vol_drift { T::warn_bg() } else { T::elevated() })
+                        .border_1()
+                        .border_color(if vol_drift { T::warn() } else { T::border() })
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .font_family("Consolas")
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(if vol_drift {
+                                            T::warn()
+                                        } else if live_muted {
+                                            T::muted()
+                                        } else {
+                                            T::accent()
+                                        })
+                                        .child(if live_muted {
+                                            format!("🔇 {live_vol}% (MUTED)")
+                                        } else {
+                                            format!("🔊 Live: {live_vol}%")
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("sonar-chk-vol-{idx}")))
+                                        .px(px(5.0))
+                                        .py(px(1.5))
+                                        .rounded(px(3.0))
+                                        .bg(if ch.check_volume { T::accent_bg() } else { T::well() })
+                                        .border_1()
+                                        .border_color(if ch.check_volume { T::accent() } else { T::border() })
+                                        .text_size(px(9.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if ch.check_volume { T::accent() } else { T::muted() })
+                                        .cursor_pointer()
+                                        .child(if ch.check_volume { "✓ Check Vol" } else { "○ Ignore Vol" })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            {
+                                                let mut s = this.backend.settings.write();
+                                                let p = s.sonar_auto_route.policy_mut(&ch_id_vol);
+                                                p.check_volume = !p.check_volume;
+                                                if p.check_volume && p.target_volume_pct.is_none() {
+                                                    p.target_volume_pct = Some(live_vol);
+                                                    p.target_muted = live_muted;
+                                                }
+                                                s.save();
+                                            }
+                                            this.backend.reevaluate_sonar_now();
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        // Visual live bar + target marker
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(6.0))
+                                .rounded(px(3.0))
+                                .bg(T::well())
+                                .relative()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(fill_w))
+                                        .rounded(px(3.0))
+                                        .bg(if vol_drift {
+                                            T::warn()
+                                        } else if live_muted {
+                                            T::muted()
+                                        } else {
+                                            T::ok()
+                                        }),
+                                )
+                                .when(ch.check_volume, |d| {
+                                    d.child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .bottom_0()
+                                            .left(relative(target_frac.clamp(0.0, 0.98)))
+                                            .w(px(2.0))
+                                            .bg(T::text()),
+                                    )
+                                }),
+                        )
+                        // Target volume controls
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .font_family("Consolas")
+                                        .text_size(px(9.5))
+                                        .text_color(if ch.check_volume { T::text_sec() } else { T::muted() })
+                                        .child(format!(
+                                            "Target: {target_vol}%{}",
+                                            if target_muted { " 🔇" } else { "" }
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(3.0))
+                                        .child(
+                                            pill_btn(SharedString::from(format!("sonar-vol-dn-{idx}")), "−5", false)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let next = target_vol.saturating_sub(5);
+                                                    this.backend.request_sonar_set_channel_volume(
+                                                        ch_id_dn.clone(),
+                                                        next,
+                                                        target_muted,
+                                                    );
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            pill_btn(SharedString::from(format!("sonar-vol-up-{idx}")), "+5", false)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let next = (target_vol + 5).min(100);
+                                                    this.backend.request_sonar_set_channel_volume(
+                                                        ch_id_up.clone(),
+                                                        next,
+                                                        target_muted,
+                                                    );
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            pill_btn(
+                                                SharedString::from(format!("sonar-vol-m-{idx}")),
+                                                if target_muted { "Unmute" } else { "Mute" },
+                                                target_muted,
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.backend.request_sonar_set_channel_volume(
+                                                    ch_id_mute.clone(),
+                                                    target_vol,
+                                                    !target_muted,
+                                                );
+                                                cx.notify();
+                                            })),
+                                        )
+                                        .when(vol_drift, |d| {
+                                            d.child(
+                                                pill_btn(
+                                                    SharedString::from(format!("sonar-vol-fix-{idx}")),
+                                                    "Fix",
+                                                    true,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.backend.request_sonar_set_channel_volume(
+                                                        ch_id_apply.clone(),
+                                                        target_vol,
+                                                        target_muted,
+                                                    );
+                                                    cx.notify();
+                                                })),
+                                            )
+                                        }),
+                                ),
+                        ),
+                ),
+        );
+    }
+
+    let fallback_locked_label = if sonar_auto.fallback_locked {
+        format!(
+            "🔒 LOCKED: {}",
+            resolved_fallback
+                .as_ref()
+                .map(|(_, n)| n.as_str())
+                .or(sonar_auto.fallback_device_name.as_deref())
+                .unwrap_or("Not Selected")
         )
+    } else {
+        format!(
+            "Auto: {} (click a device below to lock)",
+            resolved_fallback
+                .as_ref()
+                .map(|(_, n)| n.as_str())
+                .unwrap_or("Detecting…")
+        )
+    };
+
+    modular_card(
+        "SteelSeries GG / Sonar — 4-Channel Device & Volume Compliance (Gaming · Chat · Media · Aux)",
+        shell.edit_layout,
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(5.0))
+            .child(status_pill(
+                sonar.fully_compliant(),
+                "SONAR 4/4 COMPLIANT",
+                &if !sonar.healthy() {
+                    "SONAR CHECK".into()
+                } else {
+                    format!("{drifted_cnt} CH DRIFT")
+                },
+            ))
+            .child(
+                pill_btn(
+                    "sonar-autofix-takeover",
+                    if sonar_auto.enabled {
+                        "⚡ Auto-Fix ON (GG Backup Takeover)"
+                    } else {
+                        "○ Auto-Fix OFF (Manual Only)"
+                    },
+                    sonar_auto.enabled,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let enabled = {
+                        let mut s = this.backend.settings.write();
+                        s.sonar_auto_route.enabled = !s.sonar_auto_route.enabled;
+                        s.sonar_auto_route.override_gg_backup_switch = s.sonar_auto_route.enabled;
+                        s.save_with_note("Toggled Sonar Auto-Fix / GG Backup Takeover");
+                        s.sonar_auto_route.enabled
+                    };
+                    *this.backend.sonar_override_state.write() = None;
+                    this.backend.set_toast(if enabled {
+                        "Sonar Auto-Fix ON — Rigmaster now enforces Gaming/Chat/Media/Aux & takes over GG Backup Switching"
+                    } else {
+                        "Sonar Auto-Fix paused (compliance still monitored)"
+                    });
+                    if enabled {
+                        this.backend.request_sonar_apply_compliance();
+                    }
+                    cx.notify();
+                })),
+            )
+            .child(
+                pill_btn("sonar-fix-all-ch", "⚡ Fix Channels Now", drifted_cnt > 0).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.backend.request_sonar_apply_compliance();
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                pill_btn("sonar-capture-vols", "📌 Capture Live Volumes", false).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.backend.capture_current_sonar_volumes();
+                        cx.notify();
+                    }),
+                ),
+            ),
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(9.0))
+            // Top bar: Headset ON Device Picker | Headset OFF Locked Fallback Picker
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_stretch()
+                    .gap(px(8.0))
+                    // Headset ON Device picker
+                    .child(
+                        div()
+                            .flex_1()
+                            .p(px(8.0))
+                            .rounded(px(6.0))
+                            .bg(T::well())
+                            .border_1()
+                            .border_color(if batt.detected && batt.headset_online {
+                                T::accent()
+                            } else {
+                                T::border()
+                            })
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(T::text())
+                                            .child("🎧 When Headset is ON → Route Checked Channels To:"),
+                                    )
+                                    .child(status_pill(
+                                        batt.detected && batt.headset_online,
+                                        &format!(
+                                            "HEADSET ON{}",
+                                            batt.headset_pct
+                                                .map(|p| format!(" ({p}%)"))
+                                                .unwrap_or_default()
+                                        ),
+                                        if batt.detected { "HEADSET OFF" } else { "NO DONGLE" },
+                                    )),
+                            )
+                            .child(headset_picker),
+                    )
+                    // Headset OFF Locked Fallback Device picker
+                    .child(
+                        div()
+                            .flex_1()
+                            .p(px(8.0))
+                            .rounded(px(6.0))
+                            .bg(T::well())
+                            .border_1()
+                            .border_color(if batt.detected && !batt.headset_online {
+                                T::ok()
+                            } else if sonar_auto.fallback_locked {
+                                T::ok()
+                            } else {
+                                T::border()
+                            })
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(T::text())
+                                            .child("🔊 When Headset is OFF → Locked Fallback Device (SPDIF / Speakers):"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .font_family("Consolas")
+                                                    .text_size(px(9.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(if sonar_auto.fallback_locked {
+                                                        T::ok()
+                                                    } else {
+                                                        T::muted()
+                                                    })
+                                                    .child(fallback_locked_label),
+                                            )
+                                            .when(sonar_auto.fallback_locked, |d| {
+                                                d.child(
+                                                    pill_btn("sonar-fb-unlock", "Unlock", false).on_click(
+                                                        cx.listener(|this, _, _, cx| {
+                                                            {
+                                                                let mut s = this.backend.settings.write();
+                                                                s.sonar_auto_route.fallback_locked = false;
+                                                                s.sonar_auto_route.fallback_device_id = None;
+                                                                s.sonar_auto_route.fallback_device_name = None;
+                                                                s.save();
+                                                            }
+                                                            this.backend.reevaluate_sonar_now();
+                                                            this.backend.set_toast("Unlocked Headset-OFF fallback device");
+                                                            cx.notify();
+                                                        }),
+                                                    ),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .child(fallback_picker),
+                    ),
+            )
+            // 4-channel matrix (Gaming | Chat | Media | Aux)
+            .child(ch_grid)
+            .when_some(sonar.error.clone(), |d, err| {
+                d.child(div().text_size(px(10.5)).text_color(T::warn()).child(err))
+            })
+            // Compact Sonar API health + manual override buttons strip
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .pt(px(2.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(10.0))
+                            .font_family("Consolas")
+                            .text_size(px(10.0))
+                            .text_color(T::text_sec())
+                            .child(format!(
+                                "{} GG coreProps · {} API :6327 · {} Sonar ({}) · Expected: {}",
+                                if sonar.gg_installed { "✓" } else { "✕" },
+                                if sonar.api_reachable { "✓" } else { "✕" },
+                                if sonar.sonar_running && sonar.sonar_ready { "✓" } else { "✕" },
+                                if sonar.mode.is_empty() { "classic" } else { sonar.mode.as_str() },
+                                sonar.expected_route_summary
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(5.0))
+                            .child(
+                                pill_btn("sonar-reroute", "🎧 Force Headset", false).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.backend.request_sonar_route_headset();
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                pill_btn("sonar-speakers", "🔊 Force Fallback", false).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.backend.request_sonar_route_speakers();
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                pill_btn("sonar-restart", "↻ Restart GG", false).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        let res = audio_sonar::restart_steelseries_gg();
+                                        this.backend.set_toast(match res {
+                                            Ok(m) => m,
+                                            Err(e) => e,
+                                        });
+                                        cx.notify();
+                                    }),
+                                ),
+                            ),
+                    ),
+            ),
+    )
 }

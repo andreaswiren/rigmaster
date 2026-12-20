@@ -2,7 +2,7 @@ use crate::backend::{
     app_installer::{self, InstallerSnapshot},
     app_snapshots::{self, AppSnapshotInventory, SnapshotStorageConfig},
     audio_meter::AudioMeterSnapshot,
-    audio_sonar::SonarStatus,
+    audio_sonar::{SonarAutoRouteConfig, SonarStatus},
     autostart::StartupMode,
     config_timeline::ConfigTimelineSnapshot,
     fanatec_hid_tuning::{RevLedPreviewState, RevLedTestPattern},
@@ -265,37 +265,6 @@ impl Default for OsdSettings {
     }
 }
 
-fn default_headset_match() -> String {
-    "Arctis Nova".into()
-}
-
-fn default_speaker_match() -> String {
-    "Sound Blaster".into()
-}
-
-/// Automatic SteelSeries Sonar Headset Priority ↔ Fallback Speaker Switching.
-/// Ensures your wireless headset always takes priority whenever powered on, and cleanly
-/// falls back to your speakers when powered off / standby.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SonarAutoRouteConfig {
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    #[serde(default = "default_headset_match")]
-    pub primary_headset_match: String,
-    #[serde(default = "default_speaker_match")]
-    pub fallback_speaker_match: String,
-}
-
-impl Default for SonarAutoRouteConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            primary_headset_match: default_headset_match(),
-            fallback_speaker_match: default_speaker_match(),
-        }
-    }
-}
-
 #[derive(Clone, Default)]
 pub struct OsdState {
     pub seq: u64,
@@ -395,6 +364,7 @@ impl PersistedSettings {
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
         s.game_profiles.normalize();
+        s.sonar_auto_route.ensure_all_channels();
         app_snapshots::set_snapshot_storage_config(&s.snapshot_storage);
         s
     }
@@ -448,8 +418,12 @@ impl SharedSnapshot {
         if !self.displays.compliant {
             n += self.displays.issues.len().max(1);
         }
-        if self.sonar.gg_installed && !self.sonar.healthy() {
-            n += 1;
+        if self.sonar.gg_installed {
+            if !self.sonar.healthy() {
+                n += 1;
+            } else {
+                n += self.sonar.drifted_channel_count();
+            }
         }
         n += self.timeline.drifted_count();
         n += self.marvin.drifted_contexts.len();
@@ -1014,14 +988,45 @@ impl AppBackend {
 
                     let mut sonar = crate::backend::audio_sonar::check_sonar_status();
 
-                    // Smart Headset Priority ↔ Fallback Speaker Auto-Switch
+                    // Safely auto-seed initial baseline volumes on first run so Aux & Media volume
+                    // compliance starts active immediately without ever blasting current volumes.
+                    if sonar.healthy() && !sonar.channels.is_empty() {
+                        let need_init = !sets.read().sonar_auto_route.volumes_initialized;
+                        if need_init {
+                            let mut s = sets.write();
+                            s.sonar_auto_route.ensure_all_channels();
+                            for ch in &sonar.channels {
+                                if let Some(pct) = ch.volume_pct {
+                                    let pol = s.sonar_auto_route.policy_mut(&ch.id);
+                                    if pol.target_volume_pct.is_none() {
+                                        pol.target_volume_pct = Some(pct);
+                                        pol.target_muted = ch.muted.unwrap_or(false);
+                                    }
+                                }
+                            }
+                            s.sonar_auto_route.volumes_initialized = true;
+                            s.save();
+                        }
+                    }
+
+                    // Evaluate per-channel device & volume compliance across Gaming, Chat, Media, Aux
                     let (auto_cfg, osd_cfg) = {
                         let s = sets.read();
                         (s.sonar_auto_route.clone(), s.osd.clone())
                     };
                     let hb = snap.read().headset_battery.clone();
-                    if auto_cfg.enabled && hb.detected && sonar.healthy() {
-                        let override_active = {
+                    crate::backend::audio_sonar::evaluate_sonar_compliance(
+                        &mut sonar,
+                        &auto_cfg,
+                        hb.detected,
+                        hb.headset_online,
+                    );
+
+                    // Auto-Fix Sound Devices & Volumes (Takes Over SteelSeries GG Backup Switching!)
+                    if auto_cfg.enabled && sonar.healthy() && !sonar.channels_compliant() {
+                        let override_active = if auto_cfg.override_gg_backup_switch {
+                            // In full GG Backup-Switch Takeover mode, honor temporary manual button clicks
+                            // only until headset power state changes
                             let mut ov = override_st.write();
                             if let Some(ov_online) = *ov {
                                 if ov_online != hb.headset_online {
@@ -1033,68 +1038,53 @@ impl AppBackend {
                             } else {
                                 false
                             }
+                        } else {
+                            false
                         };
 
                         if !override_active {
-                            let active_name = sonar
-                                .active_game_device_name
-                                .as_deref()
-                                .unwrap_or("")
-                                .to_lowercase();
-                            let head_frag = auto_cfg.primary_headset_match.to_lowercase();
-                            let on_headset = !head_frag.is_empty() && active_name.contains(&head_frag);
-
-                            if hb.headset_online && !on_headset {
-                                if let Ok(msg) = crate::backend::audio_sonar::reroute_sonar_to_device(
-                                    &auto_cfg.primary_headset_match,
-                                ) {
-                                    sonar = crate::backend::audio_sonar::check_sonar_status();
-                                    snap.write().last_toast = Some(format!("Auto-Priority: {msg}"));
+                            if let Ok((fresh_sonar, actions)) =
+                                crate::backend::audio_sonar::apply_sonar_compliance(
+                                    &auto_cfg,
+                                    hb.detected,
+                                    hb.headset_online,
+                                )
+                            {
+                                sonar = fresh_sonar;
+                                if !actions.is_empty() {
+                                    let summary = actions.join(" · ");
+                                    snap.write().last_toast = Some(format!("Sonar Auto-Fix: {summary}"));
                                     if osd_cfg.enabled && osd_cfg.show_audio_device {
                                         let mut st = osd_st.write();
                                         st.seq = st.seq.wrapping_add(1);
-                                        st.current = Some(OsdNotification {
-                                            id: st.seq,
-                                            category: crate::backend::osd_watcher::OsdCategory::AudioDevice,
-                                            badge: "SONAR · AUTO HEADSET".into(),
-                                            title: sonar
-                                                .active_game_device_name
-                                                .clone()
-                                                .unwrap_or_else(|| hb.model.clone()),
-                                            value_text: hb
-                                                .headset_pct
+                                        let badge = if hb.detected && hb.headset_online {
+                                            "SONAR · AUTO HEADSET"
+                                        } else {
+                                            "SONAR · LOCKED FALLBACK"
+                                        };
+                                        let title = sonar
+                                            .active_game_device_name
+                                            .clone()
+                                            .unwrap_or_else(|| sonar.expected_route_summary.clone());
+                                        let val_txt = if hb.detected && hb.headset_online {
+                                            hb.headset_pct
                                                 .map(|p| format!("{p}%"))
-                                                .unwrap_or_else(|| "ACTIVE".into()),
-                                            delta_text: Some("Headset ON → Primary audio".into()),
-                                            progress: hb.headset_pct.map(|p| (p as f32 / 100.0).clamp(0.0, 1.0)),
-                                            muted: false,
-                                            created_at: std::time::Instant::now(),
-                                            duration_ms: osd_cfg.duration_ms,
-                                        });
-                                    }
-                                    prev_sonar_routes = sonar.routing_summary.clone();
-                                }
-                            } else if !hb.headset_online && on_headset {
-                                if let Ok(msg) = crate::backend::audio_sonar::reroute_sonar_to_fallback(
-                                    &auto_cfg.primary_headset_match,
-                                    &auto_cfg.fallback_speaker_match,
-                                ) {
-                                    sonar = crate::backend::audio_sonar::check_sonar_status();
-                                    snap.write().last_toast = Some(format!("Auto-Fallback: {msg}"));
-                                    if osd_cfg.enabled && osd_cfg.show_audio_device {
-                                        let mut st = osd_st.write();
-                                        st.seq = st.seq.wrapping_add(1);
+                                                .unwrap_or_else(|| "HEADSET".into())
+                                        } else {
+                                            "FIXED".into()
+                                        };
                                         st.current = Some(OsdNotification {
                                             id: st.seq,
                                             category: crate::backend::osd_watcher::OsdCategory::AudioDevice,
-                                            badge: "SONAR · FALLBACK".into(),
-                                            title: sonar
-                                                .active_game_device_name
-                                                .clone()
-                                                .unwrap_or_else(|| auto_cfg.fallback_speaker_match.clone()),
-                                            value_text: "SPEAKERS".into(),
-                                            delta_text: Some("Headset standby → Fallback speakers".into()),
-                                            progress: None,
+                                            badge: badge.into(),
+                                            title,
+                                            value_text: val_txt,
+                                            delta_text: Some(summary),
+                                            progress: if hb.detected && hb.headset_online {
+                                                hb.headset_pct.map(|p| (p as f32 / 100.0).clamp(0.0, 1.0))
+                                            } else {
+                                                None
+                                            },
                                             muted: false,
                                             created_at: std::time::Instant::now(),
                                             duration_ms: osd_cfg.duration_ms,
@@ -1438,15 +1428,27 @@ impl AppBackend {
     }
 
     pub fn request_sonar_route_headset(&self) {
-        let primary = self.settings.read().sonar_auto_route.primary_headset_match.clone();
+        let cfg = self.settings.read().sonar_auto_route.clone();
+        let hb = self.snapshot.read().headset_battery.clone();
         *self.sonar_override_state.write() = None;
         let snap = self.snapshot.clone();
         std::thread::spawn(move || {
-            let msg = match crate::backend::audio_sonar::reroute_sonar_to_device(&primary) {
+            let target = cfg
+                .headset_device_id
+                .clone()
+                .or_else(|| cfg.headset_device_name.clone())
+                .unwrap_or_else(|| cfg.primary_headset_match.clone());
+            let msg = match crate::backend::audio_sonar::reroute_sonar_to_device(&target) {
                 Ok(m) => m,
                 Err(e) => e,
             };
-            let sonar = crate::backend::audio_sonar::check_sonar_status();
+            let mut sonar = crate::backend::audio_sonar::check_sonar_status();
+            crate::backend::audio_sonar::evaluate_sonar_compliance(
+                &mut sonar,
+                &cfg,
+                hb.detected,
+                hb.headset_online,
+            );
             let mut w = snap.write();
             w.sonar = sonar;
             w.last_toast = Some(msg);
@@ -1455,18 +1457,131 @@ impl AppBackend {
 
     pub fn request_sonar_route_speakers(&self) {
         let cfg = self.settings.read().sonar_auto_route.clone();
-        let cur_online = self.snapshot.read().headset_battery.headset_online;
-        *self.sonar_override_state.write() = Some(cur_online);
+        let hb = self.snapshot.read().headset_battery.clone();
+        *self.sonar_override_state.write() = Some(hb.headset_online);
         let snap = self.snapshot.clone();
         std::thread::spawn(move || {
-            let msg = match crate::backend::audio_sonar::reroute_sonar_to_fallback(
-                &cfg.primary_headset_match,
-                &cfg.fallback_speaker_match,
-            ) {
+            let msg = match crate::backend::audio_sonar::reroute_sonar_to_fallback_cfg(&cfg) {
                 Ok(m) => m,
                 Err(e) => e,
             };
-            let sonar = crate::backend::audio_sonar::check_sonar_status();
+            let mut sonar = crate::backend::audio_sonar::check_sonar_status();
+            crate::backend::audio_sonar::evaluate_sonar_compliance(
+                &mut sonar,
+                &cfg,
+                hb.detected,
+                hb.headset_online,
+            );
+            let mut w = snap.write();
+            w.sonar = sonar;
+            w.last_toast = Some(msg);
+        });
+    }
+
+    /// Immediately enforces all checked Sonar channels (`Gaming`, `Chat`, `Media`, `Aux`) for
+    /// active device (Headset ON → Headset; Headset OFF → Locked Fallback) and target volumes.
+    pub fn request_sonar_apply_compliance(&self) {
+        let cfg = self.settings.read().sonar_auto_route.clone();
+        let hb = self.snapshot.read().headset_battery.clone();
+        *self.sonar_override_state.write() = None;
+        let snap = self.snapshot.clone();
+        std::thread::spawn(move || {
+            match crate::backend::audio_sonar::apply_sonar_compliance(
+                &cfg,
+                hb.detected,
+                hb.headset_online,
+            ) {
+                Ok((fresh, actions)) => {
+                    let msg = if actions.is_empty() {
+                        "All checked Sonar channels already compliant ✓".into()
+                    } else {
+                        format!("Sonar fixed: {}", actions.join(" · "))
+                    };
+                    let mut w = snap.write();
+                    w.sonar = fresh;
+                    w.last_toast = Some(msg);
+                }
+                Err(e) => {
+                    snap.write().last_toast = Some(e);
+                }
+            }
+        });
+    }
+
+    /// Snapshots all 4 live Sonar channel volumes & mute states as the compliant baseline targets.
+    pub fn capture_current_sonar_volumes(&self) {
+        let channels = self.snapshot.read().sonar.channels.clone();
+        if channels.is_empty() {
+            self.set_toast("No live Sonar channels detected yet");
+            return;
+        }
+        let mut captured = Vec::new();
+        {
+            let mut s = self.settings.write();
+            s.sonar_auto_route.ensure_all_channels();
+            for ch in &channels {
+                if let Some(pct) = ch.volume_pct {
+                    let pol = s.sonar_auto_route.policy_mut(&ch.id);
+                    pol.target_volume_pct = Some(pct);
+                    pol.target_muted = ch.muted.unwrap_or(false);
+                    captured.push(format!("{} {pct}%", ch.label));
+                }
+            }
+            s.sonar_auto_route.volumes_initialized = true;
+            s.save_with_note("Captured Sonar channel volume baseline");
+        }
+        // Re-evaluate immediately in snapshot
+        let cfg = self.settings.read().sonar_auto_route.clone();
+        let hb = self.snapshot.read().headset_battery.clone();
+        {
+            let mut w = self.snapshot.write();
+            crate::backend::audio_sonar::evaluate_sonar_compliance(
+                &mut w.sonar,
+                &cfg,
+                hb.detected,
+                hb.headset_online,
+            );
+            w.last_toast = Some(format!("Captured Sonar targets: {}", captured.join(" · ")));
+        }
+    }
+
+    /// Re-evaluates Sonar compliance in-memory right after a settings edit (instant UI feedback!).
+    pub fn reevaluate_sonar_now(&self) {
+        let cfg = self.settings.read().sonar_auto_route.clone();
+        let hb = self.snapshot.read().headset_battery.clone();
+        let mut w = self.snapshot.write();
+        crate::backend::audio_sonar::evaluate_sonar_compliance(
+            &mut w.sonar,
+            &cfg,
+            hb.detected,
+            hb.headset_online,
+        );
+    }
+
+    /// Sets a single Sonar channel's live volume & mute and updates its target baseline.
+    pub fn request_sonar_set_channel_volume(&self, channel_id: String, volume_pct: u8, muted: bool) {
+        let cfg = {
+            let mut s = self.settings.write();
+            let pol = s.sonar_auto_route.policy_mut(&channel_id);
+            pol.target_volume_pct = Some(volume_pct);
+            pol.target_muted = muted;
+            s.save();
+            s.sonar_auto_route.clone()
+        };
+        let hb = self.snapshot.read().headset_battery.clone();
+        let snap = self.snapshot.clone();
+        std::thread::spawn(move || {
+            let msg = match crate::backend::audio_sonar::set_sonar_channel_volume(&channel_id, volume_pct, muted) {
+                Ok(m) => m,
+                Err(e) => e,
+            };
+            let mut sonar = crate::backend::audio_sonar::check_sonar_status();
+            crate::backend::audio_sonar::evaluate_sonar_compliance(
+                &mut sonar,
+                &cfg,
+                hb.detected,
+                hb.headset_online,
+            );
             let mut w = snap.write();
             w.sonar = sonar;
             w.last_toast = Some(msg);
