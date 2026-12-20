@@ -80,6 +80,7 @@ pub struct RigmasterShell {
     osd_window: Option<AnyWindowHandle>,
     osd_opening: bool,
     osd_last_placement: Option<(OsdPosition, Option<String>, u32)>,
+    osd_last_id: Option<u64>,
 }
 
 impl RigmasterShell {
@@ -228,6 +229,7 @@ impl RigmasterShell {
             osd_window: None,
             osd_opening: false,
             osd_last_placement: None,
+            osd_last_id: None,
         }
     }
 
@@ -629,7 +631,8 @@ impl RigmasterShell {
     }
 
     pub fn sync_osd_popup(&mut self, cx: &mut Context<Self>) {
-        let active = self.backend.active_osd().is_some();
+        let active_id = self.backend.active_osd().map(|(n, _)| n.id);
+        let active = active_id.is_some();
         let cur_placement = {
             let osd = &self.backend.settings.read().osd;
             (osd.position, osd.monitor_key.clone(), osd.margin_px)
@@ -638,6 +641,7 @@ impl RigmasterShell {
         // If placement (screen, 9-zone anchor, or edge margin) changed while open, recreate at new spot!
         if active && self.osd_window.is_some() && self.osd_last_placement.as_ref() != Some(&cur_placement) {
             if let Some(handle) = self.osd_window.take() {
+                crate::ui::osd_popup::clear_osd_hwnd();
                 let _ = handle.update(cx, |_, window, _| {
                     window.remove_window();
                 });
@@ -648,6 +652,7 @@ impl RigmasterShell {
             if self.osd_window.is_none() && !self.osd_opening {
                 self.osd_opening = true;
                 self.osd_last_placement = Some(cur_placement);
+                self.osd_last_id = active_id;
                 let backend = self.backend.clone();
                 let task = OsdPopupView::open_window(backend, cx);
                 cx.spawn(async move |this, cx| {
@@ -659,6 +664,7 @@ impl RigmasterShell {
                             if shell.backend.active_osd().is_some() {
                                 shell.osd_window = Some(handle);
                             } else {
+                                crate::ui::osd_popup::clear_osd_hwnd();
                                 let _ = handle.update(cx, |_, window, _| {
                                     window.remove_window();
                                 });
@@ -667,12 +673,18 @@ impl RigmasterShell {
                     });
                 })
                 .detach();
+            } else if self.osd_window.is_some() && self.osd_last_id != active_id {
+                // New notification arrived while OSD is open -> punch cleanly back to HWND_TOPMOST over borderless games
+                self.osd_last_id = active_id;
+                crate::ui::osd_popup::reassert_osd_topmost();
             }
         } else if let Some(handle) = self.osd_window.take() {
+            crate::ui::osd_popup::clear_osd_hwnd();
             let _ = handle.update(cx, |_, window, _| {
                 window.remove_window();
             });
             self.osd_last_placement = None;
+            self.osd_last_id = None;
         }
     }
 

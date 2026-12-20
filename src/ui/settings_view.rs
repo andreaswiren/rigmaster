@@ -1614,8 +1614,8 @@ pub fn render_settings(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                     )))
                     .child(div().flex_1().child(setting_toggle_row(
                         "set-bs-pause",
-                        "Auto-Pause on Sim Launch",
-                        "Hides Big Screen & pauses heavy polling (~0% CPU) unless Pitwall HUD is active",
+                        "Auto-Pause Compliance Checks on Sim Launch",
+                        "Pauses fixable compliance checks & heavy polling while racing — keeps live OSD popups (Fanatec FFB, Volume & Audio Devices) active",
                         sets.bigscreen_pause_on_game,
                         cx.listener(|this, _, _, cx| {
                             let mut s = this.backend.settings.write();

@@ -2,10 +2,13 @@ use crate::backend::nvidia_surround::DisplayInfo;
 use crate::backend::osd_watcher::OsdCategory;
 use crate::state::{AppBackend, OsdPosition, OsdSettings};
 use gpui_kit::*;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::Duration;
 
 const OSD_WIDTH: f32 = 384.0;
 const OSD_HEIGHT: f32 = 88.0;
+
+static OSD_HWND: AtomicIsize = AtomicIsize::new(0);
 
 #[derive(Clone, Debug)]
 pub struct ScreenChoice {
@@ -102,12 +105,19 @@ pub struct OsdPopupView {
 
 impl OsdPopupView {
     pub fn new(backend: AppBackend, cx: &mut Context<Self>) -> Self {
-        // 30fps refresh for smooth value updates & fade-out
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(Duration::from_millis(33)).await;
-            let ok = this.update(cx, |_, cx| cx.notify()).is_ok();
-            if !ok {
-                break;
+        // 30fps refresh for smooth value updates & fade-out + periodic topmost re-assert over borderless sims
+        cx.spawn(async move |this, cx| {
+            let mut ticks = 0u32;
+            loop {
+                cx.background_executor().timer(Duration::from_millis(33)).await;
+                ticks = ticks.wrapping_add(1);
+                if ticks % 9 == 0 {
+                    reassert_osd_topmost();
+                }
+                let ok = this.update(cx, |_, cx| cx.notify()).is_ok();
+                if !ok {
+                    break;
+                }
             }
         })
         .detach();
@@ -199,6 +209,48 @@ fn compute_osd_placement(
 }
 
 #[cfg(windows)]
+pub fn clear_osd_hwnd() {
+    OSD_HWND.store(0, Ordering::Relaxed);
+}
+
+#[cfg(not(windows))]
+pub fn clear_osd_hwnd() {}
+
+/// Re-asserts `HWND_TOPMOST` + `SWP_NOACTIVATE | SWP_SHOWWINDOW` on the active OSD popup window
+/// so every new Fanatec FFB, Volume, or Audio Device notification floats cleanly above borderless sims.
+#[cfg(windows)]
+pub fn reassert_osd_topmost() {
+    let raw = OSD_HWND.load(Ordering::Relaxed);
+    if raw == 0 {
+        return;
+    }
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HWND_TOPMOST, IsWindow, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+        SetWindowPos,
+    };
+    let hwnd = HWND(raw as *mut _);
+    unsafe {
+        if IsWindow(Some(hwnd)).as_bool() {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        } else {
+            OSD_HWND.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn reassert_osd_topmost() {}
+
+#[cfg(windows)]
 fn apply_osd_win32_clickthrough() {
     // Harden the OSD popup window with WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST
     // so it floats cleanly above borderless sims without ever stealing focus or intercepting mouse clicks.
@@ -208,15 +260,15 @@ fn apply_osd_win32_clickthrough() {
         use windows::Win32::UI::WindowsAndMessaging::{
             EnumWindows, GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
             HWND_TOPMOST, IsWindowVisible, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-            SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-            WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+            SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
         };
         use windows::core::BOOL;
 
         let main_hwnd = crate::backend::tray::main_hwnd();
         let my_pid = unsafe { GetCurrentProcessId() };
 
-        for _ in 0..8 {
+        for _ in 0..12 {
             std::thread::sleep(Duration::from_millis(20));
             struct Ctx {
                 pid: u32,
@@ -254,8 +306,13 @@ fn apply_osd_win32_clickthrough() {
                                     0,
                                     0,
                                     0,
-                                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                                    SWP_NOMOVE
+                                        | SWP_NOSIZE
+                                        | SWP_NOACTIVATE
+                                        | SWP_SHOWWINDOW
+                                        | SWP_FRAMECHANGED,
                                 );
+                                OSD_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
                                 ctx.patched = true;
                             }
                         }

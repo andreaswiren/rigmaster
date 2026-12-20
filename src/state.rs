@@ -545,14 +545,12 @@ impl AppBackend {
                 }
 
                 loop {
-                    // When a racing sim is running AND Pitwall HUD is closed, sleep gently to guarantee ~0% CPU/GPU impact
-                    if paused_flg.load(Ordering::Relaxed) && !hud_flg.load(Ordering::Relaxed) {
-                        std::thread::sleep(std::time::Duration::from_millis(250));
-                        continue;
-                    }
+                    let in_game_paused =
+                        paused_flg.load(Ordering::Relaxed) && !hud_flg.load(Ordering::Relaxed);
 
+                    // Heavy 30Hz WASAPI peak meter runs only when Pitwall HUD or desktop UI is active
                     #[cfg(windows)]
-                    {
+                    if !in_game_paused {
                         if let Some(req) = dev_req.write().take() {
                             meter.select_device(req);
                         }
@@ -560,7 +558,8 @@ impl AppBackend {
                         snap.write().audio_meter = audio;
                     }
 
-                    // Process any queued Fanatec slot switches, slot scans, or tuning parameter writes
+                    // ALWAYS monitor Fanatec tuning / FFB changes & writes even while in-game
+                    // so FFB / BRF / NDP / SEN / Setup OSD notifications appear live on track!
                     let pending_writes: Vec<FanatecWriteCmd> = {
                         let mut q = f_writes.write();
                         std::mem::take(&mut *q)
@@ -732,6 +731,23 @@ impl AppBackend {
                         if let Some(msg) = last_msg {
                             snap.write().last_toast = Some(msg);
                         }
+                    } else if in_game_paused {
+                        // Lightweight ~5Hz Fanatec HID tuning check while in-game (~0.0% CPU, live FFB OSD!)
+                        #[cfg(windows)]
+                        if let Some(slot) = fanatec_hid.read_active_slot() {
+                            cached_fanatec.apply_hid_slot(&slot, fanatec_hid.slots_cache.clone());
+                            fanatec_updated = true;
+                        } else if let Some(b) = &fanatec_bridge {
+                            if b.poll_tuning_into(&mut cached_fanatec) {
+                                fanatec_updated = true;
+                            }
+                        }
+                        #[cfg(not(windows))]
+                        if let Some(b) = &fanatec_bridge {
+                            if b.poll_tuning_into(&mut cached_fanatec) {
+                                fanatec_updated = true;
+                            }
+                        }
                     } else if tick % 60 == 0 {
                         if let Some(b) = &fanatec_bridge {
                             cached_fanatec = b.snapshot();
@@ -767,6 +783,16 @@ impl AppBackend {
                                 st.current = Some(notif);
                             }
                         }
+                    }
+
+                    if in_game_paused {
+                        // Keep snapshot's Fanatec tuning fresh without polling DirectInput8 axes at 30Hz
+                        if fanatec_updated {
+                            snap.write().hardware.fanatec = cached_fanatec.clone();
+                        }
+                        tick = tick.wrapping_add(1);
+                        std::thread::sleep(std::time::Duration::from_millis(180));
+                        continue;
                     }
 
                     let do_recal = *recal_flag.read();
@@ -815,15 +841,27 @@ impl AppBackend {
             });
         }
 
-        // Fast startup + 3s local polling thread (NO blocking network calls!)
+        // Compliance checks thread (Displays, Config Timeline, SimHub, Marvin, Companion Apps):
+        // Pauses cleanly during in-game sessions once initial scan is done, and resumes immediately on exit!
         {
             let snap = snapshot.clone();
             let sets = settings.clone();
-            let osd_st = osd_state.clone();
+            let paused_flg = game_paused_flag.clone();
             std::thread::spawn(move || {
                 let mut sys_mon = crate::backend::system_health::SystemHealthMonitor::new();
-                let mut prev_headset_online: Option<bool> = None;
+                let mut did_initial_scan = false;
+                let mut was_paused = false;
                 loop {
+                    let is_paused = paused_flg.load(Ordering::Relaxed);
+                    if did_initial_scan && is_paused {
+                        was_paused = true;
+                        std::thread::sleep(std::time::Duration::from_millis(600));
+                        continue;
+                    }
+                    if was_paused && !is_paused {
+                        was_paused = false;
+                    }
+
                     let disp_prof = sets.read().active_display_profile.clone();
                     let displays = crate::backend::nvidia_surround::build_compliance_report(disp_prof.as_deref());
                     snap.write().displays = displays;
@@ -837,9 +875,38 @@ impl AppBackend {
                     }
 
                     let marvin = crate::backend::marvin_ffb::load_marvin_snapshot();
+                    snap.write().marvin = marvin;
+
+                    let mut system = sys_mon.poll(false);
+                    {
+                        let mut w = snap.write();
+                        system.pings = w.system.pings.clone();
+                        w.system = system;
+                    }
+
+                    did_initial_scan = true;
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                }
+            });
+        }
+
+        // Always-on lightweight Audio / Headset / SteelSeries Sonar monitor (runs in-game for live OSD & auto-fallback!):
+        // Only pauses TCP server pings while in-game.
+        {
+            let snap = snapshot.clone();
+            let sets = settings.clone();
+            let osd_st = osd_state.clone();
+            let override_st = sonar_override_state.clone();
+            let paused_flg = game_paused_flag.clone();
+            std::thread::spawn(move || {
+                let mut sys_mon = crate::backend::system_health::SystemHealthMonitor::new();
+                let mut prev_sonar_routes: Vec<(String, String, bool)> = Vec::new();
+                let mut prev_headset_online: Option<bool> = None;
+                let mut tick: u64 = 0;
+                loop {
+                    let osd_cfg = sets.read().osd.clone();
                     let headset_batt = crate::backend::headset_battery::poll_headset_battery();
                     if headset_batt.detected {
-                        let osd_cfg = sets.read().osd.clone();
                         if osd_cfg.enabled && osd_cfg.show_audio_device {
                             if let Some(mut notif) =
                                 crate::backend::osd_watcher::diff_headset_connection(
@@ -858,35 +925,8 @@ impl AppBackend {
                         }
                         prev_headset_online = Some(headset_batt.headset_online);
                     }
-                    {
-                        let mut w = snap.write();
-                        w.marvin = marvin;
-                        w.headset_battery = headset_batt;
-                    }
+                    snap.write().headset_battery = headset_batt;
 
-                    let mut system = sys_mon.poll(false);
-                    {
-                        let mut w = snap.write();
-                        system.pings = w.system.pings.clone();
-                        w.system = system;
-                    }
-
-                    std::thread::sleep(std::time::Duration::from_secs(3));
-                }
-            });
-        }
-
-        // Separate network / local HTTP polling thread: SteelSeries Sonar routing, Auto Headset/Speaker Fallback & TCP pings
-        {
-            let snap = snapshot.clone();
-            let sets = settings.clone();
-            let osd_st = osd_state.clone();
-            let override_st = sonar_override_state.clone();
-            std::thread::spawn(move || {
-                let mut sys_mon = crate::backend::system_health::SystemHealthMonitor::new();
-                let mut prev_sonar_routes: Vec<(String, String, bool)> = Vec::new();
-                let mut tick: u64 = 0;
-                loop {
                     let mut sonar = crate::backend::audio_sonar::check_sonar_status();
 
                     // Smart Headset Priority ↔ Fallback Speaker Auto-Switch
@@ -998,7 +1038,7 @@ impl AppBackend {
                     }
                     snap.write().sonar = sonar;
 
-                    if tick % 3 == 0 {
+                    if tick % 3 == 0 && !paused_flg.load(Ordering::Relaxed) {
                         let ping_snap = sys_mon.poll(true);
                         snap.write().system.pings = ping_snap.pings;
                     }
