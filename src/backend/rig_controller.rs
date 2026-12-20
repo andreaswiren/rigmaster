@@ -7,6 +7,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_steer_reset_deg() -> f32 {
+    10.0
+}
+
+fn default_steer_repeat_ms() -> u64 {
+    420
+}
+
 /// What happens when pressing the bound Big Screen Toggle button while Big Screen is open & visible.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BigScreenMinimizeAction {
@@ -147,8 +155,17 @@ pub fn scan_pressed_vks() -> Vec<u32> {
 pub struct RigControllerConfig {
     pub enabled: bool,
     pub use_wheel_steer: bool,
-    pub steer_deadzone_deg: f32, // default 20°
-    pub steer_repeat_deg: f32,   // default 45°
+    pub steer_deadzone_deg: f32, // default 25° (flick trigger angle)
+    /// Center re-arm zone (±°): wheel must return inside this angle before flicking the same direction again
+    #[serde(default = "default_steer_reset_deg")]
+    pub steer_reset_deg: f32,
+    /// When false (default): Return-to-Center Single-Flick mode (must return to center before next flick; zero accidental repeats!)
+    /// When true: holding wheel past `steer_repeat_deg` auto-repeats every `steer_repeat_ms`
+    #[serde(default)]
+    pub steer_hold_repeat: bool,
+    pub steer_repeat_deg: f32, // default 55° (used only when steer_hold_repeat == true)
+    #[serde(default = "default_steer_repeat_ms")]
+    pub steer_repeat_ms: u64, // default 420ms (used only when steer_hold_repeat == true)
     pub use_throttle_launch: bool,
     pub throttle_threshold_pct: f32, // default 70%
     pub throttle_hold_ms: u64,       // default 1100ms
@@ -190,8 +207,11 @@ impl RigControllerConfig {
         Self {
             enabled: true,
             use_wheel_steer: true,
-            steer_deadzone_deg: 20.0,
-            steer_repeat_deg: 45.0,
+            steer_deadzone_deg: 25.0,
+            steer_reset_deg: 10.0,
+            steer_hold_repeat: false,
+            steer_repeat_deg: 55.0,
+            steer_repeat_ms: 420,
             use_throttle_launch: true,
             throttle_threshold_pct: 70.0,
             throttle_hold_ms: 1100,
@@ -360,13 +380,14 @@ impl RigControllerEngine {
                 }
             });
             let deg = hw.steer_deg - zero;
-            let deadzone = cfg.steer_deadzone_deg.clamp(10.0, 45.0);
-            let repeat_deg = cfg.steer_repeat_deg.max(deadzone + 12.0);
-            let reset_zone = (deadzone * 0.5).clamp(6.0, 12.0);
+            let deadzone = cfg.steer_deadzone_deg.clamp(8.0, 90.0);
+            let max_reset = (deadzone - 4.0).max(4.0);
+            let reset_zone = cfg.steer_reset_deg.clamp(4.0, max_reset);
+            let repeat_deg = cfg.steer_repeat_deg.max(deadzone + 15.0);
 
             // Once an off-center parked wheel is brought back near true 0°, snap anchor to 0°
             // AFTER computing `deg` so the turn back to center still registers as a clean step!
-            if zero != 0.0 && hw.steer_deg.abs() < 10.0 {
+            if zero != 0.0 && hw.steer_deg.abs() < reset_zone {
                 self.steer_zero_deg = Some(0.0);
             }
 
@@ -376,7 +397,7 @@ impl RigControllerEngine {
                 self.steer_last_repeat = None;
             } else if deg.abs() >= deadzone {
                 let dir_right = deg > 0.0;
-                // Re-arm immediately if the driver reversed across center in a single swift turn!
+                // Re-arm immediately if the driver turned cleanly across center to the opposite direction
                 if self.steer_last_dir.is_some() && self.steer_last_dir != Some(dir_right) {
                     self.steer_armed = true;
                     self.steer_last_repeat = None;
@@ -386,8 +407,8 @@ impl RigControllerEngine {
                     self.steer_last_dir = Some(dir_right);
                     self.steer_last_repeat = Some(now);
                     true
-                } else if deg.abs() >= repeat_deg {
-                    let interval = if deg.abs() >= 75.0 { 160 } else { 320 };
+                } else if cfg.steer_hold_repeat && deg.abs() >= repeat_deg {
+                    let interval = cfg.steer_repeat_ms.clamp(180, 1200) as u128;
                     if self
                         .steer_last_repeat
                         .map(|t| t.elapsed().as_millis() >= interval)
@@ -399,6 +420,7 @@ impl RigControllerEngine {
                         false
                     }
                 } else {
+                    // Return-to-Center Single-Flick mode: NEVER repeat while held!
                     false
                 };
                 if should_step {
@@ -1000,16 +1022,29 @@ mod tests {
         hw.steer_deg = -25.0;
         assert!(eng.update(&hw, &cfg, true).is_empty());
 
-        // 2. Turning right by +25° (to 0°) steps Right immediately (no 650ms pedal wait!)
+        // 2. Turning right by +27° (to +2°) steps Right immediately (no pedal wait!)
         hw.steer_deg = 2.0;
         assert_eq!(eng.update(&hw, &cfg, true), vec![RigNavAction::Right]);
 
-        // 3. Once near 0°, anchor snaps to 0°; turning left to -24° steps Left immediately
-        hw.steer_deg = -24.0;
+        // 3. Once near 0°, anchor snaps to 0°; turning left to -26° steps Left immediately
+        hw.steer_deg = -26.0;
         assert_eq!(eng.update(&hw, &cfg, true), vec![RigNavAction::Left]);
 
-        // 4. Swift reversal straight from -24° to +26° (skipping 0° deadzone!) still steps Right!
-        hw.steer_deg = 26.0;
+        // 4. Swift reversal straight from -26° to +28° (skipping 0° deadzone!) still steps Right!
+        hw.steer_deg = 28.0;
+        assert_eq!(eng.update(&hw, &cfg, true), vec![RigNavAction::Right]);
+
+        // 5. Return-to-Center Single-Flick (default steer_hold_repeat == false):
+        //    Holding or turning further (+60°, +95°) MUST NOT repeat until returned inside center zone!
+        hw.steer_deg = 60.0;
+        assert!(eng.update(&hw, &cfg, true).is_empty());
+        hw.steer_deg = 95.0;
+        assert!(eng.update(&hw, &cfg, true).is_empty());
+
+        // 6. Returning to center (+4° < steer_reset_deg 10°) re-arms -> next right flick fires cleanly!
+        hw.steer_deg = 4.0;
+        assert!(eng.update(&hw, &cfg, true).is_empty());
+        hw.steer_deg = 30.0;
         assert_eq!(eng.update(&hw, &cfg, true), vec![RigNavAction::Right]);
     }
 

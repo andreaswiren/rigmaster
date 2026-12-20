@@ -872,9 +872,22 @@ pub fn render_settings(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                     .flex()
                     .flex_wrap()
                     .gap(px(6.0))
-                    .child(rig_map_chip("DD2 Wheel Steer (±20°)", "Browse Sims L/R", rig.use_wheel_steer, "set-rm-steer", cx.listener(|this, _, _, cx| {
-                        let mut s = this.backend.settings.write(); s.rig_controller.use_wheel_steer = !s.rig_controller.use_wheel_steer; s.save(); cx.notify();
-                    })))
+                    .child(rig_map_chip(
+                        &format!("DD2 Wheel Steer (±{:.0}°)", rig.steer_deadzone_deg),
+                        if rig.steer_hold_repeat {
+                            "Browse Sims L/R (Hold Repeat)"
+                        } else {
+                            "Browse Sims L/R (Return-to-Center)"
+                        },
+                        rig.use_wheel_steer,
+                        "set-rm-steer",
+                        cx.listener(|this, _, _, cx| {
+                            let mut s = this.backend.settings.write();
+                            s.rig_controller.use_wheel_steer = !s.rig_controller.use_wheel_steer;
+                            s.save();
+                            cx.notify();
+                        }),
+                    ))
                     .child(rig_map_chip("V3 Throttle Hold (>70%)", "Launch Selected Sim", rig.use_throttle_launch, "set-rm-gas", cx.listener(|this, _, _, cx| {
                         let mut s = this.backend.settings.write(); s.rig_controller.use_throttle_launch = !s.rig_controller.use_throttle_launch; s.save(); cx.notify();
                     })))
@@ -894,6 +907,311 @@ pub fn render_settings(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                         let mut s = this.backend.settings.write(); s.rig_controller.enabled = !s.rig_controller.enabled; s.save(); cx.notify();
                     }))),
             )
+            // Steering Wheel Flick Sensitivity & Return-to-Center Fine-Tuning Panel
+            .child({
+                let live_deg = snap.hardware.steer_deg;
+                let trig_deg = rig.steer_deadzone_deg.clamp(8.0, 90.0);
+                let reset_deg = rig.steer_reset_deg.clamp(4.0, (trig_deg - 4.0).max(4.0));
+                let in_center = live_deg.abs() < reset_deg;
+                let past_trig = live_deg.abs() >= trig_deg;
+
+                let mut trig_presets = div().flex().flex_wrap().items_center().gap(px(4.0));
+                for &ang in &[15.0f32, 20.0, 25.0, 35.0, 45.0, 60.0] {
+                    let on = (trig_deg - ang).abs() < 0.6;
+                    trig_presets = trig_presets.child(
+                        pill_btn(
+                            SharedString::from(format!("set-steer-trig-{}", ang as u32)),
+                            format!("±{}°", ang as u32),
+                            on,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let mut s = this.backend.settings.write();
+                            s.rig_controller.steer_deadzone_deg = ang;
+                            if s.rig_controller.steer_reset_deg > ang - 4.0 {
+                                s.rig_controller.steer_reset_deg = (ang - 4.0).max(4.0);
+                            }
+                            s.save();
+                            cx.notify();
+                        })),
+                    );
+                }
+
+                let mut reset_presets = div().flex().flex_wrap().items_center().gap(px(4.0));
+                for &ang in &[6.0f32, 10.0, 15.0, 20.0] {
+                    let on = (reset_deg - ang).abs() < 0.6;
+                    reset_presets = reset_presets.child(
+                        pill_btn(
+                            SharedString::from(format!("set-steer-rst-{}", ang as u32)),
+                            format!("±{}°", ang as u32),
+                            on,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let mut s = this.backend.settings.write();
+                            let max_r = (s.rig_controller.steer_deadzone_deg - 4.0).max(4.0);
+                            s.rig_controller.steer_reset_deg = ang.min(max_r);
+                            s.save();
+                            cx.notify();
+                        })),
+                    );
+                }
+
+                let mut rep_spd_pills = div().flex().flex_wrap().items_center().gap(px(4.0));
+                for &(ms, lbl) in &[(300u64, "Fast (300ms)"), (420, "Medium (420ms)"), (650, "Slow (650ms)")] {
+                    let on = rig.steer_repeat_ms == ms;
+                    rep_spd_pills = rep_spd_pills.child(
+                        pill_btn(SharedString::from(format!("set-steer-repms-{ms}")), lbl, on)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let mut s = this.backend.settings.write();
+                                s.rig_controller.steer_repeat_ms = ms;
+                                s.save();
+                                cx.notify();
+                            })),
+                    );
+                }
+
+                div()
+                    .p(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(T::elevated())
+                    .border_1()
+                    .border_color(T::border_strong())
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(T::text())
+                                            .child("Steering Wheel Flick Sensitivity & Return-to-Center Tuning"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(T::muted())
+                                            .child("Fine-tune how far you turn the wheel to flick Left/Right in Big Screen, and require returning to center before the next flick."),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px(px(9.0))
+                                    .py(px(3.5))
+                                    .rounded(px(999.0))
+                                    .bg(if past_trig {
+                                        T::accent_bg()
+                                    } else if in_center {
+                                        T::ok_bg()
+                                    } else {
+                                        T::surface()
+                                    })
+                                    .border_1()
+                                    .border_color(if past_trig {
+                                        T::accent()
+                                    } else if in_center {
+                                        T::ok()
+                                    } else {
+                                        T::border()
+                                    })
+                                    .font_family("Consolas")
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(if past_trig {
+                                        T::accent()
+                                    } else if in_center {
+                                        T::ok()
+                                    } else {
+                                        T::text_sec()
+                                    })
+                                    .child(format!(
+                                        "Live: {:+.1}° · {}",
+                                        live_deg,
+                                        if past_trig {
+                                            "FLICK TRIGGERED"
+                                        } else if in_center {
+                                            "CENTER (ARMED)"
+                                        } else {
+                                            "TRANSITION"
+                                        }
+                                    )),
+                            ),
+                    )
+                    // Flick Repeat Mode Row
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(T::text_sec())
+                                    .child("Wheel Flick Behavior:"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(5.0))
+                                    .child(
+                                        pill_btn(
+                                            "set-steer-mode-single",
+                                            "● Return-to-Center (Single Flick — Recommended)",
+                                            !rig.steer_hold_repeat,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let mut s = this.backend.settings.write();
+                                            s.rig_controller.steer_hold_repeat = false;
+                                            s.save();
+                                            this.backend.set_toast(
+                                                "Wheel flick set to Return-to-Center (single flick per turn) ✓",
+                                            );
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(
+                                        pill_btn(
+                                            "set-steer-mode-repeat",
+                                            "Hold-to-Repeat",
+                                            rig.steer_hold_repeat,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let mut s = this.backend.settings.write();
+                                            s.rig_controller.steer_hold_repeat = true;
+                                            s.save();
+                                            cx.notify();
+                                        })),
+                                    ),
+                            ),
+                    )
+                    // Trigger Angle Row
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(T::text_sec())
+                                            .child(format!("Flick Trigger Angle: ±{:.0}°", trig_deg)),
+                                    )
+                                    .child(pill_btn("set-steer-trig-dec", "−5°", false).on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            let mut s = this.backend.settings.write();
+                                            let next = (s.rig_controller.steer_deadzone_deg - 5.0)
+                                                .clamp(10.0, 90.0);
+                                            s.rig_controller.steer_deadzone_deg = next;
+                                            if s.rig_controller.steer_reset_deg > next - 4.0 {
+                                                s.rig_controller.steer_reset_deg =
+                                                    (next - 4.0).max(4.0);
+                                            }
+                                            s.save();
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(pill_btn("set-steer-trig-inc", "+5°", false).on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            let mut s = this.backend.settings.write();
+                                            s.rig_controller.steer_deadzone_deg =
+                                                (s.rig_controller.steer_deadzone_deg + 5.0)
+                                                    .clamp(10.0, 90.0);
+                                            s.save();
+                                            cx.notify();
+                                        }),
+                                    )),
+                            )
+                            .child(trig_presets),
+                    )
+                    // Center Re-Arm Zone Row
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(T::text_sec())
+                                            .child(format!("Center Re-Arm Zone: ±{:.0}°", reset_deg)),
+                                    )
+                                    .child(pill_btn("set-steer-rst-dec", "−2°", false).on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            let mut s = this.backend.settings.write();
+                                            s.rig_controller.steer_reset_deg =
+                                                (s.rig_controller.steer_reset_deg - 2.0)
+                                                    .clamp(4.0, 40.0);
+                                            s.save();
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(pill_btn("set-steer-rst-inc", "+2°", false).on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            let mut s = this.backend.settings.write();
+                                            let max_r =
+                                                (s.rig_controller.steer_deadzone_deg - 4.0).max(4.0);
+                                            s.rig_controller.steer_reset_deg =
+                                                (s.rig_controller.steer_reset_deg + 2.0)
+                                                    .clamp(4.0, max_r);
+                                            s.save();
+                                            cx.notify();
+                                        }),
+                                    )),
+                            )
+                            .child(reset_presets),
+                    )
+                    .when(rig.steer_hold_repeat, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(T::text_sec())
+                                        .child(format!(
+                                            "Hold-Repeat Speed (past ±{:.0}°):",
+                                            rig.steer_repeat_deg.max(trig_deg + 15.0)
+                                        )),
+                                )
+                                .child(rep_spd_pills),
+                        )
+                    })
+            })
             // Global Big Screen Open / Minimize Button & Hotkey Binding Panel
             .child({
                 let learn_hid = shell.bs_toggle_watcher.is_learning_hid();

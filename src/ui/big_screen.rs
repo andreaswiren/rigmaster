@@ -1384,7 +1384,11 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
         .font_family("Consolas")
         .text_size(px(10.5))
         .text_color(T::text_sec())
-        .child("◄► STEER / FUNKYSWITCH / ARROWS: Select Sim   ·   GAS (>70%) / ENTER: Launch   ·   BRAKE / ESC: Back")
+        .child(format!(
+            "◄► STEER (±{:.0}°{}) / FUNKYSWITCH / ARROWS: Select Sim   ·   GAS (>70%) / ENTER: Launch   ·   BRAKE / ESC: Back",
+            sets.rig_controller.steer_deadzone_deg,
+            if sets.rig_controller.steer_hold_repeat { " Repeat" } else { " Center-Flick" }
+        ))
         .child(format!(
             "HBP HANDBRAKE: Pitwall Fixes   ·   SGP ▲▼: Row   ·   PADDLES: DD2 Slot   ·   CLUTCH: HUD{toggle_hint}"
         ));
