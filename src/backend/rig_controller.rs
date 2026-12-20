@@ -267,6 +267,11 @@ pub struct RigControllerEngine {
     handbrake_latched: bool,
     last_shifter_gear: String,
     last_pov: Option<u32>,
+    pov_last_repeat: Option<Instant>,
+    last_stick_dir: Option<u8>, // 0=Up, 1=Right, 2=Down, 3=Left
+    stick_last_repeat: Option<Instant>,
+    last_kb_arrows: [bool; 6], // Left, Right, Up, Down, Enter, Esc
+    kb_last_repeat: Option<Instant>,
     last_buttons: Vec<u32>,
     neutral_since: Option<Instant>,
     armed: bool,
@@ -287,6 +292,11 @@ impl RigControllerEngine {
             handbrake_latched: false,
             last_shifter_gear: "N".into(),
             last_pov: None,
+            pov_last_repeat: None,
+            last_stick_dir: None,
+            stick_last_repeat: None,
+            last_kb_arrows: [false; 6],
+            kb_last_repeat: None,
             last_buttons: Vec::new(),
             neutral_since: None,
             armed: false,
@@ -306,6 +316,12 @@ impl RigControllerEngine {
         self.steer_last_dir = None;
         self.steer_zero_deg = None;
         self.steer_last_repeat = None;
+        self.last_pov = None;
+        self.pov_last_repeat = None;
+        self.last_stick_dir = None;
+        self.stick_last_repeat = None;
+        self.last_kb_arrows = [false; 6];
+        self.kb_last_repeat = None;
         self.neutral_since = None;
         self.throttle_hold_start = None;
         self.throttle_fired = false;
@@ -400,6 +416,162 @@ impl RigControllerEngine {
             }
         }
 
+        // 1B. Fanatec FunkySwitch / D-Pad POV Hat 4-Way Navigation (with diagonal tolerance & repeat;
+        //     always active immediately so foot-on-pedal never blocks directional switch browsing!)
+        if cfg.use_pov_navigation {
+            // Also check any joystick POV hat if wheelbase POV wasn't populated
+            let active_pov = hw
+                .wheel_pov_deg
+                .or_else(|| hw.joysticks.iter().find_map(|j| j.pov_deg));
+            if let Some(p) = active_pov {
+                let quadrant = match p {
+                    316..=359 | 0..=44 => Some(0u8), // Up
+                    45..=135 => Some(1u8),           // Right
+                    136..=224 => Some(2u8),          // Down
+                    225..=315 => Some(3u8),          // Left
+                    _ => None,
+                };
+                let prev_q = self.last_pov.and_then(|lp| match lp {
+                    316..=359 | 0..=44 => Some(0u8),
+                    45..=135 => Some(1u8),
+                    136..=224 => Some(2u8),
+                    225..=315 => Some(3u8),
+                    _ => None,
+                });
+                let fire_pov = if quadrant != prev_q {
+                    self.pov_last_repeat = Some(now);
+                    true
+                } else if self
+                    .pov_last_repeat
+                    .map(|t| t.elapsed().as_millis() >= 260)
+                    .unwrap_or(false)
+                {
+                    self.pov_last_repeat = Some(now);
+                    true
+                } else {
+                    false
+                };
+                if fire_pov {
+                    match quadrant {
+                        Some(0) => {
+                            actions.push(RigNavAction::RowUp);
+                            self.visual.last_input_hint = Some("FunkySwitch ▲".into());
+                        }
+                        Some(1) => {
+                            actions.push(RigNavAction::Right);
+                            self.visual.last_input_hint = Some("FunkySwitch ►".into());
+                        }
+                        Some(2) => {
+                            actions.push(RigNavAction::RowDown);
+                            self.visual.last_input_hint = Some("FunkySwitch ▼".into());
+                        }
+                        Some(3) => {
+                            actions.push(RigNavAction::Left);
+                            self.visual.last_input_hint = Some("◄ FunkySwitch".into());
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                self.pov_last_repeat = None;
+            }
+            self.last_pov = active_pov;
+
+            // 1C. Fanatec Wheel Analog Thumbstick 4-Way Navigation (when Rigmaster mouse emul isn't active)
+            if !hw.mouse_emul_active {
+                let sx = hw.wheel_stick_x;
+                let sy = hw.wheel_stick_y;
+                let stick_dir = if sx.abs() > 0.56 || sy.abs() > 0.56 {
+                    if sx.abs() >= sy.abs() {
+                        Some(if sx > 0.0 { 1u8 } else { 3u8 })
+                    } else {
+                        Some(if sy < 0.0 { 0u8 } else { 2u8 })
+                    }
+                } else if sx.abs() < 0.25 && sy.abs() < 0.25 {
+                    None
+                } else {
+                    self.last_stick_dir
+                };
+                if let Some(sd) = stick_dir {
+                    let fire_stick = if Some(sd) != self.last_stick_dir {
+                        self.stick_last_repeat = Some(now);
+                        true
+                    } else if self
+                        .stick_last_repeat
+                        .map(|t| t.elapsed().as_millis() >= 280)
+                        .unwrap_or(false)
+                    {
+                        self.stick_last_repeat = Some(now);
+                        true
+                    } else {
+                        false
+                    };
+                    if fire_stick {
+                        match sd {
+                            0 => {
+                                actions.push(RigNavAction::RowUp);
+                                self.visual.last_input_hint = Some("Wheel Stick ▲".into());
+                            }
+                            1 => {
+                                actions.push(RigNavAction::Right);
+                                self.visual.last_input_hint = Some("Wheel Stick ►".into());
+                            }
+                            2 => {
+                                actions.push(RigNavAction::RowDown);
+                                self.visual.last_input_hint = Some("Wheel Stick ▼".into());
+                            }
+                            3 => {
+                                actions.push(RigNavAction::Left);
+                                self.visual.last_input_hint = Some("◄ Wheel Stick".into());
+                            }
+                            _ => {}
+                        }
+                    }
+                } else {
+                    self.stick_last_repeat = None;
+                }
+                self.last_stick_dir = stick_dir;
+            }
+        }
+
+        // 1D. Keyboard Direction Arrows (← → ↑ ↓) + Enter (Launch) + Esc (Back)
+        //     Works immediately whenever Big Screen is visibly open!
+        {
+            const KEYS: [(u32, RigNavAction, &str, bool); 6] = [
+                (0x25, RigNavAction::Left, "◄ Key Left", true),
+                (0x27, RigNavAction::Right, "Key Right ►", true),
+                (0x26, RigNavAction::RowUp, "▲ Key Up", false),
+                (0x28, RigNavAction::RowDown, "▼ Key Down", false),
+                (0x0D, RigNavAction::Confirm, "Enter · Launch", false),
+                (0x1B, RigNavAction::BackOrCancel, "Esc · Back", false),
+            ];
+            let mut any_lr_held = false;
+            for (i, &(vk, act, hint, allow_repeat)) in KEYS.iter().enumerate() {
+                let down = is_vk_down(vk);
+                if down && allow_repeat {
+                    any_lr_held = true;
+                }
+                let rising = down && !self.last_kb_arrows[i];
+                let repeating = down
+                    && allow_repeat
+                    && self
+                        .kb_last_repeat
+                        .map(|t| t.elapsed().as_millis() >= 240)
+                        .unwrap_or(false);
+                if rising || repeating {
+                    actions.push(act);
+                    self.visual.last_input_hint = Some(hint.into());
+                    if allow_repeat {
+                        self.kb_last_repeat = Some(now);
+                    }
+                }
+                self.last_kb_arrows[i] = down;
+            }
+            if !any_lr_held {
+                self.kb_last_repeat = None;
+            }
+        }
+
         // 2. Neutral-Pedal Safety Gate (protects pedal-triggered launch/brake/handbrake actions)
         if !self.armed {
             let pedals_neutral = hw.throttle_pct < 12.0 && hw.brake_pct < 12.0 && hb_pct < 15.0;
@@ -414,7 +586,6 @@ impl RigControllerEngine {
                 self.visual.waiting_neutral_pedals = true;
             }
             self.last_buttons = hw.wheel_buttons.clone();
-            self.last_pov = hw.wheel_pov_deg;
             self.last_shifter_gear = hw.moza_shifter_gear.clone();
             return actions;
         }
@@ -500,21 +671,7 @@ impl RigControllerEngine {
             self.last_shifter_gear = hw.moza_shifter_gear.clone();
         }
 
-        // 8. FunkySwitch / POV Hat 4-Way Navigation
-        if cfg.use_pov_navigation && hw.wheel_pov_deg != self.last_pov {
-            if let Some(p) = hw.wheel_pov_deg {
-                match p {
-                    0 => actions.push(RigNavAction::RowUp),
-                    90 => actions.push(RigNavAction::Right),
-                    180 => actions.push(RigNavAction::RowDown),
-                    270 => actions.push(RigNavAction::Left),
-                    _ => {}
-                }
-            }
-            self.last_pov = hw.wheel_pov_deg;
-        }
-
-        // 9. Wheel Button Rising-Edge Triggers (Paddles, Confirm, Fix All)
+        // 8. Wheel Button Rising-Edge Triggers (Paddles, Confirm, Fix All)
         for &btn in &hw.wheel_buttons {
             if !self.last_buttons.contains(&btn) {
                 if btn == cfg.paddle_left_btn {
@@ -854,5 +1011,36 @@ mod tests {
         // 4. Swift reversal straight from -24° to +26° (skipping 0° deadzone!) still steps Right!
         hw.steer_deg = 26.0;
         assert_eq!(eng.update(&hw, &cfg, true), vec![RigNavAction::Right]);
+    }
+
+    #[test]
+    fn test_funkyswitch_pov_and_thumbstick_immediate_navigation() {
+        let mut eng = RigControllerEngine::new();
+        let cfg = RigControllerConfig::recommended();
+        let mut hw = HardwareTelemetrySnapshot::default();
+
+        // POV Hat Right (90°) and Diagonal Left (315°) fire immediately (even before pedal gate!)
+        hw.wheel_pov_deg = Some(90);
+        assert_eq!(eng.update(&hw, &cfg, true), vec![RigNavAction::Right]);
+
+        hw.wheel_pov_deg = None;
+        assert!(eng.update(&hw, &cfg, true).is_empty());
+
+        hw.wheel_pov_deg = Some(315); // slightly diagonal left push on PBME FunkySwitch
+        assert_eq!(eng.update(&hw, &cfg, true), vec![RigNavAction::Left]);
+
+        hw.wheel_pov_deg = Some(180);
+        assert_eq!(eng.update(&hw, &cfg, true), vec![RigNavAction::RowDown]);
+
+        hw.wheel_pov_deg = None;
+        let _ = eng.update(&hw, &cfg, true);
+
+        // Wheel analog thumbstick Left/Right also navigates immediately
+        hw.wheel_stick_x = 0.85;
+        assert_eq!(eng.update(&hw, &cfg, true), vec![RigNavAction::Right]);
+        hw.wheel_stick_x = 0.0;
+        assert!(eng.update(&hw, &cfg, true).is_empty());
+        hw.wheel_stick_x = -0.85;
+        assert_eq!(eng.update(&hw, &cfg, true), vec![RigNavAction::Left]);
     }
 }

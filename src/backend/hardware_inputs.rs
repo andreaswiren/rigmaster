@@ -888,12 +888,14 @@ impl DirectInput8Manager {
                     }
                 }
 
-                let pov0 = st.rgdwPOV[0];
-                let pov_deg = if (pov0 & 0xFFFF) == 0xFFFF || pov0 >= 36000 {
-                    None
-                } else {
-                    Some((pov0 / 100) % 360)
-                };
+                // Scan all 4 DirectInput POV hats (Fanatec PBME / Universal Hub can map FunkySwitch to POV0 or POV1)
+                let mut pov_deg = None;
+                for &pov_raw in &st.rgdwPOV {
+                    if (pov_raw & 0xFFFF) != 0xFFFF && pov_raw < 36000 {
+                        pov_deg = Some((pov_raw / 100) % 360);
+                        break;
+                    }
+                }
 
                 out.push(DetectedJoystick {
                     id: entry.id,
@@ -1075,13 +1077,35 @@ impl LiveHardwarePoller {
             };
             snap.steer_max_half_deg = half_deg;
             snap.steer_deg = (wj.x - 0.5) * 2.0 * half_deg;
-            snap.wheel_num_buttons = wj.num_buttons.max(32);
-            snap.wheel_buttons = wj.active_buttons.clone();
-            for &b in &wj.active_buttons {
+            snap.wheel_num_buttons = joysticks
+                .iter()
+                .filter(|j| is_wheelbase_dev(j))
+                .map(|j| j.num_buttons)
+                .max()
+                .unwrap_or(wj.num_buttons)
+                .max(32);
+
+            // Merge buttons and POV hat across ALL HID collections of the wheelbase!
+            // Fanatec DD2 + PBME exposes 2 DirectInput collections where FunkySwitch POV or
+            // upper buttons can arrive on the secondary collection while steering is on the primary.
+            let mut merged_btns = wj.active_buttons.clone();
+            let mut merged_pov = wj.pov_deg;
+            for other in joysticks.iter().filter(|j| is_wheelbase_dev(j) && j.id != wj.id) {
+                for &b in &other.active_buttons {
+                    if !merged_btns.contains(&b) {
+                        merged_btns.push(b);
+                    }
+                }
+                if merged_pov.is_none() && other.pov_deg.is_some() {
+                    merged_pov = other.pov_deg;
+                }
+            }
+            snap.wheel_buttons = merged_btns;
+            for &b in &snap.wheel_buttons {
                 self.tested_wheel_buttons.insert(b);
             }
             snap.wheel_tested_buttons = self.tested_wheel_buttons.iter().copied().collect();
-            snap.wheel_pov_deg = wj.pov_deg;
+            snap.wheel_pov_deg = merged_pov;
 
             // Analog stick (Rx/Ry) normalized -1.0..+1.0 around learned rest position.
             // Fanatec DirectInput8 `Rx` decreases when pushing right, so `invert_x` defaults to `true`.
