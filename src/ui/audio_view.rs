@@ -94,7 +94,11 @@ pub fn render_audio(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) ->
             })
         });
 
-    let shaker_id = active_shaker_dev.map(|d| d.id.clone());
+    let shaker_id = active_shaker_dev
+        .map(|d| d.id.clone())
+        .or_else(|| simhub.shaker_health.resolved_device_id.clone())
+        .or_else(|| simhub.shaker_device_id.clone());
+    let shaker_hint = simhub.shaker_device_name.clone();
     let shaker_name = active_shaker_dev
         .map(|d| format!("{} ({}ch)", d.name, d.channel_count))
         .or_else(|| simhub.shaker_device_name.clone())
@@ -105,6 +109,10 @@ pub fn render_audio(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) ->
     let sh_l = shaker_id.clone();
     let sh_r = shaker_id.clone();
     let sh_rumble = shaker_id.clone();
+    let sh_hint_all = shaker_hint.clone();
+    let sh_hint_l = shaker_hint.clone();
+    let sh_hint_r = shaker_hint.clone();
+    let sh_hint_rum = shaker_hint;
     let sh_nm1 = shaker_name.clone();
     let sh_nm2 = shaker_name.clone();
     let sh_nm3 = shaker_name.clone();
@@ -391,18 +399,22 @@ pub fn render_audio(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) ->
                                                     let g = sh_cfg_l.effective_channel_gain(0);
                                                     (g, format!("SimHub {:.0}%", g * 100.0))
                                                 };
-                                                let _ = audio_sonar::play_wasapi_signal(
+                                                let res = audio_sonar::play_wasapi_signal_gains_ex(
                                                     id.clone(),
-                                                    Some(0),
+                                                    sh_hint_l.clone(),
+                                                    Some(vec![gain, 0.0]),
                                                     active_freq,
                                                     1500,
                                                     true,
                                                     gain,
                                                 );
-                                                this.backend.set_toast(format!(
-                                                    "Left kerb {:.0}Hz @ {mode_tag} → {sh_nm2}",
-                                                    active_freq
-                                                ));
+                                                this.backend.set_toast(match res {
+                                                    Ok(()) => format!(
+                                                        "Left kerb {:.0}Hz @ {mode_tag} → {sh_nm2}",
+                                                        active_freq
+                                                    ),
+                                                    Err(e) => format!("Shaker test failed: {e}"),
+                                                });
                                                 cx.notify();
                                             }),
                                         ),
@@ -425,18 +437,22 @@ pub fn render_audio(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) ->
                                                     let g = sh_cfg_r.effective_channel_gain(1);
                                                     (g, format!("SimHub {:.0}%", g * 100.0))
                                                 };
-                                                let _ = audio_sonar::play_wasapi_signal(
+                                                let res = audio_sonar::play_wasapi_signal_gains_ex(
                                                     id.clone(),
-                                                    Some(1),
+                                                    sh_hint_r.clone(),
+                                                    Some(vec![0.0, gain]),
                                                     active_freq,
                                                     1500,
                                                     true,
                                                     gain,
                                                 );
-                                                this.backend.set_toast(format!(
-                                                    "Right kerb {:.0}Hz @ {mode_tag} → {sh_nm3}",
-                                                    active_freq
-                                                ));
+                                                this.backend.set_toast(match res {
+                                                    Ok(()) => format!(
+                                                        "Right kerb {:.0}Hz @ {mode_tag} → {sh_nm3}",
+                                                        active_freq
+                                                    ),
+                                                    Err(e) => format!("Shaker test failed: {e}"),
+                                                });
                                                 cx.notify();
                                             }),
                                         ),
@@ -451,33 +467,41 @@ pub fn render_audio(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) ->
                                                 };
                                                 if direct_mode {
                                                     let g = direct_pct as f32 / 100.0;
-                                                    let _ = audio_sonar::play_wasapi_signal(
+                                                    let res = audio_sonar::play_wasapi_signal_gains_ex(
                                                         id.clone(),
+                                                        sh_hint_rum.clone(),
                                                         None,
                                                         40.0,
                                                         1800,
                                                         false,
                                                         g,
                                                     );
-                                                    this.backend.set_toast(format!(
-                                                        "40Hz rumble @ Direct {direct_pct}% → {sh_nm4}"
-                                                    ));
+                                                    this.backend.set_toast(match res {
+                                                        Ok(()) => format!(
+                                                            "40Hz rumble @ Direct {direct_pct}% → {sh_nm4}"
+                                                        ),
+                                                        Err(e) => format!("Shaker test failed: {e}"),
+                                                    });
                                                 } else if sh_cfg_rum.is_muted {
                                                     this.backend.set_toast("SimHub ShakeIt is MUTED — unmute in SimHub or use Direct Device");
                                                 } else {
                                                     let gains = sh_cfg_rum.all_channel_gains();
-                                                    let _ = audio_sonar::play_wasapi_signal_gains(
+                                                    let res = audio_sonar::play_wasapi_signal_gains_ex(
                                                         id.clone(),
+                                                        sh_hint_rum.clone(),
                                                         Some(gains),
                                                         40.0,
                                                         1800,
                                                         false,
                                                         sh_cfg_rum.summary_effective_pct() / 100.0,
                                                     );
-                                                    this.backend.set_toast(format!(
-                                                        "40Hz rumble @ SimHub {:.0}% → {sh_nm4}",
-                                                        sh_cfg_rum.summary_effective_pct()
-                                                    ));
+                                                    this.backend.set_toast(match res {
+                                                        Ok(()) => format!(
+                                                            "40Hz rumble @ SimHub {:.0}% → {sh_nm4}",
+                                                            sh_cfg_rum.summary_effective_pct()
+                                                        ),
+                                                        Err(e) => format!("Shaker test failed: {e}"),
+                                                    });
                                                 }
                                                 cx.notify();
                                             }),
@@ -505,35 +529,43 @@ pub fn render_audio(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) ->
                                     };
                                     if direct_mode {
                                         let g = direct_pct as f32 / 100.0;
-                                        let _ = audio_sonar::play_wasapi_signal(
+                                        let res = audio_sonar::play_wasapi_signal_gains_ex(
                                             id.clone(),
+                                            sh_hint_all.clone(),
                                             None,
                                             42.0,
                                             1600,
                                             true,
                                             g,
                                         );
-                                        this.backend.set_toast(format!(
-                                            "Direct kerb 42Hz @ {direct_pct}% → {sh_nm1}"
-                                        ));
+                                        this.backend.set_toast(match res {
+                                            Ok(()) => format!(
+                                                "Direct kerb 42Hz @ {direct_pct}% → {sh_nm1}"
+                                            ),
+                                            Err(e) => format!("Shaker test failed: {e}"),
+                                        });
                                     } else if sh_cfg_all.is_muted {
                                         this.backend.set_toast("SimHub ShakeIt is MUTED — unmute in SimHub or switch to Direct Device");
                                     } else {
                                         let gains = sh_cfg_all.all_channel_gains();
-                                        let _ = audio_sonar::play_wasapi_signal_gains(
+                                        let res = audio_sonar::play_wasapi_signal_gains_ex(
                                             id.clone(),
+                                            sh_hint_all.clone(),
                                             Some(gains),
                                             simhub_freq,
                                             1600,
                                             true,
                                             sh_cfg_all.summary_effective_pct() / 100.0,
                                         );
-                                        this.backend.set_toast(format!(
-                                            "SimHub kerb {:.0}Hz @ {:.0}% (Global {:.0}% × Ch) → {sh_nm1}",
-                                            simhub_freq,
-                                            sh_cfg_all.summary_effective_pct(),
-                                            sh_cfg_all.global_gain_pct
-                                        ));
+                                        this.backend.set_toast(match res {
+                                            Ok(()) => format!(
+                                                "SimHub kerb {:.0}Hz @ {:.0}% (Global {:.0}% × Ch) → {sh_nm1}",
+                                                simhub_freq,
+                                                sh_cfg_all.summary_effective_pct(),
+                                                sh_cfg_all.global_gain_pct
+                                            ),
+                                            Err(e) => format!("Shaker test failed: {e}"),
+                                        });
                                     }
                                     cx.notify();
                                 })),

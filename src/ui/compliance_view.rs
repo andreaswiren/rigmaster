@@ -215,9 +215,13 @@ pub fn render_compliance(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
             .shaker_device_name
             .clone()
             .unwrap_or_else(|| "No Shaker Device Configured".into());
-        let dev_id_opt = simhub.shaker_device_id.clone();
+        let dev_id_opt = sh_health
+            .resolved_device_id
+            .clone()
+            .or_else(|| simhub.shaker_device_id.clone());
         let dev_id_test = dev_id_opt.clone();
         let dev_id_unmute = dev_id_opt.clone();
+        let dev_name_hint = simhub.shaker_device_name.clone();
         let test_gains = sh_cfg.all_channel_gains();
         let test_freq = sh_cfg.kerb_freq_hz;
         let test_eff_pct = sh_cfg.summary_effective_pct();
@@ -370,13 +374,15 @@ pub fn render_compliance(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
                         .child(
                             pill_btn("sh-shaker-test", "⚡ Test Shaker Pulse", sh_health.functional)
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(id) = &dev_id_test {
-                                        let fallback = (test_eff_pct / 100.0).clamp(0.10, 0.45);
-                                        match audio_sonar::play_wasapi_signal_gains(
-                                            id.clone(),
+                                    let target_id = dev_id_test.clone().unwrap_or_default();
+                                    if !target_id.is_empty() || dev_name_hint.is_some() {
+                                        let fallback = (test_eff_pct / 100.0).clamp(0.15, 0.55);
+                                        match audio_sonar::play_wasapi_signal_gains_ex(
+                                            target_id,
+                                            dev_name_hint.clone(),
                                             Some(test_gains.clone()),
                                             test_freq,
-                                            900,
+                                            1100,
                                             true,
                                             fallback,
                                         ) {
@@ -384,7 +390,7 @@ pub fn render_compliance(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
                                                 "Sent {:.0} Hz kerb test pulse to {} (SimHub level ~{:.0}%) ✓",
                                                 test_freq, test_dev_name, test_eff_pct
                                             )),
-                                            Err(e) => this.backend.set_toast(e),
+                                            Err(e) => this.backend.set_toast(format!("Shaker test failed: {e}")),
                                         }
                                     } else {
                                         this.backend.set_toast("No SimHub bass shaker device configured");

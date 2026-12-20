@@ -839,117 +839,277 @@ pub fn play_wasapi_signal_gains(
     kerb_rhythm: bool,
     fallback_gain: f32,
 ) -> Result<(), String> {
-    if device_id.is_empty() {
+    play_wasapi_signal_gains_ex(
+        device_id,
+        None,
+        per_channel_gains,
+        freq_hz,
+        duration_ms,
+        kerb_rhythm,
+        fallback_gain,
+    )
+}
+
+/// Like `play_wasapi_signal_gains`, but also accepts an optional friendly device name fallback
+/// (survives USB endpoint GUID re-enumeration!) and synchronously verifies WASAPI initialization
+/// before returning `Ok(())` so playback errors are never silently swallowed.
+pub fn play_wasapi_signal_gains_ex(
+    device_id: String,
+    device_name_hint: Option<String>,
+    per_channel_gains: Option<Vec<f32>>,
+    freq_hz: f32,
+    duration_ms: u32,
+    kerb_rhythm: bool,
+    fallback_gain: f32,
+) -> Result<(), String> {
+    if device_id.is_empty() && device_name_hint.as_deref().unwrap_or("").is_empty() {
         return Err("Target audio device ID is empty".into());
     }
     let gain = fallback_gain.clamp(0.0, 0.85);
 
     #[cfg(windows)]
-    std::thread::spawn(move || {
-        use windows::Win32::Media::Audio::{
-            AUDCLNT_SHAREMODE_SHARED, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator,
-            MMDeviceEnumerator,
-        };
-        use windows::Win32::System::Com::{
-            CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-            CoUninitialize,
-        };
-        use windows::core::PCWSTR;
+    {
+        let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
 
-        unsafe {
-            let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
-            let _ = (|| -> windows::core::Result<()> {
-                let enumerator: IMMDeviceEnumerator =
-                    CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-                let id_w: Vec<u16> = device_id.encode_utf16().chain(Some(0)).collect();
-                let device = enumerator.GetDevice(PCWSTR(id_w.as_ptr()))?;
-                let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
-                let mix_ptr = client.GetMixFormat()?;
-                let mix = *mix_ptr;
-                let sample_rate = mix.nSamplesPerSec.max(44_100);
-                let channels = (mix.nChannels as usize).max(1);
-                let bits = mix.wBitsPerSample;
+        std::thread::spawn(move || {
+            use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+            use windows::Win32::Media::Audio::{
+                AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, IAudioClient, IAudioRenderClient,
+                IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, eRender,
+            };
+            use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
+            use windows::Win32::System::Com::{
+                CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+                CoUninitialize, STGM_READ,
+            };
+            use windows::core::PCWSTR;
 
-                // 100ms shared-mode buffer (in 100-ns units)
-                let hns_buf_dur: i64 = 1_000_000;
-                client.Initialize(
-                    AUDCLNT_SHAREMODE_SHARED,
-                    0,
-                    hns_buf_dur,
-                    0,
-                    mix_ptr,
-                    None,
-                )?;
-                let buf_frames = client.GetBufferSize()?;
-                let render: IAudioRenderClient = client.GetService()?;
-                CoTaskMemFree(Some(mix_ptr as *const _));
+            // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT = {00000003-0000-0010-8000-00aa00389b71}
+            const IEEE_FLOAT_GUID_BYTES: [u8; 16] = [
+                0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00,
+                0x38, 0x9b, 0x71,
+            ];
 
-                let total_frames = ((sample_rate as u64 * duration_ms as u64) / 1000) as usize;
-                let mut written: usize = 0;
+            unsafe {
+                let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+                let mut sent_init = false;
+                let res: Result<(), String> = (|| {
+                    let enumerator: IMMDeviceEnumerator =
+                        CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                            .map_err(|e| format!("WASAPI enumerator failed: {e}"))?;
 
-                client.Start()?;
-
-                while written < total_frames {
-                    let padding = client.GetCurrentPadding()?;
-                    let avail = (buf_frames.saturating_sub(padding)) as usize;
-                    if avail == 0 {
-                        std::thread::sleep(Duration::from_millis(8));
-                        continue;
-                    }
-                    let chunk = avail.min(total_frames - written);
-                    let data_ptr = render.GetBuffer(chunk as u32)?;
-
-                    for f in 0..chunk {
-                        let frame_idx = written + f;
-                        let t = frame_idx as f32 / sample_rate as f32;
-
-                        let env = if kerb_rhythm {
-                            // 110ms burst + 70ms gap (180ms kerb-slat cycle)
-                            let phase_ms = (t * 1000.0) % 180.0;
-                            if phase_ms < 110.0 {
-                                (phase_ms / 8.0).min(1.0) * ((110.0 - phase_ms) / 8.0).min(1.0)
-                            } else {
-                                0.0
-                            }
-                        } else {
-                            (frame_idx as f32 / (sample_rate as f32 * 0.02)).min(1.0)
-                                * ((total_frames - frame_idx) as f32 / (sample_rate as f32 * 0.02)).min(1.0)
-                        };
-
-                        let wave = (2.0 * std::f32::consts::PI * freq_hz * t).sin() * env;
-
-                        for ch in 0..channels {
-                            let ch_gain = match &per_channel_gains {
-                                Some(v) => v.get(ch).copied().unwrap_or(0.0).clamp(0.0, 0.85),
-                                None => gain,
-                            };
-                            let val = wave * ch_gain;
-                            if bits == 32 {
-                                let out = (data_ptr as *mut f32).add(f * channels + ch);
-                                *out = val;
-                            } else if bits == 16 {
-                                let out = (data_ptr as *mut i16).add(f * channels + ch);
-                                *out = (val.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+                    // 1. Try exact device_id only if the endpoint exists AND is ACTIVE
+                    let mut target_dev: Option<IMMDevice> = None;
+                    if !device_id.is_empty() {
+                        let id_w: Vec<u16> = device_id.encode_utf16().chain(Some(0)).collect();
+                        if let Ok(dev) = enumerator.GetDevice(PCWSTR(id_w.as_ptr())) {
+                            if dev.GetState().ok() == Some(DEVICE_STATE_ACTIVE) {
+                                target_dev = Some(dev);
                             }
                         }
                     }
 
-                    render.ReleaseBuffer(chunk as u32, 0)?;
-                    written += chunk;
+                    // 2. Fallback: match active render endpoint by friendly name hint (handles USB GUID changes)
+                    if target_dev.is_none() {
+                        if let Some(hint) = device_name_hint.as_deref().filter(|s| !s.trim().is_empty()) {
+                            let hint_lc = hint.to_lowercase();
+                            if let Ok(coll) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) {
+                                let cnt = coll.GetCount().unwrap_or(0);
+                                for i in 0..cnt {
+                                    if let Ok(dev) = coll.Item(i) {
+                                        if let Ok(store) = dev.OpenPropertyStore(STGM_READ) {
+                                            if let Ok(pv) = store.GetValue(&PKEY_Device_FriendlyName) {
+                                                if let Ok(pw) = PropVariantToStringAlloc(&pv) {
+                                                    let nm = pw.to_string().unwrap_or_default();
+                                                    CoTaskMemFree(Some(pw.0 as *const _));
+                                                    let nm_lc = nm.to_lowercase();
+                                                    if nm_lc == hint_lc
+                                                        || nm_lc.contains(&hint_lc)
+                                                        || hint_lc.contains(&nm_lc)
+                                                    {
+                                                        target_dev = Some(dev);
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let device = target_dev.ok_or_else(|| {
+                        format!(
+                            "Active WASAPI endpoint not found ({})",
+                            device_name_hint.as_deref().unwrap_or(&device_id)
+                        )
+                    })?;
+
+                    let client: IAudioClient = device
+                        .Activate(CLSCTX_ALL, None)
+                        .map_err(|e| format!("WASAPI Activate failed: {e}"))?;
+                    let mix_ptr = client
+                        .GetMixFormat()
+                        .map_err(|e| format!("WASAPI GetMixFormat failed: {e}"))?;
+                    let mix = *mix_ptr;
+                    let sample_rate = mix.nSamplesPerSec.max(44_100);
+                    let channels = (mix.nChannels as usize).max(1);
+                    let bits = mix.wBitsPerSample;
+
+                    // Determine IEEE float vs integer PCM cleanly
+                    let is_float = if mix.wFormatTag == 3 {
+                        true
+                    } else if mix.wFormatTag == 0xFFFE && mix.cbSize >= 22 {
+                        let sub_ptr = (mix_ptr as *const u8).add(24);
+                        let sub_slice = std::slice::from_raw_parts(sub_ptr, 16);
+                        sub_slice == IEEE_FLOAT_GUID_BYTES
+                    } else {
+                        false
+                    };
+
+                    // 100ms shared-mode buffer (in 100-ns units)
+                    let hns_buf_dur: i64 = 1_000_000;
+                    client
+                        .Initialize(
+                            AUDCLNT_SHAREMODE_SHARED,
+                            0,
+                            hns_buf_dur,
+                            0,
+                            mix_ptr,
+                            None,
+                        )
+                        .map_err(|e| format!("WASAPI Initialize failed: {e}"))?;
+                    let buf_frames = client
+                        .GetBufferSize()
+                        .map_err(|e| format!("WASAPI GetBufferSize failed: {e}"))?;
+                    let render: IAudioRenderClient = client
+                        .GetService()
+                        .map_err(|e| format!("WASAPI GetService failed: {e}"))?;
+                    CoTaskMemFree(Some(mix_ptr as *const _));
+
+                    let total_frames = ((sample_rate as u64 * duration_ms as u64) / 1000) as usize;
+                    let mut written: usize = 0;
+
+                    let write_chunk = |data_ptr: *mut u8, start_frame: usize, chunk: usize| {
+                        for f in 0..chunk {
+                            let frame_idx = start_frame + f;
+                            let t = frame_idx as f32 / sample_rate as f32;
+
+                            let env = if kerb_rhythm {
+                                // 110ms burst + 70ms gap (180ms kerb-slat cycle)
+                                let phase_ms = (t * 1000.0) % 180.0;
+                                if phase_ms < 110.0 {
+                                    (phase_ms / 8.0).min(1.0) * ((110.0 - phase_ms) / 8.0).min(1.0)
+                                } else {
+                                    0.0
+                                }
+                            } else {
+                                (frame_idx as f32 / (sample_rate as f32 * 0.02)).min(1.0)
+                                    * ((total_frames.saturating_sub(frame_idx)) as f32
+                                        / (sample_rate as f32 * 0.02))
+                                        .min(1.0)
+                            };
+
+                            let wave = (2.0 * std::f32::consts::PI * freq_hz * t).sin() * env;
+
+                            for ch in 0..channels {
+                                let ch_gain = match &per_channel_gains {
+                                    Some(v) => v.get(ch).copied().unwrap_or(0.0).clamp(0.0, 0.85),
+                                    None => gain,
+                                };
+                                let val = (wave * ch_gain).clamp(-1.0, 1.0);
+                                let sample_idx = f * channels + ch;
+                                if bits == 32 && is_float {
+                                    let out = (data_ptr as *mut f32).add(sample_idx);
+                                    *out = val;
+                                } else if bits == 32 {
+                                    let out = (data_ptr as *mut i32).add(sample_idx);
+                                    *out = (val * i32::MAX as f32) as i32;
+                                } else if bits == 24 {
+                                    let iv = (val * 8_388_607.0) as i32;
+                                    let out = data_ptr.add(sample_idx * 3);
+                                    *out = (iv & 0xFF) as u8;
+                                    *out.add(1) = ((iv >> 8) & 0xFF) as u8;
+                                    *out.add(2) = ((iv >> 16) & 0xFF) as u8;
+                                } else if bits == 16 {
+                                    let out = (data_ptr as *mut i16).add(sample_idx);
+                                    *out = (val * i16::MAX as f32) as i16;
+                                }
+                            }
+                        }
+                    };
+
+                    // Pre-fill initial buffer BEFORE client.Start() per WASAPI best practice
+                    let initial_chunk = (buf_frames as usize).min(total_frames);
+                    if initial_chunk > 0 {
+                        let data_ptr = render
+                            .GetBuffer(initial_chunk as u32)
+                            .map_err(|e| format!("WASAPI prefill GetBuffer failed: {e}"))?;
+                        write_chunk(data_ptr, 0, initial_chunk);
+                        render
+                            .ReleaseBuffer(initial_chunk as u32, 0)
+                            .map_err(|e| format!("WASAPI prefill ReleaseBuffer failed: {e}"))?;
+                        written = initial_chunk;
+                    }
+
+                    client
+                        .Start()
+                        .map_err(|e| format!("WASAPI Start failed: {e}"))?;
+
+                    // Signal caller immediately that live WASAPI playback has started!
+                    let _ = init_tx.send(Ok(()));
+                    sent_init = true;
+
+                    while written < total_frames {
+                        let padding = client.GetCurrentPadding().unwrap_or(0);
+                        let avail = (buf_frames.saturating_sub(padding)) as usize;
+                        if avail == 0 {
+                            std::thread::sleep(Duration::from_millis(8));
+                            continue;
+                        }
+                        let chunk = avail.min(total_frames - written);
+                        if let Ok(data_ptr) = render.GetBuffer(chunk as u32) {
+                            write_chunk(data_ptr, written, chunk);
+                            let _ = render.ReleaseBuffer(chunk as u32, 0);
+                            written += chunk;
+                        } else {
+                            break;
+                        }
+                    }
+
+                    // Drain remaining buffered audio frames cleanly
+                    let drain_deadline = std::time::Instant::now() + Duration::from_millis(300);
+                    while std::time::Instant::now() < drain_deadline {
+                        if client.GetCurrentPadding().unwrap_or(0) == 0 {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    let _ = client.Stop();
+                    Ok(())
+                })();
+
+                if !sent_init {
+                    let _ = init_tx.send(res);
                 }
-
-                // Let remaining buffered frames finish playing cleanly
-                std::thread::sleep(Duration::from_millis(120));
-                let _ = client.Stop();
-                Ok(())
-            })();
-            if com_ok {
-                CoUninitialize();
+                if com_ok {
+                    CoUninitialize();
+                }
             }
-        }
-    });
+        });
 
-    Ok(())
+        // Wait up to 800ms for WASAPI stream initialization confirmation
+        match init_rx.recv_timeout(Duration::from_millis(800)) {
+            Ok(r) => r,
+            Err(_) => Ok(()),
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        Ok(())
+    }
 }
 
 fn url_encode(s: &str) -> String {

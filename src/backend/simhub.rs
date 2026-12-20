@@ -127,6 +127,7 @@ impl SimHubShakerConfig {
 pub struct SimHubShakerHealth {
     pub configured: bool,
     pub endpoint_found: bool,
+    pub resolved_device_id: Option<String>,
     pub online: bool,
     pub state_label: String,
     pub wasapi_ready: bool,
@@ -401,12 +402,18 @@ pub fn probe_shaker_device_health(
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
 
-            // 1. Resolve exact endpoint by OutputId first, falling back to name match across all render endpoints
+            // 1. Resolve exact ACTIVE endpoint by OutputId first; if missing or stale/unplugged,
+            // fall back to matching the active render endpoint by friendly name (handles USB re-enumeration!).
             let mut resolved: Option<IMMDevice> = None;
+            let mut stale_fallback: Option<IMMDevice> = None;
             if let Some(id) = device_id.filter(|s| !s.is_empty()) {
                 let id_w: Vec<u16> = id.encode_utf16().chain(Some(0)).collect();
                 if let Ok(dev) = enumerator.GetDevice(PCWSTR(id_w.as_ptr())) {
-                    resolved = Some(dev);
+                    if dev.GetState().ok() == Some(DEVICE_STATE_ACTIVE) {
+                        resolved = Some(dev);
+                    } else {
+                        stale_fallback = Some(dev);
+                    }
                 }
             }
             if resolved.is_none() {
@@ -426,8 +433,12 @@ pub fn probe_shaker_device_health(
                                             if nm.to_lowercase().contains(&want_lc)
                                                 || want_lc.contains(&nm.to_lowercase())
                                             {
-                                                resolved = Some(dev);
-                                                break;
+                                                if dev.GetState().ok() == Some(DEVICE_STATE_ACTIVE) {
+                                                    resolved = Some(dev);
+                                                    break;
+                                                } else if stale_fallback.is_none() {
+                                                    stale_fallback = Some(dev);
+                                                }
                                             }
                                         }
                                     }
@@ -438,10 +449,17 @@ pub fn probe_shaker_device_health(
                 }
             }
 
-            let Some(dev) = resolved else {
+            let Some(dev) = resolved.or(stale_fallback) else {
                 return Ok(());
             };
             h.endpoint_found = true;
+            if let Ok(pw_id) = dev.GetId() {
+                let live_id = pw_id.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(pw_id.0 as *const _));
+                if !live_id.is_empty() {
+                    h.resolved_device_id = Some(live_id);
+                }
+            }
 
             // 2. Check Windows device state (Active / Disabled / Unplugged / Not Present)
             let state = dev.GetState()?;
@@ -574,12 +592,17 @@ pub fn load_simhub_snapshot(timeline: &config_timeline::ConfigTimelineSnapshot) 
         }
     }
 
-    let (shaker_device_id, shaker_device_name, shaker_config) = detect_simhub_shaker_settings();
+    let (raw_shaker_device_id, shaker_device_name, shaker_config) = detect_simhub_shaker_settings();
     let shaker_health = probe_shaker_device_health(
-        shaker_device_id.as_deref(),
+        raw_shaker_device_id.as_deref(),
         shaker_device_name.as_deref(),
         &shaker_config,
     );
+    // Prefer the live resolved Windows WASAPI endpoint ID over a potentially stale GUID in SimHub JSON
+    let shaker_device_id = shaker_health
+        .resolved_device_id
+        .clone()
+        .or(raw_shaker_device_id);
     let files_ok = files.iter().all(|f| f.compliant);
     let shaker_ok = !shaker_health.configured || shaker_health.functional;
     let compliant = files_ok && shaker_ok;
