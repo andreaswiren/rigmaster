@@ -15,6 +15,7 @@ pub mod nvidia_surround;
 pub mod osd_watcher;
 pub mod paths;
 pub mod rig_controller;
+pub mod screen_power;
 pub mod simhub;
 pub mod social_status;
 pub mod system_health;

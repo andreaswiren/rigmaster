@@ -13,6 +13,7 @@ use crate::backend::{
 };
 use crate::state::{ActiveWorkspace, AppBackend, OsdPosition};
 use crate::theme::PitwallTheme as T;
+use crate::ui::extra_screen_window::ExtraScreenView;
 use crate::ui::launcher_overlay::GameLauncherOverlayView;
 use crate::ui::monitor_id_overlay::MonitorIdBadgeView;
 use crate::ui::osd_popup::OsdPopupView;
@@ -58,7 +59,11 @@ pub struct RigmasterShell {
     pub bs_sim_idx: usize,
     pub bs_row_idx: u8,
     pub bs_drawer_open: bool,
+    pub bs_art_offset: usize,
+    pub bs_last_art_cycle: std::time::Instant,
     bs_needs_window_sync: bool,
+    pub extra_screen_window: Option<WindowHandle<ExtraScreenView>>,
+    pub extra_folder_input: Entity<InputState>,
     pub rig_engine: RigControllerEngine,
     pub rig_visual: RigControllerVisualState,
     pub bs_toggle_watcher: BigScreenToggleWatcher,
@@ -192,6 +197,21 @@ impl RigmasterShell {
             st.set_value(init_gp_cli, window, cx);
             st
         });
+        let init_extra_folder = backend
+            .settings
+            .read()
+            .bigscreen_display
+            .extra_screen_custom_folder
+            .clone();
+        let extra_folder_input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx)
+                .placeholder("Optional custom slideshow folder (leave blank for all 30 5K2K sim artworks)");
+            st.set_value(init_extra_folder, window, cx);
+            st
+        });
+        if start_bigscreen {
+            backend.set_big_screen_active(true);
+        }
         let rx = Arc::new(Mutex::new(tray_rx));
         // 30Hz UI repaint + tray command pump + game-aware watchdog + Big Screen rig controller
         cx.spawn(async move |this, cx| {
@@ -228,6 +248,22 @@ impl RigmasterShell {
                             }
                         }
                         shell.backend.hud_open_flag.store(shell.overlay_window.is_some(), Ordering::Relaxed);
+                        // Auto-cycle 5K2K artwork variants in Big Screen when enabled
+                        if shell.big_screen_mode {
+                            let cycle_s = shell
+                                .backend
+                                .settings
+                                .read()
+                                .bigscreen_display
+                                .art_cycle_secs;
+                            if cycle_s > 0
+                                && shell.bs_last_art_cycle.elapsed()
+                                    >= Duration::from_secs(cycle_s as u64)
+                            {
+                                shell.bs_art_offset = shell.bs_art_offset.wrapping_add(1);
+                                shell.bs_last_art_cycle = std::time::Instant::now();
+                            }
+                        }
                         shell.pump_watchdog_and_rig(cx);
                         shell.sync_osd_popup(cx);
                         // Full 30Hz UI repaint on desktop; lightweight 1Hz refresh while in-game if main window is visible
@@ -270,7 +306,11 @@ impl RigmasterShell {
             bs_sim_idx: 0,
             bs_row_idx: 0,
             bs_drawer_open: false,
+            bs_art_offset: 0,
+            bs_last_art_cycle: std::time::Instant::now(),
             bs_needs_window_sync: start_bigscreen,
+            extra_screen_window: None,
+            extra_folder_input,
             rig_engine: RigControllerEngine::new(),
             rig_visual: RigControllerVisualState::default(),
             bs_toggle_watcher: BigScreenToggleWatcher::new(),
@@ -306,16 +346,67 @@ impl RigmasterShell {
         self.big_screen_mode = enable;
         self.bs_drawer_open = false;
         self.bs_needs_window_sync = true;
-        let topmost = self.backend.settings.read().bigscreen_always_on_top;
+        self.backend.set_big_screen_active(enable);
+        let (topmost, cover_sides, extra_auto) = {
+            let s = self.backend.settings.read();
+            (
+                s.bigscreen_always_on_top,
+                s.bigscreen_display.cover_side_screens,
+                s.bigscreen_display.extra_screen_auto_open,
+            )
+        };
         if enable {
             self.rig_engine.reset_safety_gate();
-            tray::set_bigscreen_window_mode(true, topmost);
-            self.backend.set_toast("Entered Big Screen Cockpit (Fullscreen)");
+            self.bs_last_art_cycle = std::time::Instant::now();
+            tray::set_bigscreen_window_mode_ex(true, topmost, cover_sides);
+            if extra_auto && self.extra_screen_window.is_none() {
+                self.open_extra_screen(cx);
+            }
+            self.backend.set_toast("Entered Big Screen Cockpit (5K2K Fullscreen)");
         } else {
-            tray::set_bigscreen_window_mode(false, false);
+            tray::set_bigscreen_window_mode_ex(false, false, false);
+            if extra_auto {
+                self.close_extra_screen(cx);
+            }
             self.backend.set_toast("Returned to Desktop Pitwall");
         }
         cx.notify();
+    }
+
+    pub fn open_extra_screen(&mut self, cx: &mut Context<Self>) {
+        if self.extra_screen_window.is_some() {
+            return;
+        }
+        let backend = self.backend.clone();
+        let task = ExtraScreenView::open_window(backend, cx);
+        cx.spawn(async move |this, cx| {
+            if let Ok(handle) = task.await {
+                let _ = this.update(cx, |shell, cx| {
+                    shell.extra_screen_window = Some(handle);
+                    shell.backend.set_toast("Extra Screen companion opened");
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn close_extra_screen(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.extra_screen_window.take() {
+            let _ = handle.update(cx, |_, window, _| {
+                window.remove_window();
+            });
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_extra_screen(&mut self, cx: &mut Context<Self>) {
+        if self.extra_screen_window.is_some() {
+            self.close_extra_screen(cx);
+            self.backend.set_toast("Extra Screen companion closed");
+        } else {
+            self.open_extra_screen(cx);
+        }
     }
 
     pub fn minimize_big_screen(&mut self, cx: &mut Context<Self>) {
@@ -451,7 +542,8 @@ impl RigmasterShell {
         } else if !wd_running && self.last_watchdog_running {
             if self.big_screen_mode && pause_on_game {
                 self.rig_engine.reset_safety_gate();
-                tray::set_bigscreen_window_mode(true, bs_topmost);
+                let cover_sides = self.backend.settings.read().bigscreen_display.cover_side_screens;
+                tray::set_bigscreen_window_mode_ex(true, bs_topmost, cover_sides);
                 self.backend.force_refresh_slow();
                 self.backend.set_toast("Sim exited · Big Screen Cockpit restored");
             }

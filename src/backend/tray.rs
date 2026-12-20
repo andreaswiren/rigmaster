@@ -130,7 +130,15 @@ pub fn set_main_window_topmost(topmost: bool) {
 
 /// Switches Rigmaster's main HWND cleanly between borderless Fullscreen Big Screen Cockpit
 /// (`HWND_TOPMOST`, spanning primary monitor) and saved Desktop Pitwall window bounds.
+/// Enters or exits fullscreen borderless Big Screen mode cleanly.
+/// When `span_side_screens` is true on a horizontal multi-monitor rig (non-Surround Extended triples
+/// or side displays), spans cleanly across all monitors sharing the primary vertical band so side
+/// screens are covered seamlessly while the focused cockpit stays centered.
 pub fn set_bigscreen_window_mode(enter: bool, always_on_top: bool) {
+    set_bigscreen_window_mode_ex(enter, always_on_top, false);
+}
+
+pub fn set_bigscreen_window_mode_ex(enter: bool, always_on_top: bool, span_side_screens: bool) {
     #[cfg(windows)]
     {
         use windows::Win32::Foundation::{HWND, RECT};
@@ -138,8 +146,10 @@ pub fn set_bigscreen_window_mode(enter: bool, always_on_top: bool) {
             GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow,
         };
         use windows::Win32::UI::WindowsAndMessaging::{
-            GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, SW_RESTORE, SW_SHOW,
-            SWP_FRAMECHANGED, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow,
+            GetSystemMetrics, GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic,
+            SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+            SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_SHOWWINDOW, SetForegroundWindow,
+            SetWindowPos, ShowWindow,
         };
 
         let h = MAIN_HWND.load(Ordering::Relaxed);
@@ -152,7 +162,7 @@ pub fn set_bigscreen_window_mode(enter: bool, always_on_top: bool) {
                 let mut r = RECT::default();
                 if !IsIconic(hwnd).as_bool() && GetWindowRect(hwnd, &mut r).is_ok() {
                     let mut saved = SAVED_DESKTOP_RECT.lock();
-                    if saved.is_none() && r.left > -10000 && (r.right - r.left) < 2600 {
+                    if saved.is_none() && r.left > -10000 && (r.right - r.left) < 3200 {
                         *saved = Some((r.left, r.top, r.right - r.left, r.bottom - r.top));
                     }
                 }
@@ -163,7 +173,7 @@ pub fn set_bigscreen_window_mode(enter: bool, always_on_top: bool) {
                     cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                     ..Default::default()
                 };
-                let (x, y, w, bh) = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                let (mx, my, mw, mh) = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
                     (
                         mi.rcMonitor.left,
                         mi.rcMonitor.top,
@@ -172,6 +182,20 @@ pub fn set_bigscreen_window_mode(enter: bool, always_on_top: bool) {
                     )
                 } else {
                     (0, 0, 1920, 1080)
+                };
+                let (x, y, w, bh) = if span_side_screens {
+                    let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                    let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                    let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+                    let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+                    // Only span virtual desktop if side screens actually extend horizontally
+                    if vw > mw + 100 && vh > 0 {
+                        (vx, vy, vw, vh)
+                    } else {
+                        (mx, my, mw, mh)
+                    }
+                } else {
+                    (mx, my, mw, mh)
                 };
                 let _ = SetWindowPos(
                     hwnd,

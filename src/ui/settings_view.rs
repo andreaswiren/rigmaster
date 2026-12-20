@@ -1,5 +1,6 @@
 use crate::backend::autostart::{self, StartupMode};
 use crate::backend::rig_controller::{BigScreenMinimizeAction, RigControllerConfig, vk_name};
+use crate::backend::screen_power::{ExtraScreenMode, FocusedLayoutMode, ScreenIdlePhase};
 use crate::backend::social_status::{DiscordStatus, SteamStatus};
 use crate::backend::{paths, tray};
 use crate::state::{ActiveWorkspace, OsdPosition};
@@ -1410,6 +1411,501 @@ pub fn render_settings(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
             ),
     );
 
+    // ===================== SURROUND / ULTRAWIDE, EXTRA SCREEN, IDLE DIMMING & POWER =====================
+    let bsd = &sets.bigscreen_display;
+    let sp = &snap.screen_power;
+    let extra_open = shell.extra_screen_window.is_some();
+
+    let mut focus_mode_pills = div().flex().flex_wrap().gap(px(5.0));
+    for &fm in FocusedLayoutMode::all() {
+        let active = bsd.focused_layout_mode == fm;
+        focus_mode_pills = focus_mode_pills.child(
+            pill_btn(
+                SharedString::from(format!("set-bs-focus-{:?}", fm)),
+                fm.label(),
+                active,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let mut s = this.backend.settings.write();
+                s.bigscreen_display.focused_layout_mode = fm;
+                s.save();
+                this.backend
+                    .set_toast(format!("Big Screen focus width → {}", fm.label()));
+                cx.notify();
+            })),
+        );
+    }
+
+    let mut art_cycle_pills = div().flex().flex_wrap().gap(px(4.0));
+    for &(secs, lbl) in &[(0u32, "Manual"), (15, "15s"), (25, "25s"), (45, "45s"), (60, "60s")] {
+        let active = bsd.art_cycle_secs == secs;
+        art_cycle_pills = art_cycle_pills.child(
+            pill_btn(
+                SharedString::from(format!("set-bs-artcyc-{secs}")),
+                lbl,
+                active,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let mut s = this.backend.settings.write();
+                s.bigscreen_display.art_cycle_secs = secs;
+                s.save();
+                cx.notify();
+            })),
+        );
+    }
+
+    let mut extra_mode_pills = div().flex().flex_wrap().gap(px(5.0));
+    for &em in ExtraScreenMode::all() {
+        let active = bsd.extra_screen_mode == em;
+        extra_mode_pills = extra_mode_pills.child(
+            pill_btn(
+                SharedString::from(format!("set-extra-mode-{:?}", em)),
+                em.label(),
+                active,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let mut s = this.backend.settings.write();
+                s.bigscreen_display.extra_screen_mode = em;
+                s.save();
+                this.backend
+                    .set_toast(format!("Extra Screen mode → {}", em.label()));
+                cx.notify();
+            })),
+        );
+    }
+
+    let mut extra_mon_pills = div().flex().flex_wrap().gap(px(4.0));
+    for (idx, d) in snap.displays.live_displays.iter().enumerate() {
+        let active = bsd.extra_screen_monitor_idx == idx;
+        let lbl = format!("Display {} ({}×{})", idx + 1, d.width, d.height);
+        extra_mon_pills = extra_mon_pills.child(
+            pill_btn(SharedString::from(format!("set-extra-mon-{idx}")), lbl, active).on_click(
+                cx.listener(move |this, _, _, cx| {
+                    let mut s = this.backend.settings.write();
+                    s.bigscreen_display.extra_screen_monitor_idx = idx;
+                    s.save();
+                    cx.notify();
+                }),
+            ),
+        );
+    }
+
+    let mut dim_preset_pills = div().flex().flex_wrap().gap(px(4.0));
+    for &(mins, lbl) in &[(5u32, "5m"), (15, "15m"), (30, "30m"), (45, "45m"), (60, "60m")] {
+        let active = bsd.idle_dim_minutes == mins;
+        dim_preset_pills = dim_preset_pills.child(
+            pill_btn(SharedString::from(format!("set-dim-min-{mins}")), lbl, active).on_click(
+                cx.listener(move |this, _, _, cx| {
+                    let mut s = this.backend.settings.write();
+                    s.bigscreen_display.idle_dim_minutes = mins;
+                    s.bigscreen_display.idle_dim_enabled = true;
+                    s.save();
+                    cx.notify();
+                }),
+            ),
+        );
+    }
+
+    let mut black_preset_pills = div().flex().flex_wrap().gap(px(4.0));
+    for &(mins, lbl) in &[
+        (30u32, "30m"),
+        (60, "1h"),
+        (90, "1.5h"),
+        (120, "2h"),
+        (180, "3h"),
+        (240, "4h"),
+    ] {
+        let active = bsd.idle_blackout_minutes == mins;
+        black_preset_pills = black_preset_pills.child(
+            pill_btn(SharedString::from(format!("set-blk-min-{mins}")), lbl, active).on_click(
+                cx.listener(move |this, _, _, cx| {
+                    let mut s = this.backend.settings.write();
+                    s.bigscreen_display.idle_blackout_minutes = mins;
+                    s.bigscreen_display.idle_blackout_enabled = true;
+                    s.save();
+                    cx.notify();
+                }),
+            ),
+        );
+    }
+
+    let power_status_text = format!(
+        "State: {} · Idle {}s · Dim after {}m · Off after {}m{}",
+        sp.phase.label(),
+        sp.idle_secs,
+        bsd.idle_dim_minutes,
+        bsd.idle_blackout_minutes,
+        if bsd.keep_pc_unlocked { " · 🔓 PC Unlocked" } else { "" }
+    );
+
+    let bigscreen_power_extra_card = modular_card(
+        "Big Screen Layout (Ultrawide / Surround), Extra Screen & Idle Dimming / Screen Power",
+        shell.edit_layout,
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                pill_btn(
+                    "set-extra-toggle",
+                    if extra_open {
+                        "🖥 Close Extra Screen"
+                    } else {
+                        "🖥 Open / Preview Extra Screen"
+                    },
+                    extra_open,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_extra_screen(cx);
+                })),
+            )
+            .child(
+                pill_btn("set-test-dim", "🌙 Test Dim Now", false).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.backend
+                            .trigger_manual_screen_phase(ScreenIdlePhase::Dimmed, false);
+                        this.backend.set_toast(
+                            "Triggered Big Screen Dimming — move mouse/wheel or click to wake",
+                        );
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                pill_btn("set-test-mon-off", "⏻ Test Monitor Off", false).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.backend
+                            .trigger_manual_screen_phase(ScreenIdlePhase::Blackout, true);
+                        this.backend.set_toast(
+                            "Sending monitor power-off (DPMS) — move mouse/wheel to wake",
+                        );
+                        cx.notify();
+                    },
+                )),
+            ),
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            // Section 1: Surround / Ultrawide Focus & 5K2K Multi-Art Cycling
+            .child(
+                div()
+                    .p(px(9.0))
+                    .rounded(px(7.0))
+                    .bg(T::well())
+                    .border_1()
+                    .border_color(T::border())
+                    .flex()
+                    .flex_col()
+                    .gap(px(7.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(T::text())
+                                    .child("Ultrawide / NVIDIA Surround Coverage & 5K2K (5120×2160) Key Art"),
+                            )
+                            .child(
+                                div()
+                                    .font_family("Consolas")
+                                    .text_size(px(10.0))
+                                    .text_color(T::ok())
+                                    .child("30 × 5120×2160 Art Pack Ready"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(T::text_sec())
+                                            .child("Focused Cockpit Width:"),
+                                    )
+                                    .child(focus_mode_pills),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(T::text_sec())
+                                            .child("5K Art Cycle:"),
+                                    )
+                                    .child(art_cycle_pills),
+                            ),
+                    )
+                    .child(setting_toggle_row(
+                        "set-bs-cover-sides",
+                        "Expand Vertically & Cover Side-Screens (Surround / Multi-Screen)",
+                        "Fills side displays with the 5K2K backdrop & ambient Pitwall Clock / Rig Status wings while keeping controls focused in the center monitor",
+                        bsd.cover_side_screens,
+                        cx.listener(|this, _, _, cx| {
+                            let mut s = this.backend.settings.write();
+                            s.bigscreen_display.cover_side_screens =
+                                !s.bigscreen_display.cover_side_screens;
+                            s.save();
+                            cx.notify();
+                        }),
+                    )),
+            )
+            // Section 2: Extra Screen Companion (Clock & Slideshow)
+            .child(
+                div()
+                    .p(px(9.0))
+                    .rounded(px(7.0))
+                    .bg(T::well())
+                    .border_1()
+                    .border_color(T::border())
+                    .flex()
+                    .flex_col()
+                    .gap(px(7.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(T::text())
+                                    .child("Extra Screen Companion (Pitwall Clock & 5K2K Slideshow)"),
+                            )
+                            .child(status_pill(extra_open, "OPEN", "STANDBY")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(T::text_sec())
+                                            .child("Display Mode:"),
+                                    )
+                                    .child(extra_mode_pills),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(T::text_sec())
+                                            .child("Target Screen:"),
+                                    )
+                                    .child(extra_mon_pills),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(Input::new(&shell.extra_folder_input).small()),
+                            )
+                            .child(
+                                pill_btn("set-extra-folder-save", "✓ Save Folder", false).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        let folder =
+                                            this.extra_folder_input.read(cx).value().trim().to_string();
+                                        {
+                                            let mut s = this.backend.settings.write();
+                                            s.bigscreen_display.extra_screen_custom_folder =
+                                                folder.clone();
+                                            s.save();
+                                        }
+                                        this.backend.set_toast(if folder.is_empty() {
+                                            "Extra Screen slideshow using all 30 5K2K sim artworks"
+                                                .into()
+                                        } else {
+                                            format!("Extra Screen slideshow folder → {folder}")
+                                        });
+                                        cx.notify();
+                                    }),
+                                ),
+                            ),
+                    )
+                    .child(setting_toggle_row(
+                        "set-extra-auto",
+                        "Auto-Open Extra Screen When Entering Big Screen",
+                        "Automatically launches the Clock / Slideshow companion on your secondary screen whenever Big Screen activates",
+                        bsd.extra_screen_auto_open,
+                        cx.listener(|this, _, _, cx| {
+                            let mut s = this.backend.settings.write();
+                            s.bigscreen_display.extra_screen_auto_open =
+                                !s.bigscreen_display.extra_screen_auto_open;
+                            s.save();
+                            cx.notify();
+                        }),
+                    )),
+            )
+            // Section 3: Idle Dimming, Physical Monitor Power-Off & Keep PC Unlocked
+            .child(
+                div()
+                    .p(px(9.0))
+                    .rounded(px(7.0))
+                    .bg(T::well())
+                    .border_1()
+                    .border_color(T::border())
+                    .flex()
+                    .flex_col()
+                    .gap(px(7.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(T::text())
+                                    .child("Big Screen Idle Dimming, Monitor Power-Off (DPMS) & Keep PC Unlocked"),
+                            )
+                            .child(
+                                div()
+                                    .font_family("Consolas")
+                                    .text_size(px(10.0))
+                                    .text_color(T::accent())
+                                    .child(power_status_text),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        pill_btn(
+                                            "set-dim-enable",
+                                            if bsd.idle_dim_enabled {
+                                                format!("✓ Stage 1 Dim: {}m", bsd.idle_dim_minutes)
+                                            } else {
+                                                "Stage 1 Dim: OFF".into()
+                                            },
+                                            bsd.idle_dim_enabled,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let mut s = this.backend.settings.write();
+                                            s.bigscreen_display.idle_dim_enabled =
+                                                !s.bigscreen_display.idle_dim_enabled;
+                                            s.save();
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(dim_preset_pills),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        pill_btn(
+                                            "set-blk-enable",
+                                            if bsd.idle_blackout_enabled {
+                                                format!(
+                                                    "✓ Stage 2 Screen Off: {}m",
+                                                    bsd.idle_blackout_minutes
+                                                )
+                                            } else {
+                                                "Stage 2 Screen Off: OFF".into()
+                                            },
+                                            bsd.idle_blackout_enabled,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let mut s = this.backend.settings.write();
+                                            s.bigscreen_display.idle_blackout_enabled =
+                                                !s.bigscreen_display.idle_blackout_enabled;
+                                            s.save();
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(black_preset_pills),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(setting_toggle_row(
+                                "set-dpms-poweroff",
+                                "Turn Physical Monitors Off on Blackout (DPMS)",
+                                "Sends Windows SC_MONITORPOWER off signal at Stage 2 so OLED/LCD displays physically power down; waking on mouse, key, wheel, or pedal",
+                                bsd.power_off_monitors_on_blackout,
+                                cx.listener(|this, _, _, cx| {
+                                    let mut s = this.backend.settings.write();
+                                    s.bigscreen_display.power_off_monitors_on_blackout =
+                                        !s.bigscreen_display.power_off_monitors_on_blackout;
+                                    s.save();
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(setting_toggle_row(
+                                "set-keep-unlocked",
+                                "Keep Computer Unlocked (Prevent Windows Lock Screen)",
+                                "Keeps Windows awake & prevents lock-screen timeout while still allowing Rigmaster's own 30m Dim & 2h Monitor Off timers to run cleanly",
+                                bsd.keep_pc_unlocked,
+                                cx.listener(|this, _, _, cx| {
+                                    let next = {
+                                        let mut s = this.backend.settings.write();
+                                        s.bigscreen_display.keep_pc_unlocked =
+                                            !s.bigscreen_display.keep_pc_unlocked;
+                                        s.save();
+                                        s.bigscreen_display.keep_pc_unlocked
+                                    };
+                                    this.backend.set_toast(if next {
+                                        "Keep PC Unlocked ENABLED (Windows lock-screen suppressed; Big Screen Dim/Monitor-Off still active)"
+                                    } else {
+                                        "Keep PC Unlocked disabled (normal Windows lock-screen policy)"
+                                    });
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+            ),
+    );
+
     div()
         .flex_1()
         .min_h_full()
@@ -1429,6 +1925,7 @@ pub fn render_settings(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
         .child(brand_card)
         .child(gp_card)
         .child(bigscreen_card)
+        .child(bigscreen_power_extra_card)
         .child(social_card)
         .child(osd_card)
         .child(paths_card)
@@ -1489,6 +1986,8 @@ fn setting_toggle_row(
         .gap(px(10.0))
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
@@ -1509,6 +2008,7 @@ fn setting_toggle_row(
         .child(
             div()
                 .id(id)
+                .flex_shrink_0()
                 .px(px(12.0))
                 .py(px(5.0))
                 .rounded(px(5.0))

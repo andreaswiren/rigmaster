@@ -1,11 +1,14 @@
 use gpui_kit::{Image, ImageFormat};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 static IMAGES: OnceLock<HashMap<&'static str, Arc<Image>>> = OnceLock::new();
 static SIM_IMAGES: OnceLock<HashMap<&'static str, Arc<Image>>> = OnceLock::new();
 static SIM_ICONS: OnceLock<HashMap<&'static str, Arc<Image>>> = OnceLock::new();
+static SIM_ART_GALLERY: OnceLock<HashMap<&'static str, Vec<(String, Arc<Image>)>>> = OnceLock::new();
+static CUSTOM_SLIDESHOW_CACHE: OnceLock<Mutex<(String, Vec<(String, String, Arc<Image>)>)>> =
+    OnceLock::new();
 
 fn init_images() -> HashMap<&'static str, Arc<Image>> {
     let entries: &[(&'static str, &'static [u8])] = &[
@@ -446,4 +449,166 @@ pub fn sim_hero_image(sim_id: &str) -> Option<Arc<Image>> {
 pub fn sim_icon_image(sim_id: &str) -> Option<Arc<Image>> {
     let key = canonical_sim_key(sim_id)?;
     SIM_ICONS.get_or_init(init_sim_icons).get(key).cloned()
+}
+
+fn load_image_from_disk(path: &Path) -> Option<Arc<Image>> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let fmt = match ext.as_str() {
+        "jpg" | "jpeg" => ImageFormat::Jpeg,
+        "png" => ImageFormat::Png,
+        "webp" => ImageFormat::Webp,
+        _ => return None,
+    };
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    Some(Arc::new(Image::from_bytes(fmt, bytes)))
+}
+
+fn pretty_art_label(path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Artwork");
+    let stripped = stem.trim_start_matches(|c: char| c.is_ascii_digit() || c == '_' || c == '-');
+    let words: Vec<String> = stripped
+        .split(['_', '-'])
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut ch = w.chars();
+            match ch.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + ch.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect();
+    if words.is_empty() {
+        "5K2K Key Art".into()
+    } else {
+        words.join(" ")
+    }
+}
+
+fn rigmaster_art_pack_root() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("Rigmaster").join("art"))
+}
+
+fn init_sim_art_gallery() -> HashMap<&'static str, Vec<(String, Arc<Image>)>> {
+    let mut map: HashMap<&'static str, Vec<(String, Arc<Image>)>> = HashMap::new();
+    let root = rigmaster_art_pack_root();
+
+    for key in ["iracing", "lmu", "r3e", "ace", "acr", "ams2"] {
+        let mut variants: Vec<(String, Arc<Image>)> = Vec::new();
+        if let Some(ref r) = root {
+            let dir = r.join(key);
+            if let Ok(rd) = std::fs::read_dir(&dir) {
+                let mut paths: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_file())
+                    .collect();
+                paths.sort();
+                for p in paths {
+                    if let Some(img) = load_image_from_disk(&p) {
+                        variants.push((pretty_art_label(&p), img));
+                    }
+                }
+            }
+        }
+        if variants.is_empty() {
+            if let Some(def) = sim_hero_image(key) {
+                variants.push(("Default 5K2K".into(), def));
+            }
+        }
+        map.insert(key, variants);
+    }
+    map
+}
+
+/// Returns `(variant_label, total_variants, Arc<Image>)` for a sim's 5K2K artwork gallery
+/// (loads all 5 5K2K variants from `%APPDATA%\Rigmaster\art\<sim>\`, falling back to bundled 5K2K).
+pub fn sim_hero_image_variant(sim_id: &str, idx: usize) -> Option<(String, usize, Arc<Image>)> {
+    let key = canonical_sim_key(sim_id)?;
+    let gallery = SIM_ART_GALLERY.get_or_init(init_sim_art_gallery);
+    let list = gallery.get(key)?;
+    if list.is_empty() {
+        return None;
+    }
+    let chosen = &list[idx % list.len()];
+    Some((chosen.0.clone(), list.len(), chosen.1.clone()))
+}
+
+/// Returns the complete 5K2K slideshow playlist for Extra Screen / Side Wings:
+/// either images from `custom_folder` (if non-empty and containing valid images),
+/// or all 30 5K2K sim artworks across the 6 supported racing sims.
+pub fn extra_screen_slideshow_at(
+    custom_folder: &str,
+    slide_idx: usize,
+) -> Option<(String, String, usize, Arc<Image>)> {
+    let trimmed = custom_folder.trim();
+    if !trimmed.is_empty() {
+        let cache = CUSTOM_SLIDESHOW_CACHE.get_or_init(|| Mutex::new((String::new(), Vec::new())));
+        if let Ok(mut guard) = cache.lock() {
+            if guard.0 != trimmed {
+                let mut imgs = Vec::new();
+                if let Ok(rd) = std::fs::read_dir(trimmed) {
+                    let mut paths: Vec<PathBuf> = rd
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| p.is_file())
+                        .collect();
+                    paths.sort();
+                    for p in paths.into_iter().take(48) {
+                        if let Some(img) = load_image_from_disk(&p) {
+                            imgs.push(("Custom Gallery".to_string(), pretty_art_label(&p), img));
+                        }
+                    }
+                }
+                guard.0 = trimmed.to_string();
+                guard.1 = imgs;
+            }
+            if !guard.1.is_empty() {
+                let n = guard.1.len();
+                let item = &guard.1[slide_idx % n];
+                return Some((item.0.clone(), item.1.clone(), n, item.2.clone()));
+            }
+        }
+    }
+
+    let gallery = SIM_ART_GALLERY.get_or_init(init_sim_art_gallery);
+    let ordered: &[(&str, &str)] = &[
+        ("iracing", "iRacing"),
+        ("lmu", "Le Mans Ultimate"),
+        ("r3e", "RaceRoom"),
+        ("ace", "Assetto Corsa EVO"),
+        ("acr", "Assetto Corsa Rally"),
+        ("ams2", "Automobilista 2"),
+    ];
+    let mut flat: Vec<(&str, &String, &Arc<Image>)> = Vec::new();
+    // Interleave across sims (slide 0 = iR #1, slide 1 = LMU #1, ..., slide 6 = iR #2, ...) for visual variety!
+    for round in 0..8 {
+        let mut added = false;
+        for &(key, display) in ordered {
+            if let Some(list) = gallery.get(key) {
+                if let Some((lbl, img)) = list.get(round) {
+                    flat.push((display, lbl, img));
+                    added = true;
+                }
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    if flat.is_empty() {
+        return None;
+    }
+    let n = flat.len();
+    let (sim_lbl, art_lbl, img) = flat[slide_idx % n];
+    Some((sim_lbl.to_string(), art_lbl.clone(), n, img.clone()))
 }

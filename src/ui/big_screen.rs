@@ -1,19 +1,38 @@
 use crate::backend::fanatec_hid_tuning::slot_index_to_label;
+use crate::backend::screen_power::{FocusedLayoutMode, ScreenIdlePhase};
 use crate::backend::social_status::{DiscordStatus, SteamStatus};
 use crate::backend::system_health;
 use crate::theme::PitwallTheme as T;
 use crate::ui::app_shell::RigmasterShell;
-use crate::ui::hardware_assets::{sim_hero_image, sim_icon_image};
+use crate::ui::hardware_assets::{sim_hero_image, sim_hero_image_variant, sim_icon_image};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 /// Fullscreen 10-Foot "Apex Glass" Big Screen Cockpit Mode.
-/// Designed for 3440×1440 ultrawide (and center-anchored automatically on triple-screen Surround),
-/// navigated seamlessly with Steering Wheel, Throttle, Brake, Clutch, Moza HBP Handbrake,
-/// Moza SGP Shifter, Fanatec Paddles, FunkySwitch, or Mouse/Keyboard.
+/// Renders full-bleed 5K2K (5120×2160) motorsport artwork edge-to-edge on 21:9/5K2K displays
+/// (zero top logo clipping!) and spans side-screens cleanly on NVIDIA Surround while keeping
+/// interactive controls in a focused center zone, plus OLED Idle Dimming & Monitor Power-Off.
 pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) -> Div {
     let snap = shell.backend.snapshot.read().clone();
     let sets = shell.backend.settings.read().clone();
+    let bs_cfg = &sets.bigscreen_display;
+    let power = &snap.screen_power;
+
+    // Stage 2 Blackout: 100% pure OLED black (click anywhere to wake immediately)
+    if power.phase == ScreenIdlePhase::Blackout {
+        return div().size_full().bg(rgb(0x000000)).child(
+            div()
+                .id("bs-blackout-screen")
+                .size_full()
+                .bg(rgb(0x000000))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.backend.wake_screen_now();
+                    cx.notify();
+                })),
+        );
+    }
+
     let brand = &sets.brand;
     let hw = &snap.hardware;
     let f = &hw.fanatec;
@@ -21,6 +40,7 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
     let disp = &snap.displays;
     let social = &snap.social;
     let sims = &snap.watchdog.sims;
+    let extra_open = shell.extra_screen_window.is_some();
 
     let sim_idx = if sims.is_empty() {
         0
@@ -206,7 +226,61 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
                         .font_family("Consolas")
                         .font_weight(FontWeight::BOLD)
                         .text_color(T::text())
-                        .child(clock_str),
+                        .child(clock_str.clone()),
+                )
+                .when(bs_cfg.keep_pc_unlocked, |d| {
+                    d.child(
+                        div()
+                            .px(px(7.0))
+                            .py(px(2.5))
+                            .rounded(px(999.0))
+                            .bg(T::ok_bg())
+                            .font_family("Consolas")
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(T::ok())
+                            .child("🔓 UNLOCKED"),
+                    )
+                })
+                .child(
+                    div()
+                        .id("bs-extra-screen-btn")
+                        .px(px(10.0))
+                        .py(px(4.5))
+                        .rounded(px(999.0))
+                        .bg(if extra_open { T::accent_bg() } else { T::elevated() })
+                        .border_1()
+                        .border_color(if extra_open { T::accent() } else { T::border_strong() })
+                        .hover(|s| s.bg(T::hover()).border_color(T::accent()))
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if extra_open { T::accent() } else { T::text() })
+                        .cursor_pointer()
+                        .child(if extra_open { "🖥 Extra: ON" } else { "🖥 Extra Screen" })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_extra_screen(cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .id("bs-dim-now-btn")
+                        .px(px(9.0))
+                        .py(px(4.5))
+                        .rounded(px(999.0))
+                        .bg(T::elevated())
+                        .border_1()
+                        .border_color(T::border_strong())
+                        .hover(|s| s.bg(T::hover()).border_color(T::accent()))
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(T::text_sec())
+                        .cursor_pointer()
+                        .child("🌙 Dim")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.backend
+                                .trigger_manual_screen_phase(ScreenIdlePhase::Dimmed, false);
+                            cx.notify();
+                        })),
                 )
                 .child(
                     div()
@@ -276,106 +350,117 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
         .unwrap_or_default();
     let sim_installed = active_sim.map(|s| s.installed).unwrap_or(false);
     let sim_to_launch = active_sim.cloned();
-    let hero_art = sim_hero_image(&sim_id);
+    let (hero_art_label, hero_art_total, hero_art) =
+        match sim_hero_image_variant(&sim_id, shell.bs_art_offset) {
+            Some((lbl, tot, img)) => (lbl, tot, Some(img)),
+            None => ("5K2K".into(), 1, sim_hero_image(&sim_id)),
+        };
+    let hero_art_cur_num = (shell.bs_art_offset % hero_art_total.max(1)) + 1;
     let hero_icon = sim_icon_image(&sim_id);
     let sim_short_for_icon = active_sim
         .map(|s| s.short_name.clone())
         .unwrap_or_else(|| "iR".into());
 
+    // Transparent panoramic Hero Stage — sits directly over the full-bleed 5K2K (5120×2160)
+    // edge-to-edge backdrop so the upper-right game logotype & hero cars are NEVER clipped!
     let hero_stage = div()
         .flex_1()
         .min_h(px(290.0))
-        .rounded(px(22.0))
-        .bg(T::surface())
-        .border_1()
-        .border_color(sim_glow_border)
-        .overflow_hidden()
         .flex()
         .flex_col()
-        // Inset specular top accent highlight (stays cleanly inside rounded corners)
+        .justify_end()
         .child(
             div()
-                .mx(px(18.0))
-                .h(px(2.5))
-                .rounded_b(px(2.0))
-                .bg(sim_accent),
-        )
-        .child(
-            div()
-                .relative()
-                .flex_1()
-                .bg(sim_glow_bg)
-                .overflow_hidden()
-                // Full-bleed studio motorsport hero photography
-                .when_some(hero_art, |d, art| {
-                    d.child(
-                        img(art)
-                            .absolute()
-                            .inset_0()
-                            .size_full()
-                            .object_fit(ObjectFit::Cover),
-                    )
-                })
-                // Left-to-right cinematic readability scrim (preserves rich car lighting on right)
+                .w_full()
+                .px(px(6.0))
+                .pb(px(10.0))
+                .flex()
+                .flex_row()
+                .items_end()
+                .justify_between()
+                .gap(px(28.0))
+                // Left Hero Info & Giant CTAs
                 .child(
                     div()
-                        .absolute()
-                        .inset_0()
-                        .bg(linear_gradient(
-                            90.0,
-                            linear_color_stop(rgba(0x050812EE), 0.0),
-                            linear_color_stop(rgba(0x05081214), 0.68),
-                        )),
-                )
-                // Subtle bottom vignette so bottom-anchored CTAs & telemetry pod pop cleanly
-                .child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .bg(linear_gradient(
-                            0.0,
-                            linear_color_stop(rgba(0x050812D4), 0.0),
-                            linear_color_stop(rgba(0x05081200), 0.52),
-                        )),
-                )
-                .child(
-                    div()
-                        .relative()
-                        .size_full()
-                        .p(px(30.0))
+                        .flex_1()
+                        .min_w_0()
                         .flex()
-                        .flex_row()
-                        .items_end()
-                        .justify_between()
-                        .gap(px(28.0))
-                        // Left Hero Info & Giant CTAs
+                        .flex_col()
+                        .gap(px(12.0))
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
                                 .flex()
-                                .flex_col()
-                                .gap(px(12.0))
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(8.0))
                                 .child(
                                     div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .child(
-                                            div()
-                                                .px(px(10.0))
-                                                .py(px(3.5))
-                                                .rounded(px(999.0))
-                                                .bg(rgba(0x090E18CC))
-                                                .border_1()
-                                                .border_color(rgba(0xFFFFFF2E))
-                                                .font_family("Consolas")
-                                                .text_size(px(11.0))
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(sim_accent)
-                                                .child(format!("BOUND DD2: {sim_slot_lbl}")),
-                                        )
+                                        .px(px(10.0))
+                                        .py(px(3.5))
+                                        .rounded(px(999.0))
+                                        .bg(rgba(0x090E18CC))
+                                        .border_1()
+                                        .border_color(rgba(0xFFFFFF2E))
+                                        .font_family("Consolas")
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(sim_accent)
+                                        .child(format!("BOUND DD2: {sim_slot_lbl}")),
+                                )
+                                // Live 5K2K Multi-Artwork Switcher (cycles all 5 dark & vivid daylight scenes)
+                                .when(hero_art_total > 1, |d| {
+                                    d.child(
+                                        div()
+                                            .px(px(8.0))
+                                            .py(px(2.5))
+                                            .rounded(px(999.0))
+                                            .bg(rgba(0x090E18CC))
+                                            .border_1()
+                                            .border_color(rgba(0xFFFFFF2E))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .font_family("Consolas")
+                                            .text_size(px(10.5))
+                                            .child(
+                                                div()
+                                                    .id("bs-art-prev")
+                                                    .px(px(4.0))
+                                                    .cursor_pointer()
+                                                    .text_color(T::accent())
+                                                    .child("◀")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.bs_art_offset =
+                                                            this.bs_art_offset.wrapping_sub(1);
+                                                        this.bs_last_art_cycle =
+                                                            std::time::Instant::now();
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(rgb(0xE2E8F0))
+                                                    .child(format!(
+                                                        "5K2K {hero_art_cur_num}/{hero_art_total} · {hero_art_label}"
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("bs-art-next")
+                                                    .px(px(4.0))
+                                                    .cursor_pointer()
+                                                    .text_color(T::accent())
+                                                    .child("▶")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.bs_art_offset =
+                                                            this.bs_art_offset.wrapping_add(1);
+                                                        this.bs_last_art_cycle =
+                                                            std::time::Instant::now();
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    )
+                                })
                                         .child(
                                             div()
                                                 .px(px(10.0))
@@ -722,7 +807,6 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
                             )
                         }),
                 ),
-            ),
         );
 
     // ===================== 3. BOTTOM 2-ROW DOCK (SIMS OR PITWALL SERVICE DECK) =====================
@@ -1276,36 +1360,264 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
             "HBP HANDBRAKE: Pitwall Fixes   ·   SGP ▲▼: Row   ·   PADDLES: DD2 Slot   ·   CLUTCH: HUD{toggle_hint}"
         ));
 
-    // Outer full-bleed Apex Glass canvas with 21:9/5K2K hero-ratio-safe & Surround-safe cockpit container
+    // Compute Surround / Ultrawide focused center width (while outer 5K2K canvas always covers 100% full-bleed!)
+    let total_display_w: u32 = disp.live_displays.iter().map(|d| d.width).sum();
+    let is_surround_span = disp.surround_active || total_display_w > 4600;
+    let focused_max_w: Option<f32> = match bs_cfg.focused_layout_mode {
+        FocusedLayoutMode::Auto => {
+            if is_surround_span {
+                Some(2560.0)
+            } else {
+                None // Full edge-to-edge on 16:9 / 21:9 / 5K2K single displays
+            }
+        }
+        FocusedLayoutMode::Center1920 => Some(1920.0),
+        FocusedLayoutMode::Ultrawide2560 => Some(2560.0),
+        FocusedLayoutMode::FullEdgeToEdge => None,
+    };
+
+    let dim_alpha = ((bs_cfg.idle_dim_opacity_pct.clamp(40, 92) as u32) * 255 / 100) as u32;
+    let full_clock_str = chrono::Local::now().format("%H:%M:%S").to_string();
+    let full_date_str = chrono::Local::now().format("%A, %d %B").to_string();
+
+    // Outer FULL-BLEED 5K2K (5120×2160) Apex Glass canvas:
+    // - Fills 100% vertically & horizontally on 21:9 / 5K2K (1:1 aspect -> ZERO logo clipping!)
+    // - Covers side-screens seamlessly on Surround / triple-monitor setups while centering the focused cockpit
     div()
+        .relative()
         .size_full()
         .bg(T::bg())
-        .p(px(24.0))
+        .overflow_hidden()
         .flex()
         .flex_col()
         .items_center()
+        // Full-bleed 5K2K (5120×2160) studio motorsport backdrop
+        .when_some(hero_art, |d, art| {
+            d.child(
+                img(art)
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .object_fit(ObjectFit::Cover),
+            )
+        })
+        // Soft left-to-right readability scrim (leaves upper-right 5K2K logo & hero cars bright & crisp!)
         .child(
             div()
-                .w_full()
-                .max_w(px(2680.0))
-                .flex_1()
+                .absolute()
+                .inset_0()
+                .bg(linear_gradient(
+                    90.0,
+                    linear_color_stop(rgba(0x050812D6), 0.0),
+                    linear_color_stop(rgba(0x05081208), 0.56),
+                )),
+        )
+        // Soft bottom scrim so floating Hero CTAs & Carousel Dock pop crisply over the 5K2K backdrop
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .bg(linear_gradient(
+                    0.0,
+                    linear_color_stop(rgba(0x050812EB), 0.0),
+                    linear_color_stop(rgba(0x05081200), 0.44),
+                )),
+        )
+        // Subtle top-edge darkening strip behind floating Top Capsule Bar (keeps top capsule readable on vivid daylight art)
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(86.0))
+                .bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(rgba(0x050812B8), 0.0),
+                    linear_color_stop(rgba(0x05081200), 1.0),
+                )),
+        )
+        // Main Focused Cockpit Layer (expands 100% vertically, respects focused width, optional Surround side wings)
+        .child(
+            div()
+                .relative()
+                .size_full()
+                .p(px(22.0))
                 .flex()
-                .flex_col()
-                .justify_between()
-                .gap(px(18.0))
-                .child(top_bar)
-                .child(hero_stage)
-                .when(shell.bs_drawer_open, |d| d.child(handbrake_drawer))
+                .flex_row()
+                .items_stretch()
+                .justify_center()
+                .gap(px(20.0))
+                // Left Surround Side-Wing (visible automatically on Surround / wide multi-screen spans)
+                .when(is_surround_span && bs_cfg.cover_side_screens && focused_max_w.is_some(), |d| {
+                    d.child(
+                        div()
+                            .flex_1()
+                            .min_w(px(220.0))
+                            .p(px(24.0))
+                            .rounded(px(22.0))
+                            .bg(rgba(0x050812AA))
+                            .border_1()
+                            .border_color(rgba(0xFFFFFF1C))
+                            .flex()
+                            .flex_col()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .font_family("Consolas")
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(T::accent())
+                                    .child("LEFT WING · PITWALL CLOCK"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .font_family("Consolas")
+                                            .text_size(px(58.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(0xF8FAFC))
+                                            .child(full_clock_str.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(16.0))
+                                            .text_color(rgba(0xE2E8F0CC))
+                                            .child(full_date_str.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .font_family("Consolas")
+                                    .text_size(px(11.0))
+                                    .text_color(T::text_sec())
+                                    .child(format!("Surround Span · {} active display(s)", disp.live_displays.len())),
+                            ),
+                    )
+                })
+                // Focused Center Interactive Cockpit
                 .child(
                     div()
+                        .w_full()
+                        .when_some(focused_max_w, |d, mw| d.max_w(px(mw)))
+                        .h_full()
+                        .flex_1()
                         .flex()
                         .flex_col()
-                        .gap(px(8.0))
-                        .child(row_header)
-                        .child(dock_content),
+                        .justify_between()
+                        .gap(px(14.0))
+                        .child(top_bar)
+                        .child(hero_stage)
+                        .when(shell.bs_drawer_open, |d| d.child(handbrake_drawer))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .child(row_header)
+                                .child(dock_content),
+                        )
+                        .child(footer_legend),
                 )
-                .child(footer_legend),
+                // Right Surround Side-Wing (live telemetry & system status on right monitor)
+                .when(is_surround_span && bs_cfg.cover_side_screens && focused_max_w.is_some(), |d| {
+                    d.child(
+                        div()
+                            .flex_1()
+                            .min_w(px(220.0))
+                            .p(px(24.0))
+                            .rounded(px(22.0))
+                            .bg(rgba(0x050812AA))
+                            .border_1()
+                            .border_color(rgba(0xFFFFFF1C))
+                            .flex()
+                            .flex_col()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .font_family("Consolas")
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(T::accent())
+                                    .child("RIGHT WING · RIG STATUS"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.0))
+                                    .font_family("Consolas")
+                                    .text_size(px(13.0))
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(if ready { T::ok() } else { T::warn() })
+                                            .child(if ready {
+                                                "● ALL SYSTEMS READY".into()
+                                            } else {
+                                                format!("▲ {total_drifts} DRIFT(S)")
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(T::text())
+                                            .child(format!("DD2 {active_slot_lbl} · FF {}% · BRF {}%", f.ff, f.brf)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(T::text_sec())
+                                            .child(format!("CPU {:.0}% · RAM {:.1}G", snap.system.cpu_pct, snap.system.ram_used_gb)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .font_family("Consolas")
+                                    .text_size(px(10.5))
+                                    .text_color(T::muted())
+                                    .child(format!("5K2K Art · {hero_art_label}")),
+                            ),
+                    )
+                }),
         )
+        // Stage 1 OLED Idle Dimming Veil (click anywhere or move wheel/pedal/mouse to wake!)
+        .when(power.phase == ScreenIdlePhase::Dimmed, |d| {
+            d.child(
+                div()
+                    .id("bs-dim-veil")
+                    .absolute()
+                    .inset_0()
+                    .bg(rgba(dim_alpha))
+                    .cursor_pointer()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .font_family("Consolas")
+                            .text_size(px(72.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgba(0xF8FAFC66))
+                            .child(full_clock_str.clone()),
+                    )
+                    .child(
+                        div()
+                            .font_family("Consolas")
+                            .text_size(px(13.0))
+                            .text_color(rgba(0x94A3B877))
+                            .child("BIG SCREEN DIMMED · Move wheel, pedal, mouse, or click to wake"),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.backend.wake_screen_now();
+                        cx.notify();
+                    })),
+            )
+        })
 }
 
 fn rig_mini_bar(label: &str, val_str: &str, frac: f32, color: Rgba) -> Div {

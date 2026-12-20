@@ -15,6 +15,9 @@ use crate::backend::{
     osd_watcher::OsdNotification,
     paths,
     rig_controller::RigControllerConfig,
+    screen_power::{
+        BigScreenDisplayConfig, ScreenIdlePhase, ScreenPowerManager, ScreenPowerSnapshot,
+    },
     simhub::SimHubComplianceSnapshot,
     social_status::{self, DiscordStatus, SocialStatusSnapshot, SteamStatus},
     system_health::SystemHealthSnapshot,
@@ -328,6 +331,8 @@ pub struct PersistedSettings {
     #[serde(default = "default_true")]
     pub bigscreen_pause_on_game: bool,
     #[serde(default)]
+    pub bigscreen_display: BigScreenDisplayConfig,
+    #[serde(default)]
     pub auto_stealth_on_game: bool,
     pub cockpit_cards_visible: Vec<String>,
     #[serde(default = "default_true")]
@@ -356,6 +361,7 @@ impl Default for PersistedSettings {
             startup_mode: StartupMode::MinimizedToTray,
             bigscreen_always_on_top: true,
             bigscreen_pause_on_game: true,
+            bigscreen_display: BigScreenDisplayConfig::default(),
             auto_stealth_on_game: false,
             cockpit_cards_visible: vec![
                 "health".into(),
@@ -405,6 +411,8 @@ pub struct SharedSnapshot {
     pub watchdog: GameWatchdogSnapshot,
     /// Purely informational VR headset & OpenXR/OpenVR/SteamVR availability (never counted as drift!)
     pub vr: VrEnvironmentSnapshot,
+    /// Live Big Screen idle dimming, monitor power-off (DPMS) & keep-unlocked state
+    pub screen_power: ScreenPowerSnapshot,
     pub last_toast: Option<String>,
 }
 
@@ -452,6 +460,10 @@ pub struct AppBackend {
     /// Live Fanatec RevLED & FlagLED test preview + stop flag
     pub rev_led_preview: Arc<RwLock<RevLedPreviewState>>,
     pub rev_led_test_stop: Arc<AtomicBool>,
+    /// Tracks whether Big Screen mode is currently active (for 30m Dim & 2h Blackout/Monitor-Off)
+    pub big_screen_active_flag: Arc<AtomicBool>,
+    /// Manual power-phase trigger (`Some((phase, power_off))`) for Test Dim / Test Screen Off / Wake
+    pub manual_screen_power_cmd: Arc<RwLock<Option<(ScreenIdlePhase, bool)>>>,
 }
 
 impl AppBackend {
@@ -488,6 +500,8 @@ impl AppBackend {
         let launcher_overlay_dismissed = Arc::new(AtomicBool::new(false));
         let rev_led_preview = Arc::new(RwLock::new(RevLedPreviewState::default()));
         let rev_led_test_stop = Arc::new(AtomicBool::new(false));
+        let big_screen_active_flag = Arc::new(AtomicBool::new(false));
+        let manual_screen_power_cmd = Arc::new(RwLock::new(None));
 
         let backend = Self {
             snapshot: snapshot.clone(),
@@ -510,6 +524,8 @@ impl AppBackend {
             launcher_overlay_dismissed: launcher_overlay_dismissed.clone(),
             rev_led_preview: rev_led_preview.clone(),
             rev_led_test_stop: rev_led_test_stop.clone(),
+            big_screen_active_flag: big_screen_active_flag.clone(),
+            manual_screen_power_cmd: manual_screen_power_cmd.clone(),
         };
 
         // Initial background catalog scan for Apps & Installer
@@ -1200,7 +1216,63 @@ impl AppBackend {
             });
         }
 
+        // Dedicated 500ms Big Screen Idle Dimming, Physical Monitor DPMS Power-Off & Keep-Unlocked watcher
+        {
+            let snap = snapshot.clone();
+            let sets = settings.clone();
+            let bs_flg = big_screen_active_flag.clone();
+            let man_cmd = manual_screen_power_cmd.clone();
+            std::thread::spawn(move || {
+                let mut mgr = ScreenPowerManager::new();
+                loop {
+                    if let Some((phase, power_off)) = man_cmd.write().take() {
+                        if phase == ScreenIdlePhase::Active {
+                            mgr.wake_now();
+                        } else {
+                            mgr.trigger_manual_phase(phase, power_off);
+                        }
+                    }
+
+                    let cfg = sets.read().bigscreen_display.clone();
+                    let bs_active = bs_flg.load(Ordering::Relaxed);
+                    let (game_running, steer_deg, thr, brk, clu, hb, any_btn) = {
+                        let s = snap.read();
+                        let h = &s.hardware;
+                        (
+                            s.watchdog.phase.is_game_running(),
+                            h.steer_deg,
+                            h.throttle_pct,
+                            h.brake_pct,
+                            h.clutch_pct,
+                            h.moza_hb_out * 100.0,
+                            !h.wheel_buttons.is_empty() || !h.moza_shifter_buttons.is_empty(),
+                        )
+                    };
+
+                    let power_snap =
+                        mgr.poll(&cfg, bs_active, game_running, steer_deg, thr, brk, clu, hb, any_btn);
+                    snap.write().screen_power = power_snap;
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+            });
+        }
+
         backend
+    }
+
+    pub fn set_big_screen_active(&self, active: bool) {
+        self.big_screen_active_flag.store(active, Ordering::Relaxed);
+        if active {
+            self.wake_screen_now();
+        }
+    }
+
+    pub fn wake_screen_now(&self) {
+        *self.manual_screen_power_cmd.write() = Some((ScreenIdlePhase::Active, false));
+    }
+
+    pub fn trigger_manual_screen_phase(&self, phase: ScreenIdlePhase, power_off: bool) {
+        *self.manual_screen_power_cmd.write() = Some((phase, power_off));
     }
 
     pub fn push_osd(&self, mut notif: OsdNotification) {

@@ -4,6 +4,7 @@ pub mod big_screen;
 pub mod compliance_view;
 pub mod dashboard;
 pub mod displays_view;
+pub mod extra_screen_window;
 pub mod game_profiles_view;
 pub mod hardware_assets;
 pub mod hardware_view;
