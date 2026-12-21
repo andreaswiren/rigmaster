@@ -1,4 +1,3 @@
-use crate::backend::fanatec_hid_tuning::slot_index_to_label;
 use crate::backend::vr_runtime::DisplayOutputMode;
 use crate::backend::{config_timeline, nvidia_surround, system_health};
 use crate::state::ActiveWorkspace;

@@ -392,10 +392,34 @@ impl RigmasterShell {
         }
     }
 
+    /// Schedules `tray::set_bigscreen_window_mode_ex` on the UI foreground executor AFTER the
+    /// current `on_click` / `render` callback releases GPUI's `AppCell` borrow!
+    /// Calling `SetWindowPos` synchronously while `AppCell` is borrowed causes GPUI's `on_resize`
+    /// callback (`handle.update -> window.bounds_changed`) to fail its borrow and leave
+    /// `Window.viewport_size` stuck at the smaller pre-BigScreen window size (e.g. 1480×900).
+    fn defer_bigscreen_window_apply(
+        &self,
+        enter: bool,
+        topmost: bool,
+        cover_sides: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let weak = cx.weak_entity();
+        let mut async_cx = cx.to_async();
+        cx.foreground_executor()
+            .spawn(async move {
+                tray::set_bigscreen_window_mode_ex(enter, topmost, cover_sides);
+                let _ = weak.update(&mut async_cx, |_, cx| {
+                    cx.notify();
+                });
+            })
+            .detach();
+    }
+
     pub fn set_big_screen(&mut self, enable: bool, cx: &mut Context<Self>) {
         self.big_screen_mode = enable;
         self.bs_drawer_open = false;
-        self.bs_needs_window_sync = true;
+        self.bs_needs_window_sync = false;
         self.backend.set_big_screen_active(enable);
         let (topmost, cover_sides, extra_auto) = {
             let s = self.backend.settings.read();
@@ -408,13 +432,13 @@ impl RigmasterShell {
         if enable {
             self.rig_engine.reset_safety_gate();
             self.bs_last_art_cycle = std::time::Instant::now();
-            tray::set_bigscreen_window_mode_ex(true, topmost, cover_sides);
+            self.defer_bigscreen_window_apply(true, topmost, cover_sides, cx);
             if extra_auto && self.extra_screen_window.is_none() {
                 self.open_extra_screen(cx);
             }
             self.backend.set_toast("Entered Big Screen Cockpit (5K2K Fullscreen)");
         } else {
-            tray::set_bigscreen_window_mode_ex(false, false, false);
+            self.defer_bigscreen_window_apply(false, false, false, cx);
             if extra_auto {
                 self.close_extra_screen(cx);
             }
@@ -593,7 +617,7 @@ impl RigmasterShell {
             if self.big_screen_mode && pause_on_game {
                 self.rig_engine.reset_safety_gate();
                 let cover_sides = self.backend.settings.read().bigscreen_display.cover_side_screens;
-                tray::set_bigscreen_window_mode_ex(true, bs_topmost, cover_sides);
+                self.defer_bigscreen_window_apply(true, bs_topmost, cover_sides, cx);
                 self.backend.force_refresh_slow();
                 self.backend.set_toast("Sim exited · Big Screen Cockpit restored");
             }
@@ -1002,7 +1026,7 @@ impl RigmasterShell {
 
 impl Render for RigmasterShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Keep GPUI's DirectX/DirectComposition swapchain size synchronized with Win32 fullscreen / desktop transitions
+        // Deferred startup sync for `--bigscreen` launches (never calls SetWindowPos while AppCell is borrowed!)
         if self.bs_needs_window_sync {
             self.bs_needs_window_sync = false;
             if self.big_screen_mode {
@@ -1013,12 +1037,9 @@ impl Render for RigmasterShell {
                         s.bigscreen_display.cover_side_screens,
                     )
                 };
-                // True borderless WS_POPUP at exact monitor rect (mx, my, mw, mh).
-                // SetWindowPos dispatches WM_SIZE directly to GPUI with exact client dimensions (0px overhang!).
-                tray::set_bigscreen_window_mode_ex(true, topmost, cover_sides);
+                self.defer_bigscreen_window_apply(true, topmost, cover_sides, cx);
             } else {
-                tray::set_bigscreen_window_mode_ex(false, false, false);
-                window.resize(size(px(1480.0), px(900.0)));
+                self.defer_bigscreen_window_apply(false, false, false, cx);
             }
         }
 

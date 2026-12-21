@@ -237,11 +237,12 @@ pub fn set_bigscreen_window_mode_ex(enter: bool, always_on_top: bool, span_side_
             GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow,
         };
         use windows::Win32::UI::WindowsAndMessaging::{
-            GWL_STYLE, GetSystemMetrics, GetWindowLongW, GetWindowRect, HWND_NOTOPMOST,
-            HWND_TOPMOST, IsIconic, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-            SM_YVIRTUALSCREEN, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_SHOWWINDOW,
-            SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow, WS_BORDER, WS_CAPTION,
-            WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
+            GWL_STYLE, GetClientRect, GetSystemMetrics, GetWindowLongW, GetWindowRect,
+            HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, SIZE_RESTORED, SM_CXVIRTUALSCREEN,
+            SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, SW_SHOW,
+            SWP_FRAMECHANGED, SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow, SetWindowLongW,
+            SetWindowPos, ShowWindow, WM_SIZE, WS_BORDER, WS_CAPTION, WS_MAXIMIZEBOX,
+            WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
         };
 
         let h = MAIN_HWND.load(Ordering::Relaxed);
@@ -331,6 +332,19 @@ pub fn set_bigscreen_window_mode_ex(enter: bool, always_on_top: bool, span_side_
                     SWP_FRAMECHANGED | SWP_SHOWWINDOW,
                 );
                 let _ = SetForegroundWindow(hwnd);
+                // Ensure GPUI's DirectX renderer and Window.viewport_size always receive the exact client size
+                let mut cr = RECT::default();
+                if GetClientRect(hwnd, &mut cr).is_ok() {
+                    let cw = (cr.right - cr.left).max(1) as usize;
+                    let ch = (cr.bottom - cr.top).max(1) as usize;
+                    let lparam = ((ch & 0xFFFF) << 16) | (cw & 0xFFFF);
+                    let _ = SendMessageW(
+                        hwnd,
+                        WM_SIZE,
+                        Some(windows::Win32::Foundation::WPARAM(SIZE_RESTORED as usize)),
+                        Some(windows::Win32::Foundation::LPARAM(lparam as isize)),
+                    );
+                }
             } else {
                 if let Some(orig_style) = SAVED_DESKTOP_STYLE.lock().take() {
                     let _ = SetWindowLongW(hwnd, GWL_STYLE, orig_style);
@@ -355,6 +369,18 @@ pub fn set_bigscreen_window_mode_ex(enter: bool, always_on_top: bool, span_side_
                     bh,
                     SWP_FRAMECHANGED | SWP_SHOWWINDOW,
                 );
+                let mut cr = RECT::default();
+                if GetClientRect(hwnd, &mut cr).is_ok() {
+                    let cw = (cr.right - cr.left).max(1) as usize;
+                    let ch = (cr.bottom - cr.top).max(1) as usize;
+                    let lparam = ((ch & 0xFFFF) << 16) | (cw & 0xFFFF);
+                    let _ = SendMessageW(
+                        hwnd,
+                        WM_SIZE,
+                        Some(windows::Win32::Foundation::WPARAM(SIZE_RESTORED as usize)),
+                        Some(windows::Win32::Foundation::LPARAM(lparam as isize)),
+                    );
+                }
             }
         }
     }
