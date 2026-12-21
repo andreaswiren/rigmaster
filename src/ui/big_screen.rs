@@ -329,25 +329,58 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
     let sim_name = active_sim
         .map(|s| s.name.clone())
         .unwrap_or_else(|| "iRacing".into());
-    let sim_ffb = active_sim
-        .map(|s| s.ffb_summary.clone())
-        .unwrap_or_default();
     let active_prof = sets
         .game_profiles
         .get(&sim_id)
         .cloned()
         .unwrap_or_else(|| crate::backend::iracing_quickrace::GameProfileConfig::default_for(&sim_id));
-    let sim_slot_num = active_prof.default_dd2_slot;
-    let sim_slot_lbl = slot_index_to_label(sim_slot_num);
+    let sim_profiles: Vec<crate::backend::iracing_quickrace::GameProfileConfig> = sets
+        .game_profiles
+        .profiles
+        .iter()
+        .filter(|p| p.sim_id == sim_id)
+        .cloned()
+        .collect();
+    let wheel_bound_badge = active_prof.wheel_bound_badge();
+    let prof_hw_summary = active_prof.hardware_summary_line();
     let sim_is_vr = active_prof.display_mode == crate::backend::vr_runtime::DisplayOutputMode::Vr;
     let sim_id_vr_toggle = sim_id.clone();
     let vr_headset_connected = snap.vr.headset_connected;
     let sim_uses_native_launcher = active_sim
         .map(|s| s.id == "iracing" || s.native_launcher_exe.is_some())
         .unwrap_or(false);
-    let sim_apps_str = active_sim
-        .map(|s| s.companion_apps.join(" · "))
-        .unwrap_or_default();
+    // Live companion app policy summary built directly from this Game Profile + Global App Checks
+    let sim_apps_str = {
+        use crate::backend::iracing_quickrace::AppProfilePolicy;
+        let mut req_apps = Vec::new();
+        let mut stop_apps = Vec::new();
+        for a in &snap.system.apps {
+            let global_on = sets
+                .global_app_checks
+                .get(&a.name)
+                .copied()
+                .unwrap_or(a.enabled);
+            match active_prof.effective_app_policy(&a.name, global_on) {
+                AppProfilePolicy::RequireRunning => req_apps.push(a.name.clone()),
+                AppProfilePolicy::MustBeStopped => stop_apps.push(a.name.clone()),
+                _ => {}
+            }
+        }
+        let mut segs = Vec::new();
+        if !req_apps.is_empty() {
+            segs.push(format!("Apps: {}", req_apps.join(" · ")));
+        }
+        if !stop_apps.is_empty() {
+            segs.push(format!("Force OFF: {}", stop_apps.join(", ")));
+        }
+        if segs.is_empty() {
+            active_sim
+                .map(|s| format!("Stack: {}", s.companion_apps.join(" · ")))
+                .unwrap_or_default()
+        } else {
+            segs.join("  ·  ")
+        }
+    };
     let sim_installed = active_sim.map(|s| s.installed).unwrap_or(false);
     let sim_to_launch = active_sim.cloned();
     let (hero_art_label, hero_art_total, hero_art) =
@@ -405,8 +438,75 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
                                         .text_size(px(11.0))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(sim_accent)
-                                        .child(format!("BOUND DD2: {sim_slot_lbl}")),
+                                        .child(wheel_bound_badge),
                                 )
+                                // Active Game Profile badge / live 1-click multi-profile switcher
+                                .child({
+                                    if sim_profiles.len() <= 1 {
+                                        div()
+                                            .px(px(10.0))
+                                            .py(px(3.5))
+                                            .rounded(px(999.0))
+                                            .bg(rgba(0x090E18CC))
+                                            .border_1()
+                                            .border_color(rgba(0xFFFFFF2E))
+                                            .font_family("Consolas")
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0xE2E8F0))
+                                            .child(format!("◈ {}", active_prof.profile_name))
+                                    } else {
+                                        let mut prof_row = div()
+                                            .px(px(4.0))
+                                            .py(px(2.0))
+                                            .rounded(px(999.0))
+                                            .bg(rgba(0x090E18CC))
+                                            .border_1()
+                                            .border_color(rgba(0xFFFFFF2E))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0));
+                                        for (p_idx, p) in sim_profiles.iter().enumerate() {
+                                            let is_cur = p.profile_id == active_prof.profile_id;
+                                            let sim_k = p.sim_id.clone();
+                                            let pid_k = p.profile_id.clone();
+                                            let pname_k = p.profile_name.clone();
+                                            let short_lbl = p
+                                                .profile_name
+                                                .split(" · ")
+                                                .nth(1)
+                                                .unwrap_or(&p.profile_name)
+                                                .to_string();
+                                            let slot_short = p.wheel_setup_label();
+                                            prof_row = prof_row.child(
+                                                div()
+                                                    .id(SharedString::from(format!("bs-prof-pick-{p_idx}")))
+                                                    .px(px(8.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(999.0))
+                                                    .bg(if is_cur { T::accent_cta() } else { rgba(0xFFFFFF0A) })
+                                                    .font_family("Consolas")
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(if is_cur { T::cta_text() } else { rgb(0xCBD5E1) })
+                                                    .cursor_pointer()
+                                                    .child(format!("◈ {short_lbl} ({slot_short})"))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        {
+                                                            let mut s = this.backend.settings.write();
+                                                            s.game_profiles.set_active_profile(&sim_k, &pid_k);
+                                                            s.save();
+                                                        }
+                                                        this.backend.set_toast(format!(
+                                                            "Active Game Profile → {pname_k}"
+                                                        ));
+                                                        cx.notify();
+                                                    })),
+                                            );
+                                        }
+                                        prof_row
+                                    }
+                                })
                                 // Live 5K2K Multi-Artwork Switcher (cycles all 5 dark & vivid daylight scenes)
                                 .when(hero_art_total > 1, |d| {
                                     d.child(
@@ -543,9 +643,9 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(14.5))
+                                        .text_size(px(14.0))
                                         .text_color(rgba(0xE2E8F0E6))
-                                        .child(format!("{sim_ffb}  ·  Stack: {sim_apps_str}")),
+                                        .child(format!("{prof_hw_summary}  ·  {sim_apps_str}")),
                                 )
                                 .child(
                                     div()
@@ -902,7 +1002,33 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
         for (idx, sim) in sims.iter().enumerate() {
             let selected = idx == sim_idx;
             let accent = rgb(sim.accent_hex);
-            let slot_s = slot_index_to_label(sim.default_slot);
+            let card_prof = sets
+                .game_profiles
+                .get(&sim.id)
+                .cloned()
+                .unwrap_or_else(|| crate::backend::iracing_quickrace::GameProfileConfig::default_for(&sim.id));
+            let card_prof_count = sets
+                .game_profiles
+                .profiles
+                .iter()
+                .filter(|p| p.sim_id == sim.id)
+                .count();
+            let card_mode_tag = if card_prof.display_mode == crate::backend::vr_runtime::DisplayOutputMode::Vr {
+                "VR"
+            } else {
+                "Flat"
+            };
+            let card_slot = card_prof.wheel_setup_label();
+            let slot_s = if card_prof_count > 1 {
+                let sub = card_prof
+                    .profile_name
+                    .split(" · ")
+                    .nth(1)
+                    .unwrap_or(&card_prof.profile_name);
+                format!("{sub} · {card_slot} ({card_prof_count})")
+            } else {
+                format!("{card_mode_tag} · {card_slot}")
+            };
             let card_art = sim_hero_image(&sim.id);
             let card_icon = sim_icon_image(&sim.id);
             sim_row = sim_row.child(

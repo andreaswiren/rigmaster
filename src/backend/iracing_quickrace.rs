@@ -437,6 +437,82 @@ impl GameProfileConfig {
         }
     }
 
+    /// Returns the active wheel/base setup label from this Game Profile (Fanatec Setup 1..5 / Auto Setup,
+    /// or the selected profile slot for non-Fanatec wheel bases).
+    pub fn wheel_setup_label(&self) -> String {
+        let wb = &self.rig_hardware.wheel_and_base;
+        if wb.vendor.eq_ignore_ascii_case("None") {
+            return "No Wheel".into();
+        }
+        if wb.vendor.eq_ignore_ascii_case("Fanatec") {
+            crate::backend::fanatec_hid_tuning::slot_index_to_label(self.default_dd2_slot)
+                .to_string()
+        } else if !wb.profile_slot.trim().is_empty() {
+            wb.profile_slot.clone()
+        } else {
+            wb.device_model.clone()
+        }
+    }
+
+    /// Compact badge text for the bound wheel base & setup slot (e.g. `BOUND DD2: Setup 1`).
+    pub fn wheel_bound_badge(&self) -> String {
+        let wb = &self.rig_hardware.wheel_and_base;
+        if wb.vendor.eq_ignore_ascii_case("None") {
+            "WHEEL: NONE".into()
+        } else if wb.vendor.eq_ignore_ascii_case("Fanatec") {
+            format!("BOUND DD2: {}", self.wheel_setup_label())
+        } else {
+            format!(
+                "{}: {}",
+                wb.vendor.to_uppercase(),
+                self.wheel_setup_label()
+            )
+        }
+    }
+
+    /// Concise live hardware summary built directly from this Game Profile's multi-vendor assignments.
+    pub fn hardware_summary_line(&self) -> String {
+        let hw = &self.rig_hardware;
+        let mut parts: Vec<String> = Vec::new();
+        if !hw.wheel_and_base.vendor.eq_ignore_ascii_case("None") {
+            let model = if hw.wheel_and_base.device_model.is_empty() {
+                hw.wheel_and_base.vendor.as_str()
+            } else {
+                hw.wheel_and_base.device_model.as_str()
+            };
+            parts.push(format!("{model} ({})", self.wheel_setup_label()));
+        }
+        if !hw.brake.vendor.eq_ignore_ascii_case("None") {
+            let b = if !hw.brake.profile_slot.is_empty() {
+                format!("Brake: {} ({})", hw.brake.vendor, hw.brake.profile_slot)
+            } else {
+                format!("Brake: {}", hw.brake.device_model)
+            };
+            parts.push(b);
+        }
+        if !hw.handbrake.vendor.eq_ignore_ascii_case("None") {
+            let hb = if !hw.handbrake.profile_slot.is_empty() {
+                format!("HB: {}", hw.handbrake.profile_slot)
+            } else {
+                format!("HB: {}", hw.handbrake.vendor)
+            };
+            parts.push(hb);
+        }
+        if !hw.shifter.vendor.eq_ignore_ascii_case("None") {
+            let sh = if !hw.shifter.profile_slot.is_empty() {
+                format!("Shifter: {}", hw.shifter.profile_slot)
+            } else {
+                format!("Shifter: {}", hw.shifter.vendor)
+            };
+            parts.push(sh);
+        }
+        if parts.is_empty() {
+            "Default Rig Hardware".into()
+        } else {
+            parts.join(" · ")
+        }
+    }
+
     /// Resolves final launch command-line arguments combining VR runtime flags + user CLI args.
     pub fn effective_launch_args(&self, force_vr: Option<bool>) -> String {
         let want_vr = force_vr.unwrap_or(self.display_mode == DisplayOutputMode::Vr);

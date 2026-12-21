@@ -1056,7 +1056,7 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
                 crate::backend::iracing_quickrace::GameProfileConfig::default_for(&sim.id)
             });
         let is_vr = active_prof.display_mode == DisplayOutputMode::Vr;
-        let slot_lbl = slot_index_to_label(active_prof.default_dd2_slot);
+        let slot_lbl = active_prof.wheel_setup_label();
         let installed = sim.installed;
         let sim_for_launch = sim.clone();
         let sim_id_vr = sim.id.clone();
