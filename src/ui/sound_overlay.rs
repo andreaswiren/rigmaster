@@ -558,7 +558,33 @@ impl Render for SoundOverlayView {
                                 dock_pct as f32 / 100.0,
                                 dock_color,
                             )),
-                    ),
+                    )
+                    .when(!snap.peripherals_battery.devices.is_empty(), |d| {
+                        let mut prow = div()
+                            .pt(px(4.0))
+                            .border_t_1()
+                            .border_color(rgba(0xFFFFFF12))
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(6.0));
+                        for pd in snap.peripherals_battery.devices.iter().take(4) {
+                            let pcol = if pd.battery_pct.map(|p| p <= 20).unwrap_or(false) && !pd.charging {
+                                T::warn()
+                            } else if pd.battery_pct.is_some() {
+                                T::ok()
+                            } else {
+                                T::text_sec()
+                            };
+                            prow = prow.child(
+                                div()
+                                    .font_family("Consolas")
+                                    .text_size(px(9.0))
+                                    .text_color(pcol)
+                                    .child(format!("{} {}", pd.name, pd.status_text)),
+                            );
+                        }
+                        d.child(prow)
+                    }),
             );
         }
 
@@ -627,13 +653,45 @@ impl Render for SoundOverlayView {
                             )
                             .child(
                                 div()
-                                    .font_family("Consolas")
-                                    .text_size(px(10.0))
-                                    .text_color(T::cyan())
-                                    .child(format!(
-                                        "{:+.0}° · G:{}",
-                                        hw.steer_deg, hw.moza_shifter_gear
-                                    )),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child({
+                                        let cs_on = self.backend.settings.read().childsafe.enabled;
+                                        div()
+                                            .id("hud-childsafe-btn")
+                                            .px(px(5.0))
+                                            .py(px(1.5))
+                                            .rounded(px(3.5))
+                                            .bg(if cs_on { T::warn_bg() } else { rgba(0xFFFFFF10) })
+                                            .border_1()
+                                            .border_color(if cs_on { T::warn() } else { rgba(0xFFFFFF1A) })
+                                            .font_family("Consolas")
+                                            .text_size(px(9.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(if cs_on { T::warn() } else { T::text_sec() })
+                                            .cursor_pointer()
+                                            .child(if cs_on { "🛡 1Nm ON" } else { "🛡 1Nm" })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let on = this.backend.settings.read().childsafe.enabled;
+                                                if on {
+                                                    this.backend.disable_childsafe_lock();
+                                                } else {
+                                                    this.backend.enable_childsafe_lock();
+                                                }
+                                                cx.notify();
+                                            }))
+                                    })
+                                    .child(
+                                        div()
+                                            .font_family("Consolas")
+                                            .text_size(px(10.0))
+                                            .text_color(T::cyan())
+                                            .child(format!(
+                                                "{:+.0}° · G:{}",
+                                                hw.steer_deg, hw.moza_shifter_gear
+                                            )),
+                                    ),
                             ),
                     )
                     .child(slot_pills)

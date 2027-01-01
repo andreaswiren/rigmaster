@@ -658,8 +658,12 @@ pub fn render_settings(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let mut b = this.backend.settings.read().brand.clone();
                         b.preset = preset;
-                        b.custom_accent_hex = None;
-                        b.custom_cta_hex = None;
+                        b.clear_overrides();
+                        if let Some(lp) = preset.default_layout() {
+                            b.layout_preset = lp;
+                            let mut s = this.backend.settings.write();
+                            s.cockpit_grid = crate::state::CockpitGridConfig::for_preset(lp);
+                        }
                         this.backend.apply_and_save_brand(b);
                         this.backend.set_toast(format!("Applied theme: {}", preset.label()));
                         cx.notify();

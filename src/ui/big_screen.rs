@@ -102,17 +102,17 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
                 .gap(px(12.0))
                 .child(
                     div()
-                        .w(px(26.0))
-                        .h(px(26.0))
-                        .rounded(px(8.0))
-                        .bg(T::accent_cta())
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(T::cta_text())
-                        .child(brand.brand_monogram.clone()),
+                        .w(px(28.0))
+                        .h(px(28.0))
+                        .rounded(px(7.0))
+                        .overflow_hidden()
+                        .flex_shrink_0()
+                        .child(
+                            img(crate::ui::hardware_assets::app_wheel_icon())
+                                .w_full()
+                                .h_full()
+                                .object_fit(ObjectFit::Contain),
+                        ),
                 )
                 .child(
                     div()
@@ -169,6 +169,39 @@ pub fn render_big_screen(shell: &RigmasterShell, cx: &mut Context<RigmasterShell
                         .text_color(T::accent())
                         .child(format!("DD2 {active_slot_lbl} · FF {}% · BRF {}%", f.ff, f.brf)),
                 )
+                .child({
+                    let cs_on = shell.backend.settings.read().childsafe.enabled;
+                    div()
+                        .id("bs-childsafe-btn")
+                        .px(px(9.0))
+                        .py(px(3.5))
+                        .rounded(px(999.0))
+                        .bg(if cs_on { T::warn_bg() } else { T::elevated() })
+                        .border_1()
+                        .border_color(if cs_on { T::warn() } else { T::border() })
+                        .hover(|s| s.bg(T::hover()))
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(if cs_on { T::warn() } else { T::text_sec() })
+                        .cursor_pointer()
+                        .child(if cs_on { "🛡 1Nm LOCKED" } else { "🛡 Childsafe" })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let is_on = this.backend.settings.read().childsafe.enabled;
+                            if is_on {
+                                if this.childsafe_unlock_armed {
+                                    this.childsafe_unlock_armed = false;
+                                    this.backend.disable_childsafe_lock();
+                                } else {
+                                    this.childsafe_unlock_armed = true;
+                                    this.backend.set_toast("Click '🛡 1Nm LOCKED' again to confirm unlocking 25 Nm");
+                                }
+                            } else {
+                                this.childsafe_unlock_armed = false;
+                                this.backend.enable_childsafe_lock();
+                            }
+                            cx.notify();
+                        }))
+                })
                 .child(div().w(px(1.0)).h(px(16.0)).bg(T::border()))
                 .child(
                     div()

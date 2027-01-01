@@ -15,6 +15,7 @@ pub mod marvin_ffb;
 pub mod nvidia_surround;
 pub mod osd_watcher;
 pub mod paths;
+pub mod peripherals_battery;
 pub mod rig_controller;
 pub mod screen_power;
 pub mod simhub;

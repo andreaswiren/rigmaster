@@ -1,15 +1,335 @@
 use crate::backend::vr_runtime::DisplayOutputMode;
 use crate::backend::{config_timeline, nvidia_surround, system_health};
-use crate::state::ActiveWorkspace;
-use crate::theme::PitwallTheme as T;
+use crate::state::{ActiveWorkspace, CockpitCardLayout, CockpitGridConfig};
+use crate::theme::{self, OverviewLayoutPreset, PitwallTheme as T, ThemePreset};
 use crate::ui::app_shell::RigmasterShell;
 use crate::ui::hardware_assets::sim_icon_image;
-use crate::ui::{modular_card, pill_btn, render_led_meters, sim_badge, status_pill};
+use crate::ui::{
+    modular_card_with_accent, pill_btn, render_led_meters, sim_badge, status_pill, theme_studio,
+    vendor_icon_el,
+};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+#[derive(Clone, Debug)]
+struct DraggedCockpitCard {
+    id: String,
+    title: String,
+}
+
+struct DragGhostView {
+    title: String,
+}
+
+impl Render for DragGhostView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(12.0))
+            .py(px(6.0))
+            .rounded(px(T::radius().min(8.0)))
+            .bg(T::elevated())
+            .border_2()
+            .border_color(T::accent())
+            .text_size(px(11.5))
+            .font_weight(FontWeight::BOLD)
+            .text_color(T::accent())
+            .child(format!("⋮⋮ Moving: {} — drop onto any card", self.title))
+    }
+}
+
+fn card_sector_accent(preset: ThemePreset, card_id: &str) -> Option<Rgba> {
+    if preset != ThemePreset::FiaTelemetryCanvas {
+        return None;
+    }
+    // FIA Timing Tower F1 sector colors per card (Mockup #6 signature!)
+    Some(match card_id {
+        "sims" => rgb(0xA855F7),      // Sector Purple
+        "hardware" => rgb(0x22E58B),  // Sector Emerald
+        "audio" => rgb(0x38BDF8),     // Pitwall Cyan
+        "apps" => rgb(0xF59E0B),      // Pit Amber
+        "surround" => rgb(0x38BDF8),  // Display Cyan
+        "health" => rgb(0x22E58B),    // Compliance Green
+        "batteries" => rgb(0xF59E0B), // Battery Amber
+        "timeline" => rgb(0xA855F7),  // History Purple
+        _ => T::accent(),
+    })
+}
+
+fn wrap_draggable_grid_card(
+    cfg: &CockpitCardLayout,
+    title: &'static str,
+    edit: bool,
+    inner: Div,
+    cx: &mut Context<RigmasterShell>,
+) -> Stateful<Div> {
+    let cid = cfg.id.clone();
+    let cid_drop = cid.clone();
+    let cid_l = cid.clone();
+    let cid_r = cid.clone();
+    let cid_w_dec = cid.clone();
+    let cid_w_inc = cid.clone();
+    let cid_h_dec = cid.clone();
+    let cid_h_inc = cid.clone();
+    let cid_lock = cid.clone();
+    let cid_hide = cid.clone();
+    let cid_corner = cid.clone();
+    let locked = cfg.locked;
+    let col_span = cfg.col_span;
+    let row_span = cfg.row_span;
+    let min_h = match row_span {
+        1 => 150.0,
+        2 => 230.0,
+        _ => 320.0,
+    };
+
+    let drag_payload = DraggedCockpitCard {
+        id: cid.clone(),
+        title: title.to_string(),
+    };
+
+    div()
+        .id(SharedString::from(format!("cockpit-tile-{cid}")))
+        .w_full()
+        .h_full()
+        .min_h(px(min_h))
+        .relative()
+        .flex()
+        .flex_col()
+        .rounded(px(T::radius()))
+        .when(edit && !locked, |d| {
+            d.cursor(CursorStyle::OpenHand).on_drag(drag_payload, |dragged, _, _, cx| {
+                let t = dragged.title.clone();
+                cx.new(move |_| DragGhostView { title: t })
+            })
+        })
+        .drag_over::<DraggedCockpitCard>(|style, _, _, _| {
+            style
+                .border_2()
+                .border_color(T::accent())
+                .bg(T::accent_bg())
+        })
+        .on_drop::<DraggedCockpitCard>(cx.listener(move |this, dragged: &DraggedCockpitCard, _, cx| {
+            let moved = {
+                let mut s = this.backend.settings.write();
+                let ok = s.cockpit_grid.move_card_to(&dragged.id, &cid_drop);
+                if ok {
+                    s.save();
+                }
+                ok
+            };
+            if moved {
+                this.backend
+                    .set_toast(format!("Moved {} into new grid slot ✓", dragged.title));
+                cx.notify();
+            }
+        }))
+        .when(edit, |d| {
+            d.child(
+                div()
+                    .px(px(8.0))
+                    .py(px(3.5))
+                    .mb(px(3.0))
+                    .rounded(px(T::badge_radius().max(3.0)))
+                    .bg(if locked { T::warn_bg() } else { T::accent_bg() })
+                    .border_1()
+                    .border_color(if locked { T::warn() } else { T::accent_border() })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .font_family(T::mono_font())
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(if locked { T::warn() } else { T::accent() })
+                                    .child(if locked {
+                                        format!("🔒 LOCKED · {col_span}×{row_span}")
+                                    } else {
+                                        format!("⋮⋮ DRAG · {col_span}×{row_span}")
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(3.0))
+                            .child(grid_mini_btn(
+                                format!("gm-prev-{cid}"),
+                                "◀",
+                                false,
+                                cx.listener(move |this, _, _, cx| {
+                                    let mut s = this.backend.settings.write();
+                                    if s.cockpit_grid.nudge_card(&cid_l, -1) {
+                                        s.save();
+                                    }
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(grid_mini_btn(
+                                format!("gm-next-{cid}"),
+                                "▶",
+                                false,
+                                cx.listener(move |this, _, _, cx| {
+                                    let mut s = this.backend.settings.write();
+                                    if s.cockpit_grid.nudge_card(&cid_r, 1) {
+                                        s.save();
+                                    }
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(grid_mini_btn(
+                                format!("gm-wdec-{cid}"),
+                                "−W",
+                                false,
+                                cx.listener(move |this, _, _, cx| {
+                                    let mut s = this.backend.settings.write();
+                                    if s.cockpit_grid.step_col_span(&cid_w_dec, -1) {
+                                        s.save();
+                                    }
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(grid_mini_btn(
+                                format!("gm-winc-{cid}"),
+                                "+W",
+                                false,
+                                cx.listener(move |this, _, _, cx| {
+                                    let mut s = this.backend.settings.write();
+                                    if s.cockpit_grid.step_col_span(&cid_w_inc, 1) {
+                                        s.save();
+                                    }
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(grid_mini_btn(
+                                format!("gm-hdec-{cid}"),
+                                "−H",
+                                false,
+                                cx.listener(move |this, _, _, cx| {
+                                    let mut s = this.backend.settings.write();
+                                    if s.cockpit_grid.step_row_span(&cid_h_dec, -1) {
+                                        s.save();
+                                    }
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(grid_mini_btn(
+                                format!("gm-hinc-{cid}"),
+                                "+H",
+                                false,
+                                cx.listener(move |this, _, _, cx| {
+                                    let mut s = this.backend.settings.write();
+                                    if s.cockpit_grid.step_row_span(&cid_h_inc, 1) {
+                                        s.save();
+                                    }
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(grid_mini_btn(
+                                format!("gm-lock-{cid}"),
+                                if locked { "🔒" } else { "🔓" },
+                                locked,
+                                cx.listener(move |this, _, _, cx| {
+                                    let mut s = this.backend.settings.write();
+                                    s.cockpit_grid.toggle_lock(&cid_lock);
+                                    s.save();
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(grid_mini_btn(
+                                format!("gm-hide-{cid}"),
+                                "✕",
+                                false,
+                                cx.listener(move |this, _, _, cx| {
+                                    let mut s = this.backend.settings.write();
+                                    s.cockpit_grid.toggle_visible(&cid_hide);
+                                    s.save();
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+            )
+        })
+        .child(div().flex_1().w_full().min_h_0().child(inner))
+        .when(edit && !locked, |d| {
+            // Interactive bottom-right corner resize grip (⤢ cycles width 4→6→8→12→4)
+            d.child(
+                div()
+                    .id(SharedString::from(format!("gm-corner-resize-{cid_corner}")))
+                    .absolute()
+                    .right(px(4.0))
+                    .bottom(px(4.0))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(T::accent())
+                    .text_color(T::cta_text())
+                    .font_family(T::mono_font())
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::BOLD)
+                    .cursor(CursorStyle::ResizeUpLeftDownRight)
+                    .child("⤢")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let mut s = this.backend.settings.write();
+                        let next = match s
+                            .cockpit_grid
+                            .cards
+                            .iter()
+                            .find(|c| c.id == cid_corner)
+                            .map(|c| c.col_span)
+                            .unwrap_or(4)
+                        {
+                            3 => 4,
+                            4 => 6,
+                            6 => 8,
+                            8 => 12,
+                            _ => 4,
+                        };
+                        if let Some(c) = s.cockpit_grid.cards.iter_mut().find(|c| c.id == cid_corner) {
+                            c.col_span = next;
+                        }
+                        s.save();
+                        cx.notify();
+                    })),
+            )
+        })
+}
+
+fn grid_mini_btn(
+    id: String,
+    label: &'static str,
+    active: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(SharedString::from(id))
+        .px(px(5.0))
+        .py(px(1.5))
+        .rounded(px(3.0))
+        .bg(if active { T::warn() } else { T::surface() })
+        .border_1()
+        .border_color(if active { T::warn() } else { T::border_strong() })
+        .hover(|s| s.bg(T::hover()).border_color(T::accent()))
+        .cursor_pointer()
+        .font_family(T::mono_font())
+        .text_size(px(9.5))
+        .font_weight(FontWeight::BOLD)
+        .text_color(if active { rgb(0x06090F) } else { T::text() })
+        .child(label)
+        .on_click(on_click)
+}
+
 pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) -> Div {
     let snap = shell.backend.snapshot.read().clone();
+    let settings = shell.backend.settings.read().clone();
+    let active_preset = settings.brand.preset;
     let edit = shell.edit_layout;
     let drifts = snap.total_drifts();
 
@@ -40,13 +360,19 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
                 .id(SharedString::from(format!("cockpit-sim-{sim}")))
                 .px(px(6.0))
                 .py(px(2.0))
-                .rounded(px(4.0))
+                .rounded(px(T::badge_radius().max(3.0)))
                 .bg(T::elevated())
                 .border_1()
                 .border_color(bd)
+                .flex()
+                .items_center()
+                .gap(px(4.0))
                 .text_size(px(10.5))
                 .text_color(fg)
                 .cursor_pointer()
+                .when_some(sim_icon_image(sim), |d, ic| {
+                    d.child(img(ic).w(px(12.0)).h(px(12.0)).rounded(px(2.0)).object_fit(ObjectFit::Contain))
+                })
                 .child(format!("{sim} {mark}"))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.timeline_filter = sim.to_string();
@@ -56,9 +382,10 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
         );
     }
 
-    let health_card = modular_card(
+    let health_card = modular_card_with_accent(
         "Rig Health & Compliance",
         edit,
+        card_sector_accent(active_preset, "health"),
         div()
             .flex()
             .items_center()
@@ -338,13 +665,15 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
         .unwrap_or_else(|| "Current Baseline".into());
     let first_prof = snap.displays.saved_profiles.first().cloned();
 
-    let surround_card = modular_card(
+    let surround_card = modular_card_with_accent(
         "Monitor Setup",
         edit,
+        card_sector_accent(active_preset, "surround"),
         div()
             .flex()
             .items_center()
-            .gap(px(8.0))
+            .gap(px(6.0))
+            .when_some(vendor_icon_el("nvidia", 15.0), |d, ic| d.child(ic))
             .child(
                 div()
                     .font_family("Consolas")
@@ -443,18 +772,51 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
     );
 
     // --- CARD 3: EMBEDDED 7.1 SOUND METERS ---
-    let audio_card = modular_card(
-        "7.1 Audio & Overlay",
+    let audio_card = modular_card_with_accent(
+        "7.1 Audio & Sonar",
         edit,
+        card_sector_accent(active_preset, "audio"),
         div()
-            .id("cockpit-pop-hud")
-            .text_size(px(11.0))
-            .text_color(T::accent())
-            .cursor_pointer()
-            .child("Pop Out ◰")
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.toggle_sound_overlay(cx);
-            })),
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .when_some(vendor_icon_el("steelseries", 15.0), |d, ic| d.child(ic))
+            .child(
+                div()
+                    .px(px(6.0))
+                    .py(px(1.5))
+                    .rounded(px(T::badge_radius().max(3.0)))
+                    .bg(if snap.audio_meter.format.active_channels_count > 0 {
+                        T::ok_bg()
+                    } else {
+                        T::elevated()
+                    })
+                    .border_1()
+                    .border_color(if snap.audio_meter.format.active_channels_count > 0 {
+                        T::ok()
+                    } else {
+                        T::border()
+                    })
+                    .font_family(T::mono_font())
+                    .text_size(px(9.5))
+                    .text_color(if snap.audio_meter.format.active_channels_count > 0 {
+                        T::ok()
+                    } else {
+                        T::muted()
+                    })
+                    .child(snap.audio_meter.format.live_playing_badge()),
+            )
+            .child(
+                div()
+                    .id("cockpit-pop-hud")
+                    .text_size(px(11.0))
+                    .text_color(T::accent())
+                    .cursor_pointer()
+                    .child("Pop Out ◰")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_sound_overlay(cx);
+                    })),
+            ),
         div()
             .flex()
             .flex_col()
@@ -577,19 +939,44 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
         .as_ref()
         .and_then(|w| crate::ui::hardware_assets::hardware_image(w.image_key));
 
-    let hardware_card = modular_card(
+    let hardware_card = modular_card_with_accent(
         "Wheel, Base & Moza Live",
         edit,
+        card_sector_accent(active_preset, "hardware"),
         div()
-            .id("cockpit-expand-hw")
-            .text_size(px(11.0))
-            .text_color(T::accent())
-            .cursor_pointer()
-            .child("Telemetry & Catalog ↗")
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.workspace = ActiveWorkspace::Hardware;
-                cx.notify();
-            })),
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .when_some(vendor_icon_el("fanatec", 16.0), |d, ic| d.child(ic))
+            .when_some(vendor_icon_el("moza", 16.0), |d, ic| d.child(ic))
+            .when(settings.childsafe.enabled, |d| {
+                d.child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(1.5))
+                        .rounded(px(T::badge_radius().max(3.0)))
+                        .bg(T::warn_bg())
+                        .border_1()
+                        .border_color(T::warn())
+                        .font_family(T::mono_font())
+                        .text_size(px(9.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(T::warn())
+                        .child(format!("🛡 ≤{:.0}Nm", settings.childsafe.max_nm)),
+                )
+            })
+            .child(
+                div()
+                    .id("cockpit-expand-hw")
+                    .text_size(px(11.0))
+                    .text_color(T::accent())
+                    .cursor_pointer()
+                    .child("Telemetry ↗")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.workspace = ActiveWorkspace::Hardware;
+                        cx.notify();
+                    })),
+            ),
         div()
             .flex()
             .flex_col()
@@ -889,9 +1276,10 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
         }
     }
 
-    let timeline_card = modular_card(
+    let timeline_card = modular_card_with_accent(
         "Config Drift & History",
         edit,
+        card_sector_accent(active_preset, "timeline"),
         div()
             .flex()
             .items_center()
@@ -953,6 +1341,7 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
                 .gap(px(5.0))
                 .text_size(px(11.0))
                 .cursor(if can_click { CursorStyle::PointingHand } else { CursorStyle::Arrow })
+                .when_some(vendor_icon_el(&a.name, 15.0), |d, ic| d.child(ic))
                 .child(
                     div()
                         .text_color(if is_healthy {
@@ -1011,9 +1400,10 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
         );
     }
 
-    let system_card = modular_card(
-        "Companion Apps & System Health",
+    let system_card = modular_card_with_accent(
+        "Companion Apps & Vendors",
         edit,
+        card_sector_accent(active_preset, "apps"),
         ping_strip,
         div()
             .flex()
@@ -1036,11 +1426,222 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
             ),
     );
 
+    // --- CARD 7: WIRELESS BATTERIES (KEYBOARDS, MICE, CONTROLLERS & HEADSET) ---
+    let hb = &snap.headset_battery;
+    let pb = &snap.peripherals_battery;
+    let low_thresh = settings.peripheral_low_battery_pct.clamp(5, 50);
+    let headset_low = hb.detected
+        && hb.headset_online
+        && !hb.headset_charging
+        && hb.headset_pct.map(|p| p <= low_thresh).unwrap_or(false);
+    let total_low_batt = pb.low_count() + usize::from(headset_low);
+
+    let mut batt_rows = div().flex().flex_col().gap(px(6.0));
+    // Headset row (SteelSeries Arctis Nova Pro Wireless)
+    if hb.detected {
+        let hs_pct_txt = if hb.headset_online {
+            hb.headset_pct
+                .map(|p| if hb.headset_charging { format!("⚡ {p}%") } else { format!("{p}%") })
+                .unwrap_or_else(|| "Online".into())
+        } else {
+            "Standby".into()
+        };
+        let dock_txt = hb
+            .dock_battery_pct
+            .map(|p| format!("Dock Spare {p}%"))
+            .unwrap_or_else(|| "Dock —".into());
+        batt_rows = batt_rows.child(
+            div()
+                .px(px(8.0))
+                .py(px(5.5))
+                .rounded(px(T::badge_radius().max(4.0)))
+                .bg(if headset_low { T::warn_bg() } else { T::elevated() })
+                .border_1()
+                .border_color(if headset_low { T::warn() } else { T::border() })
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .when_some(vendor_icon_el("steelseries", 17.0), |d, ic| d.child(ic))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(T::text())
+                                        .child(hb.model.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(T::mono_font())
+                                        .text_size(px(9.5))
+                                        .text_color(T::text_sec())
+                                        .child(dock_txt),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family(T::mono_font())
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(if headset_low {
+                            T::warn()
+                        } else if hb.headset_online {
+                            T::ok()
+                        } else {
+                            T::text_sec()
+                        })
+                        .child(hs_pct_txt),
+                ),
+        );
+    }
+
+    // Wireless Keyboards, Mice & Controllers (Logitech HID++, Bluetooth LE, 2.4G)
+    if pb.devices.is_empty() {
+        batt_rows = batt_rows.child(
+            div()
+                .px(px(8.0))
+                .py(px(6.0))
+                .rounded(px(4.0))
+                .bg(T::well())
+                .text_size(px(10.5))
+                .text_color(T::muted())
+                .child("No wireless keyboards or mice detected yet — polling Logitech HID++, Bluetooth LE & 2.4G…"),
+        );
+    } else {
+        for dev in &pb.devices {
+            let is_low = dev.online
+                && !dev.charging
+                && dev.battery_pct.map(|p| p <= low_thresh).unwrap_or(false);
+            let icon_k = if dev.vendor.eq_ignore_ascii_case("Logitech") {
+                "logitech"
+            } else {
+                dev.kind.icon_key()
+            };
+            batt_rows = batt_rows.child(
+                div()
+                    .px(px(8.0))
+                    .py(px(5.5))
+                    .rounded(px(T::badge_radius().max(4.0)))
+                    .bg(if is_low { T::warn_bg() } else { T::elevated() })
+                    .border_1()
+                    .border_color(if is_low { T::warn() } else { T::border() })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .when_some(vendor_icon_el(icon_k, 17.0), |d, ic| d.child(ic))
+                            .when_some(vendor_icon_el(dev.kind.icon_key(), 14.0), |d, ic| {
+                                if icon_k != dev.kind.icon_key() {
+                                    d.child(ic)
+                                } else {
+                                    d
+                                }
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(T::text())
+                                            .child(dev.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(T::mono_font())
+                                            .text_size(px(9.5))
+                                            .text_color(T::muted())
+                                            .child(format!("{} · {}", dev.kind.label(), dev.transport)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .font_family(T::mono_font())
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(if is_low {
+                                T::warn()
+                            } else if dev.battery_pct.is_some() {
+                                T::ok()
+                            } else {
+                                T::text_sec()
+                            })
+                            .child(dev.status_text.clone()),
+                    ),
+            );
+        }
+    }
+
+    let batteries_card = modular_card_with_accent(
+        "Wireless Batteries (KB · Mouse · Headset)",
+        edit,
+        card_sector_accent(active_preset, "batteries"),
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(status_pill(
+                total_low_batt == 0,
+                "BATTERIES OK",
+                &format!("{total_low_batt} LOW ≤{low_thresh}%"),
+            ))
+            .child(
+                div()
+                    .id("cockpit-batt-thresh-cycle")
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(T::elevated())
+                    .border_1()
+                    .border_color(T::border())
+                    .hover(|s| s.border_color(T::accent()))
+                    .cursor_pointer()
+                    .font_family(T::mono_font())
+                    .text_size(px(9.5))
+                    .text_color(T::text_sec())
+                    .child(format!("Alert ≤{low_thresh}%"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let next = {
+                            let mut s = this.backend.settings.write();
+                            s.peripheral_low_battery_pct = match s.peripheral_low_battery_pct {
+                                15 => 20,
+                                20 => 30,
+                                _ => 15,
+                            };
+                            s.save();
+                            s.peripheral_low_battery_pct
+                        };
+                        this.backend
+                            .set_toast(format!("Wireless low-battery alert threshold → ≤{next}%"));
+                        cx.notify();
+                    })),
+            ),
+        batt_rows,
+    );
+
     // --- CARD: SIM GAME LAUNCHER SHORTCUTS (ALL SUPPORTED & INSTALLED SIMS WITH GAME ICONS) ---
     let sets_for_launcher = shell.backend.settings.read().clone();
     let installed_count = snap.watchdog.sims.iter().filter(|s| s.installed).count();
     let total_sims = snap.watchdog.sims.len();
-    let mut sim_launcher_grid = div().w_full().flex().flex_row().gap(px(8.0));
+    let mut sim_launcher_grid = div().w_full().flex().flex_wrap().flex_row().gap(px(8.0));
 
     for sim in &snap.watchdog.sims {
         let accent = rgb(sim.accent_hex);
@@ -1064,9 +1665,9 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
         sim_launcher_grid = sim_launcher_grid.child(
             div()
                 .flex_1()
-                .min_w_0()
+                .min_w(px(180.0))
                 .p(px(9.0))
-                .rounded(px(9.0))
+                .rounded(px(T::radius().min(9.0)))
                 .bg(if installed { T::elevated() } else { T::well() })
                 .border_1()
                 .border_color(if installed { T::border_strong() } else { T::border() })
@@ -1319,9 +1920,10 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
         );
     }
 
-    let sim_launcher_card = modular_card(
+    let sim_launcher_card = modular_card_with_accent(
         "Sim Game Launcher",
         edit,
+        card_sector_accent(active_preset, "sims"),
         div()
             .flex()
             .items_center()
@@ -1471,10 +2073,84 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
                 ),
         );
 
-    // Concept C Modular Pitwall Bento Grid (full-height scalable layout)
-    div()
+    // Quick 6 Approved Mockup Layout + Theme Switcher Strip
+    let mut preset_strip = div().flex().flex_wrap().items_center().gap(px(4.0));
+    for &lp in OverviewLayoutPreset::all() {
+        let active = settings.brand.layout_preset == lp;
+        preset_strip = preset_strip.child(
+            div()
+                .id(SharedString::from(format!("cockpit-preset-{lp:?}")))
+                .px(px(8.0))
+                .py(px(3.5))
+                .rounded(px(T::badge_radius().max(3.0)))
+                .bg(if active { T::accent_bg() } else { T::elevated() })
+                .border_1()
+                .border_color(if active { T::accent() } else { T::border() })
+                .hover(|s| s.bg(T::hover()).border_color(T::accent_border()))
+                .cursor_pointer()
+                .font_family(T::mono_font())
+                .text_size(px(10.0))
+                .font_weight(if active { FontWeight::BOLD } else { FontWeight::MEDIUM })
+                .text_color(if active { T::accent() } else { T::text_sec() })
+                .child(lp.label())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let tp = lp.matching_theme();
+                    {
+                        let mut s = this.backend.settings.write();
+                        s.brand.layout_preset = lp;
+                        s.brand.preset = tp;
+                        s.brand.clear_overrides();
+                        s.cockpit_grid = CockpitGridConfig::for_preset(lp);
+                        theme::apply_brand_theme(&s.brand);
+                        s.save_with_note(&format!("Switched overview preset to {}", lp.label()));
+                    }
+                    this.backend
+                        .set_toast(format!("Applied {} layout & theme ✓", lp.label()));
+                    cx.notify();
+                })),
+        );
+    }
+
+    // Build dynamic 12-column Drag-and-Drop + Resizable Modular Grid rows from `settings.cockpit_grid`!
+    let mut card_map: std::collections::HashMap<String, (&'static str, Div)> =
+        std::collections::HashMap::new();
+    card_map.insert("sims".into(), ("Sim Game Launcher", sim_launcher_card));
+    card_map.insert("hardware".into(), ("Wheel, Base & Moza Live", hardware_card));
+    card_map.insert("audio".into(), ("7.1 Audio & Sonar", audio_card));
+    card_map.insert("apps".into(), ("Companion Apps & Vendors", system_card));
+    card_map.insert("surround".into(), ("Monitor Setup", surround_card));
+    card_map.insert("health".into(), ("Rig Health & Compliance", health_card));
+    card_map.insert("batteries".into(), ("Wireless Batteries", batteries_card));
+    card_map.insert("timeline".into(), ("Config Drift & History", timeline_card));
+
+    let mut grid_rows: Vec<Vec<CockpitCardLayout>> = Vec::new();
+    let mut cur_row: Vec<CockpitCardLayout> = Vec::new();
+    let mut cur_cols: u8 = 0;
+    for card_cfg in &settings.cockpit_grid.cards {
+        if !card_cfg.visible || !card_map.contains_key(&card_cfg.id) {
+            continue;
+        }
+        let span = card_cfg.col_span.clamp(3, 12);
+        if cur_cols + span > 12 && !cur_row.is_empty() {
+            grid_rows.push(cur_row);
+            cur_row = Vec::new();
+            cur_cols = 0;
+        }
+        cur_row.push(card_cfg.clone());
+        cur_cols += span;
+        if cur_cols >= 12 {
+            grid_rows.push(cur_row);
+            cur_row = Vec::new();
+            cur_cols = 0;
+        }
+    }
+    if !cur_row.is_empty() {
+        grid_rows.push(cur_row);
+    }
+
+    let mut grid_canvas = div()
         .flex_1()
-        .min_h_full()
+        .min_w_0()
         .flex()
         .flex_col()
         .gap(px(10.0))
@@ -1482,45 +2158,150 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
             d.child(
                 div()
                     .px(px(10.0))
-                    .py(px(6.0))
-                    .rounded(px(6.0))
+                    .py(px(7.0))
+                    .rounded(px(T::radius().min(8.0)))
                     .bg(T::accent_bg())
                     .border_1()
-                    .border_color(T::accent_border())
-                    .text_size(px(11.5))
-                    .text_color(T::accent())
-                    .child("Edit Layout Mode Active — Arke Modular Pitwall cards highlighted. Click 'Done Editing' in the ribbon to lock layout."),
+                    .border_color(T::accent())
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(T::accent())
+                            .child("⊞ DRAG & RESIZE MODE — Drag any card onto another card to move it · Use −W/+W, −H/+H or the bottom-right ⤢ grip to resize · 🔒 to lock"),
+                    )
+                    .child(
+                        pill_btn("cockpit-grid-reset", "↺ Reset Preset Grid", false).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                {
+                                    let mut s = this.backend.settings.write();
+                                    let lp = s.brand.layout_preset;
+                                    let docked = s.cockpit_grid.studio_docked;
+                                    s.cockpit_grid = CockpitGridConfig::for_preset(lp);
+                                    s.cockpit_grid.studio_docked = docked;
+                                    s.save();
+                                }
+                                this.backend.set_toast("Reset Cockpit grid to layout preset defaults");
+                                cx.notify();
+                            }),
+                        ),
+                    ),
             )
         })
         // Prominent Cockpit Big "Fix All" Command Banner
         .child(cockpit_fix_all_banner)
-        // Full-width Quick-Launch Racing Sims dock with game icons
-        .child(sim_launcher_card)
-        // Top 2-column row (6 + 6, scales vertically)
+        // Quick 6 Approved Mockup Layout + Theme Switcher Bar
         .child(
             div()
-                .flex_1()
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(T::radius().min(8.0)))
+                .bg(T::surface())
+                .border_1()
+                .border_color(T::border())
                 .flex()
-                .flex_row()
-                .items_stretch()
-                .gap(px(10.0))
-                .child(div().flex_1().child(health_card))
-                .child(div().flex_1().child(surround_card)),
-        )
-        // Middle 3-column row (4 + 4 + 4, scales vertically)
-        .child(
-            div()
-                .flex_1()
-                .flex()
-                .flex_row()
-                .items_stretch()
-                .gap(px(10.0))
-                .child(div().flex_1().child(audio_card))
-                .child(div().flex_1().child(hardware_card))
-                .child(div().flex_1().child(timeline_card)),
-        )
-        // Bottom full-width Companion Apps & System Telemetry strip
-        .child(system_card)
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .font_family(T::mono_font())
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(T::muted())
+                                .child("OVERVIEW PRESETS:"),
+                        )
+                        .child(preset_strip),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            pill_btn(
+                                "cockpit-open-studio-btn",
+                                if settings.cockpit_grid.studio_docked {
+                                    "🎨 Hide Studio"
+                                } else {
+                                    "🎨 Theme Studio"
+                                },
+                                settings.cockpit_grid.studio_docked,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                {
+                                    let mut s = this.backend.settings.write();
+                                    s.cockpit_grid.studio_docked = !s.cockpit_grid.studio_docked;
+                                    s.save();
+                                }
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            pill_btn(
+                                "cockpit-edit-grid-btn",
+                                if edit { "✓ Lock Grid" } else { "⊞ Drag & Resize" },
+                                edit,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.edit_layout = !this.edit_layout;
+                                cx.notify();
+                            })),
+                        ),
+                ),
+        );
+
+    for row_cards in grid_rows {
+        let total_span: f32 = row_cards.iter().map(|c| c.col_span.clamp(3, 12) as f32).sum::<f32>().max(1.0);
+        let mut row_el = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_stretch()
+            .gap(px(10.0));
+        for card_cfg in row_cards {
+            if let Some((title, card_el)) = card_map.remove(&card_cfg.id) {
+                let weight = card_cfg.col_span.clamp(3, 12) as f32 / total_span;
+                let wrapped = wrap_draggable_grid_card(&card_cfg, title, edit, card_el, cx);
+                row_el = row_el.child(
+                    div()
+                        .w(relative(weight))
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .child(wrapped),
+                );
+            }
+        }
+        grid_canvas = grid_canvas.child(row_el);
+    }
+
+    // Wrap with optional Docked Right-Hand Live Theme & Layout Studio (Mockup #14 Weissach Studio!)
+    if settings.cockpit_grid.studio_docked {
+        div()
+            .flex_1()
+            .min_h_full()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap(px(12.0))
+            .child(grid_canvas)
+            .child(theme_studio::render_docked_theme_studio(shell, cx))
+    } else {
+        grid_canvas
+    }
 }
 
 fn metric_well(label: &str, val: &str, color: Rgba) -> Div {

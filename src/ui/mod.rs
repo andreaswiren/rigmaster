@@ -14,6 +14,7 @@ pub mod monitor_id_overlay;
 pub mod osd_popup;
 pub mod settings_view;
 pub mod sound_overlay;
+pub mod theme_studio;
 pub mod timeline_view;
 
 use crate::backend::audio_meter::{amp_to_db, amp_to_frac};
@@ -22,17 +23,44 @@ use gpui_kit::*;
 
 pub fn sim_badge(sim: &str) -> Div {
     let label = sim.to_string();
-    div()
+    let icon = hardware_assets::sim_icon_image(sim);
+    let mut d = div()
         .px(px(6.0))
         .py(px(1.5))
-        .rounded(px(4.0))
+        .rounded(px(T::badge_radius()))
         .bg(T::sim_bg(sim))
         .border_1()
         .border_color(T::sim_border(sim))
         .text_color(rgb(T::sim_color(sim)))
         .text_size(px(10.5))
         .font_weight(FontWeight::SEMIBOLD)
-        .child(label)
+        .flex()
+        .items_center()
+        .gap(px(4.0));
+    if let Some(ic) = icon {
+        d = d.child(
+            img(ic)
+                .w(px(13.0))
+                .h(px(13.0))
+                .rounded(px(2.0))
+                .object_fit(ObjectFit::Contain),
+        );
+    }
+    d.child(label)
+}
+
+/// Renders a crisp miniature vendor/app/peripheral icon (14–20px) if available.
+pub fn vendor_icon_el(name: &str, size_px: f32) -> Option<Div> {
+    let ic = hardware_assets::vendor_icon_image(name)?;
+    Some(
+        div()
+            .w(px(size_px))
+            .h(px(size_px))
+            .flex_shrink_0()
+            .rounded(px((size_px * 0.22).max(2.0)))
+            .overflow_hidden()
+            .child(img(ic).w_full().h_full().object_fit(ObjectFit::Contain)),
+    )
 }
 
 pub fn status_pill(ok: bool, ok_label: &str, warn_label: &str) -> Div {
@@ -44,7 +72,7 @@ pub fn status_pill(ok: bool, ok_label: &str, warn_label: &str) -> Div {
     div()
         .px(px(8.0))
         .py(px(2.5))
-        .rounded(px(999.0))
+        .rounded(px(T::badge_radius().max(3.0)))
         .bg(bg)
         .text_color(fg)
         .text_size(px(10.0))
@@ -82,30 +110,43 @@ pub fn pill_btn(id: impl Into<ElementId>, label: impl Into<SharedString>, primar
     }
 }
 
-/// Apex Glass Modular Surface with luminous specular top rim & generous spatial breathing room.
+/// Pitwall Modular Surface supporting independent directional accent edges (Top / Left / Right / Bottom),
+/// customizable border radius, and theme-driven UI typography.
 pub fn modular_card(
     title: impl Into<SharedString>,
     edit_mode: bool,
     header_right: impl IntoElement,
     body: impl IntoElement,
 ) -> Div {
+    modular_card_with_accent(title, edit_mode, None, header_right, body)
+}
+
+/// Variant of `modular_card` allowing a per-card sector/category accent color (used on FIA Telemetry Canvas, etc.).
+pub fn modular_card_with_accent(
+    title: impl Into<SharedString>,
+    edit_mode: bool,
+    sector_accent: Option<Rgba>,
+    header_right: impl IntoElement,
+    body: impl IntoElement,
+) -> Div {
     let rad = T::radius();
-    let inner_rad = (rad - 1.0).max(0.0);
-    div()
-        .h_full()
-        .flex()
-        .flex_col()
-        .bg(T::surface())
-        .border_1()
-        .border_color(if edit_mode { T::accent() } else { T::border() })
-        .rounded(px(rad))
-        .overflow_hidden()
+    let top_px = T::accent_top_px();
+    let left_px = T::accent_left_px();
+    let right_px = T::accent_right_px();
+    let bottom_px = T::accent_bottom_px();
+
+    let c_top = sector_accent.unwrap_or_else(T::edge_color_top);
+    let c_left = sector_accent.unwrap_or_else(T::edge_color_left);
+    let c_right = sector_accent.unwrap_or_else(T::edge_color_right);
+    let c_bottom = sector_accent.unwrap_or_else(T::edge_color_bottom);
+
+    let mut content_col = div().flex_1().h_full().flex().flex_col().min_w(px(0.0));
+    content_col = content_col
         .child(
             div()
                 .h(px(34.0))
                 .px(px(12.0))
                 .bg(T::elevated())
-                .rounded_t(px(inner_rad))
                 .border_b_1()
                 .border_color(T::border())
                 .flex()
@@ -132,7 +173,35 @@ pub fn modular_card(
                 )
                 .child(header_right),
         )
-        .child(div().p(px(10.0)).flex_1().child(body))
+        .child(div().p(px(10.0)).flex_1().child(body));
+
+    let mut middle_row = div().flex_1().w_full().flex().flex_row().min_h(px(0.0));
+    if left_px > 0 {
+        middle_row = middle_row.child(div().w(px(left_px as f32)).h_full().flex_shrink_0().bg(c_left));
+    }
+    middle_row = middle_row.child(content_col);
+    if right_px > 0 {
+        middle_row = middle_row.child(div().w(px(right_px as f32)).h_full().flex_shrink_0().bg(c_right));
+    }
+
+    let mut outer = div()
+        .h_full()
+        .w_full()
+        .flex()
+        .flex_col()
+        .bg(T::surface())
+        .border_1()
+        .border_color(if edit_mode { T::accent() } else { T::border() })
+        .rounded(px(rad))
+        .overflow_hidden();
+    if top_px > 0 {
+        outer = outer.child(div().w_full().h(px(top_px as f32)).flex_shrink_0().bg(c_top));
+    }
+    outer = outer.child(middle_row);
+    if bottom_px > 0 {
+        outer = outer.child(div().w_full().h(px(bottom_px as f32)).flex_shrink_0().bg(c_bottom));
+    }
+    outer
 }
 
 /// Renders crisp vertical LED peak-meter columns (used in both Sound Overlay & Cockpit mini-widget).

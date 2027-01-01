@@ -15,16 +15,17 @@ use crate::backend::{
     nvidia_surround::DisplayComplianceReport,
     osd_watcher::OsdNotification,
     paths,
+    peripherals_battery::{self, PeripheralsBatterySnapshot},
     rig_controller::RigControllerConfig,
     screen_power::{
         BigScreenDisplayConfig, ScreenIdlePhase, ScreenPowerManager, ScreenPowerSnapshot,
     },
     simhub::SimHubComplianceSnapshot,
     social_status::{self, DiscordStatus, SocialStatusSnapshot, SteamStatus},
-    system_health::SystemHealthSnapshot,
+    system_health::{CustomAppCheck, SystemHealthSnapshot},
     vr_runtime::{DisplayOutputMode, VrEnvironmentSnapshot},
 };
-use crate::theme::BrandThemeConfig;
+use crate::theme::{BrandThemeConfig, OverviewLayoutPreset};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -294,6 +295,266 @@ pub struct OsdState {
     pub current: Option<OsdNotification>,
 }
 
+/// Childsafe FFB Torque Lock — caps Fanatec wheelbase force feedback to <= 1.0 Nm (4% on 25 Nm DD2)
+/// and actively re-enforces the cap in the background even if wheel slots or buttons change.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChildsafeLockConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_childsafe_max_nm")]
+    pub max_nm: f32,
+    #[serde(default)]
+    pub saved_ff: Option<u8>,
+}
+
+fn default_childsafe_max_nm() -> f32 {
+    1.0
+}
+
+impl Default for ChildsafeLockConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_nm: 1.0,
+            saved_ff: None,
+        }
+    }
+}
+
+impl ChildsafeLockConfig {
+    /// Computes the maximum safe `FF` percentage (`1..=100`) that keeps torque at or below `self.max_nm`.
+    /// Example: 25 Nm Podium DD2 with `1.0 Nm` cap => `4%` (`1.00 Nm`).
+    pub fn max_ff_pct_for_base(&self, base_max_nm: f32) -> u8 {
+        let base = if base_max_nm >= 4.0 { base_max_nm } else { 25.0 };
+        let pct = ((self.max_nm.clamp(0.5, 5.0) / base) * 100.0).floor() as i32;
+        pct.clamp(1, 100) as u8
+    }
+}
+
+/// One draggable & resizable widget tile on the 12-column Cockpit Overview Grid.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CockpitCardLayout {
+    pub id: String,
+    /// Column span in the 12-column grid (`3`, `4`, `6`, `8`, or `12`).
+    pub col_span: u8,
+    /// Visual row-height tier (`1` = compact, `2` = standard, `3` = tall).
+    pub row_span: u8,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default = "default_true")]
+    pub visible: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CockpitGridConfig {
+    pub cards: Vec<CockpitCardLayout>,
+    #[serde(default)]
+    pub studio_docked: bool,
+}
+
+impl Default for CockpitGridConfig {
+    fn default() -> Self {
+        Self::for_preset(OverviewLayoutPreset::FiaTelemetryCanvas)
+    }
+}
+
+impl CockpitGridConfig {
+    fn card(id: &str, col_span: u8, row_span: u8) -> CockpitCardLayout {
+        CockpitCardLayout {
+            id: id.into(),
+            col_span,
+            row_span,
+            locked: false,
+            visible: true,
+        }
+    }
+
+    pub fn for_preset(preset: OverviewLayoutPreset) -> Self {
+        match preset {
+            // Mockup #6 — FIA Telemetry Canvas
+            OverviewLayoutPreset::FiaTelemetryCanvas => Self {
+                studio_docked: false,
+                cards: vec![
+                    Self::card("sims", 12, 1),
+                    Self::card("hardware", 4, 2),
+                    Self::card("audio", 4, 2),
+                    Self::card("apps", 4, 2),
+                    Self::card("surround", 8, 2),
+                    Self::card("health", 4, 2),
+                    Self::card("batteries", 6, 1),
+                    Self::card("timeline", 6, 1),
+                ],
+            },
+            // Mockup #8 — McLaren Papaya Grid
+            OverviewLayoutPreset::McLarenPapayaGrid => Self {
+                studio_docked: false,
+                cards: vec![
+                    Self::card("surround", 8, 2),
+                    Self::card("hardware", 4, 2),
+                    Self::card("audio", 4, 2),
+                    Self::card("apps", 4, 2),
+                    Self::card("sims", 4, 2),
+                    Self::card("health", 4, 1),
+                    Self::card("batteries", 4, 1),
+                    Self::card("timeline", 4, 1),
+                ],
+            },
+            // Mockup #11 — Ferrari AF Corse Strip
+            OverviewLayoutPreset::AfCorseStrip => Self {
+                studio_docked: false,
+                cards: vec![
+                    Self::card("hardware", 12, 1),
+                    Self::card("sims", 4, 2),
+                    Self::card("audio", 4, 2),
+                    Self::card("surround", 4, 2),
+                    Self::card("apps", 8, 1),
+                    Self::card("health", 4, 1),
+                    Self::card("batteries", 6, 1),
+                    Self::card("timeline", 6, 1),
+                ],
+            },
+            // Mockup #13 — Red Bull Telemetry Wall
+            OverviewLayoutPreset::RedBullWall => Self {
+                studio_docked: false,
+                cards: vec![
+                    Self::card("surround", 6, 2),
+                    Self::card("hardware", 3, 2),
+                    Self::card("audio", 3, 2),
+                    Self::card("sims", 6, 2),
+                    Self::card("apps", 6, 2),
+                    Self::card("health", 4, 1),
+                    Self::card("batteries", 4, 1),
+                    Self::card("timeline", 4, 1),
+                ],
+            },
+            // Mockup #14 — Porsche Weissach Studio (Docked right-hand Theme & Grid Studio!)
+            OverviewLayoutPreset::WeissachStudio => Self {
+                studio_docked: true,
+                cards: vec![
+                    Self::card("sims", 6, 2),
+                    Self::card("hardware", 6, 2),
+                    Self::card("surround", 6, 2),
+                    Self::card("audio", 6, 2),
+                    Self::card("apps", 6, 1),
+                    Self::card("batteries", 6, 1),
+                    Self::card("health", 6, 1),
+                    Self::card("timeline", 6, 1),
+                ],
+            },
+            // Mockup #15 — Stealth OLED Grid
+            OverviewLayoutPreset::StealthOledGrid => Self {
+                studio_docked: false,
+                cards: vec![
+                    Self::card("sims", 4, 2),
+                    Self::card("hardware", 4, 2),
+                    Self::card("apps", 4, 2),
+                    Self::card("audio", 4, 2),
+                    Self::card("surround", 4, 2),
+                    Self::card("batteries", 4, 2),
+                    Self::card("health", 6, 1),
+                    Self::card("timeline", 6, 1),
+                ],
+            },
+        }
+    }
+
+    pub fn ensure_all_cards(&mut self) {
+        let required = [
+            ("sims", 12, 1),
+            ("hardware", 4, 2),
+            ("audio", 4, 2),
+            ("apps", 4, 2),
+            ("surround", 8, 2),
+            ("health", 4, 2),
+            ("batteries", 6, 1),
+            ("timeline", 6, 1),
+        ];
+        for (id, cols, rows) in required {
+            if !self.cards.iter().any(|c| c.id == id) {
+                self.cards.push(Self::card(id, cols, rows));
+            }
+        }
+    }
+
+    pub fn move_card_to(&mut self, from_id: &str, target_id: &str) -> bool {
+        if from_id == target_id {
+            return false;
+        }
+        let Some(from_idx) = self.cards.iter().position(|c| c.id == from_id) else {
+            return false;
+        };
+        if self.cards[from_idx].locked {
+            return false;
+        }
+        let Some(to_idx) = self.cards.iter().position(|c| c.id == target_id) else {
+            return false;
+        };
+        let item = self.cards.remove(from_idx);
+        let insert_idx = to_idx.min(self.cards.len());
+        self.cards.insert(insert_idx, item);
+        true
+    }
+
+    pub fn nudge_card(&mut self, id: &str, dir: isize) -> bool {
+        let Some(idx) = self.cards.iter().position(|c| c.id == id) else {
+            return false;
+        };
+        if self.cards[idx].locked {
+            return false;
+        }
+        let next = (idx as isize + dir).clamp(0, (self.cards.len().saturating_sub(1)) as isize) as usize;
+        if next == idx {
+            return false;
+        }
+        self.cards.swap(idx, next);
+        true
+    }
+
+    pub fn step_col_span(&mut self, id: &str, delta: i8) -> bool {
+        let steps = [3u8, 4, 6, 8, 12];
+        if let Some(c) = self.cards.iter_mut().find(|c| c.id == id) {
+            if c.locked {
+                return false;
+            }
+            let pos = steps
+                .iter()
+                .position(|&s| s >= c.col_span)
+                .unwrap_or(steps.len() - 1) as i8;
+            let next_pos = (pos + delta).clamp(0, (steps.len() - 1) as i8) as usize;
+            c.col_span = steps[next_pos];
+            return true;
+        }
+        false
+    }
+
+    pub fn step_row_span(&mut self, id: &str, delta: i8) -> bool {
+        if let Some(c) = self.cards.iter_mut().find(|c| c.id == id) {
+            if c.locked {
+                return false;
+            }
+            c.row_span = (c.row_span as i8 + delta).clamp(1, 3) as u8;
+            return true;
+        }
+        false
+    }
+
+    pub fn toggle_lock(&mut self, id: &str) {
+        if let Some(c) = self.cards.iter_mut().find(|c| c.id == id) {
+            c.locked = !c.locked;
+        }
+    }
+
+    pub fn toggle_visible(&mut self, id: &str) {
+        if let Some(c) = self.cards.iter_mut().find(|c| c.id == id) {
+            c.visible = !c.visible;
+        }
+    }
+}
+
+fn default_low_battery_pct() -> u8 {
+    20
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PersistedSettings {
     pub active_display_profile: Option<String>,
@@ -341,6 +602,21 @@ pub struct PersistedSettings {
     /// Configurable Rigmaster snapshot & backup root folder (`Documents\RigMaster`, `AppData`, or Custom)
     #[serde(default)]
     pub snapshot_storage: SnapshotStorageConfig,
+    /// User-defined custom companion app checks (e.g. Crew Chief, Trading Paints, iOverlay)
+    #[serde(default)]
+    pub custom_apps: Vec<CustomAppCheck>,
+    /// Childsafe FFB torque limit lock (<= 1.0 Nm)
+    #[serde(default)]
+    pub childsafe: ChildsafeLockConfig,
+    /// Low-battery alert threshold (%) for wireless keyboards, mice, controllers, and headset
+    #[serde(default = "default_low_battery_pct")]
+    pub peripheral_low_battery_pct: u8,
+    /// Whether to actively check wireless keyboard/mouse/headset battery levels
+    #[serde(default = "default_true")]
+    pub check_peripheral_batteries: bool,
+    /// Draggable & resizable 12-column Cockpit Overview grid layout
+    #[serde(default)]
+    pub cockpit_grid: CockpitGridConfig,
 }
 
 impl Default for PersistedSettings {
@@ -364,10 +640,13 @@ impl Default for PersistedSettings {
             bigscreen_display: BigScreenDisplayConfig::default(),
             auto_stealth_on_game: false,
             cockpit_cards_visible: vec![
-                "health".into(),
-                "surround".into(),
-                "audio".into(),
+                "sims".into(),
                 "hardware".into(),
+                "audio".into(),
+                "apps".into(),
+                "surround".into(),
+                "health".into(),
+                "batteries".into(),
                 "timeline".into(),
             ],
             start_minimized: true,
@@ -375,6 +654,11 @@ impl Default for PersistedSettings {
             autostart_initialized: false,
             global_app_checks: std::collections::HashMap::new(),
             snapshot_storage: SnapshotStorageConfig::default(),
+            custom_apps: Vec::new(),
+            childsafe: ChildsafeLockConfig::default(),
+            peripheral_low_battery_pct: 20,
+            check_peripheral_batteries: true,
+            cockpit_grid: CockpitGridConfig::default(),
         }
     }
 }
@@ -388,6 +672,7 @@ impl PersistedSettings {
             .unwrap_or_default();
         s.game_profiles.normalize();
         s.sonar_auto_route.ensure_all_channels();
+        s.cockpit_grid.ensure_all_cards();
         app_snapshots::set_snapshot_storage_config(&s.snapshot_storage);
         s
     }
@@ -418,6 +703,7 @@ pub struct SharedSnapshot {
     pub system: SystemHealthSnapshot,
     pub audio_meter: AudioMeterSnapshot,
     pub headset_battery: HeadsetBatterySnapshot,
+    pub peripherals_battery: PeripheralsBatterySnapshot,
     pub sonar: SonarStatus,
     pub displays: DisplayComplianceReport,
     pub hardware: HardwareTelemetrySnapshot,
@@ -840,6 +1126,60 @@ impl AppBackend {
                         }
                     }
 
+                    // Active Childsafe FFB Lock enforcement (<= 1.0 Nm):
+                    // Even if someone switches Fanatec slots or turns wheel tuning dials in-game,
+                    // immediately clamp FF back to <= cap_ff (e.g. 4% on 25 Nm DD2 = 1.0 Nm)!
+                    {
+                        let cs = sets.read().childsafe.clone();
+                        if cs.enabled && cached_fanatec.connected {
+                            let cap_ff = cs.max_ff_pct_for_base(cached_fanatec.max_torque_nm);
+                            if cached_fanatec.ff > cap_ff {
+                                let cur_idx = cached_fanatec.setup_index.clamp(1, 6);
+                                #[cfg(windows)]
+                                let clamped = if fanatec_hid.is_available() {
+                                    fanatec_hid
+                                        .write_slot_param(cur_idx, 2, cap_ff as i32, "FF (Childsafe)")
+                                        .ok()
+                                } else {
+                                    None
+                                };
+                                #[cfg(not(windows))]
+                                let clamped: Option<crate::backend::fanatec_hid_tuning::FanatecSlotTuning> = None;
+
+                                if let Some(slot) = clamped {
+                                    cached_fanatec.apply_hid_slot(&slot, fanatec_hid.slots_cache.clone());
+                                } else if let Some(b) = &fanatec_bridge {
+                                    let _ = b.apply_write(&FanatecWriteCmd::SetParam {
+                                        param_id: 0x02,
+                                        offset: 2,
+                                        value: cap_ff as i32,
+                                        label: "FF (Childsafe)".into(),
+                                    });
+                                    cached_fanatec.ff = cap_ff;
+                                }
+                                fanatec_updated = true;
+                                suppress_osd = true;
+                                let osd_cfg = sets.read().osd.clone();
+                                if osd_cfg.enabled {
+                                    let mut st = osd_st.write();
+                                    st.seq = st.seq.wrapping_add(1);
+                                    st.current = Some(OsdNotification {
+                                        id: st.seq,
+                                        category: crate::backend::osd_watcher::OsdCategory::Fanatec,
+                                        badge: "CHILDSAFE LOCK".into(),
+                                        title: format!("FFB Clamped ≤ {:.1} Nm", cs.max_nm),
+                                        value_text: format!("{cap_ff}%"),
+                                        delta_text: Some("Safe torque guard enforced".into()),
+                                        progress: Some(cap_ff as f32 / 100.0),
+                                        muted: false,
+                                        created_at: std::time::Instant::now(),
+                                        duration_ms: osd_cfg.duration_ms,
+                                    });
+                                }
+                            }
+                        }
+                    }
+
                     if fanatec_updated && !suppress_osd {
                         let osd_cfg = sets.read().osd.clone();
                         if osd_cfg.enabled && osd_cfg.show_fanatec {
@@ -984,6 +1324,8 @@ impl AppBackend {
                 let mut sys_mon = crate::backend::system_health::SystemHealthMonitor::new();
                 let mut prev_sonar_routes: Vec<(String, String, bool)> = Vec::new();
                 let mut prev_headset_online: Option<bool> = None;
+                let mut alerted_low_periph: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
                 let mut tick: u64 = 0;
                 loop {
                     let osd_cfg = sets.read().osd.clone();
@@ -1136,12 +1478,46 @@ impl AppBackend {
                     }
                     snap.write().sonar = sonar;
 
-                    // Keep companion app liveness (Racelab :8080/hung, SimHub, Marvin, etc.) fresh
+                    // Poll wireless keyboard, mouse, and controller battery levels every ~10s (tick % 5 == 0)
+                    if tick % 5 == 0 {
+                        let (check_batt, low_thresh, osd_cfg_b) = {
+                            let s = sets.read();
+                            (s.check_peripheral_batteries, s.peripheral_low_battery_pct, s.osd.clone())
+                        };
+                        let periph = peripherals_battery::poll_peripheral_batteries(low_thresh);
+                        if check_batt && osd_cfg_b.enabled {
+                            for low_dev in periph.low_devices() {
+                                if alerted_low_periph.insert(low_dev.id.clone()) {
+                                    let pct = low_dev.battery_pct.unwrap_or(0);
+                                    let mut st = osd_st.write();
+                                    st.seq = st.seq.wrapping_add(1);
+                                    st.current = Some(OsdNotification {
+                                        id: st.seq,
+                                        category: crate::backend::osd_watcher::OsdCategory::AudioDevice,
+                                        badge: "LOW BATTERY".into(),
+                                        title: low_dev.name.clone(),
+                                        value_text: format!("{pct}%"),
+                                        delta_text: Some(format!("{} ≤ {}% threshold", low_dev.kind.label(), low_thresh)),
+                                        progress: Some(pct as f32 / 100.0),
+                                        muted: false,
+                                        created_at: std::time::Instant::now(),
+                                        duration_ms: osd_cfg_b.duration_ms.max(3500),
+                                    });
+                                }
+                            }
+                        }
+                        snap.write().peripherals_battery = periph;
+                    }
+
+                    // Keep companion app liveness (Racelab :8080/hung, SimHub, Marvin, custom apps like Crew Chief) fresh
                     // even while in-game, while pausing TCP server pings during races.
                     if tick % 2 == 0 {
                         let include_pings = tick % 6 == 0 && !paused_flg.load(Ordering::Relaxed);
-                        let global_checks = sets.read().global_app_checks.clone();
-                        let mut sys_snap = sys_mon.poll(include_pings, &global_checks);
+                        let (global_checks, custom_apps) = {
+                            let s = sets.read();
+                            (s.global_app_checks.clone(), s.custom_apps.clone())
+                        };
+                        let mut sys_snap = sys_mon.poll(include_pings, &global_checks, &custom_apps);
                         let mut w = snap.write();
                         if !include_pings {
                             sys_snap.pings = w.system.pings.clone();
@@ -2029,7 +2405,21 @@ impl AppBackend {
         self.set_toast("Cleared wheel button press test latches");
     }
 
-    pub fn request_fanatec_param(&self, param_id: i32, offset: usize, value: i32, label: &str) {
+    pub fn request_fanatec_param(&self, param_id: i32, offset: usize, mut value: i32, label: &str) {
+        if offset == 2 {
+            let cs = self.settings.read().childsafe.clone();
+            if cs.enabled {
+                let base_nm = self.snapshot.read().hardware.fanatec.max_torque_nm;
+                let cap = cs.max_ff_pct_for_base(base_nm) as i32;
+                if value > cap {
+                    value = cap;
+                    self.set_toast(format!(
+                        "Childsafe Lock active: FFB capped at {cap}% (≤ {:.1} Nm)",
+                        cs.max_nm
+                    ));
+                }
+            }
+        }
         self.fanatec_write_queue
             .write()
             .push(FanatecWriteCmd::SetParam {
@@ -2038,6 +2428,85 @@ impl AppBackend {
                 value,
                 label: label.to_string(),
             });
+    }
+
+    /// Engages Childsafe FFB Lock (default <= 1.0 Nm), saving current FF% for later restore.
+    pub fn enable_childsafe_lock(&self) {
+        let (cur_ff, base_nm) = {
+            let f = &self.snapshot.read().hardware.fanatec;
+            (f.ff, f.max_torque_nm)
+        };
+        let (cap_ff, max_nm) = {
+            let mut s = self.settings.write();
+            if !s.childsafe.enabled && cur_ff > 0 {
+                s.childsafe.saved_ff = Some(cur_ff);
+            }
+            s.childsafe.enabled = true;
+            let cap = s.childsafe.max_ff_pct_for_base(base_nm);
+            let nm = s.childsafe.max_nm;
+            s.save_with_note("Enabled Childsafe FFB Lock (<= 1.0 Nm)");
+            (cap, nm)
+        };
+        self.fanatec_write_queue.write().push(FanatecWriteCmd::SetParam {
+            param_id: 0x02,
+            offset: 2,
+            value: cap_ff as i32,
+            label: "FF (Childsafe 1 Nm)".into(),
+        });
+        self.set_toast(format!(
+            "🛡 Childsafe FFB Lock ENABLED — clamped to {cap_ff}% (≤ {max_nm:.1} Nm max)"
+        ));
+    }
+
+    /// Disables Childsafe FFB Lock (called after 2-step confirmation) and restores prior FF%.
+    pub fn disable_childsafe_lock(&self) {
+        let restore_ff = {
+            let mut s = self.settings.write();
+            s.childsafe.enabled = false;
+            let prev = s.childsafe.saved_ff.take();
+            s.save_with_note("Disabled Childsafe FFB Lock");
+            prev
+        };
+        if let Some(ff) = restore_ff {
+            self.fanatec_write_queue.write().push(FanatecWriteCmd::SetParam {
+                param_id: 0x02,
+                offset: 2,
+                value: ff as i32,
+                label: "FF (Restored)".into(),
+            });
+            self.set_toast(format!(
+                "Childsafe Lock OFF — restored Fanatec FF to {ff}% ✓"
+            ));
+        } else {
+            self.set_toast("Childsafe Lock OFF — full wheelbase torque unlocked");
+        }
+    }
+
+    /// Adds or updates a custom companion app running check and triggers an immediate health refresh.
+    pub fn add_custom_app_check(&self, app: CustomAppCheck) {
+        let name = app.name.clone();
+        {
+            let mut s = self.settings.write();
+            if let Some(existing) = s.custom_apps.iter_mut().find(|a| a.name.eq_ignore_ascii_case(&app.name)) {
+                *existing = app;
+            } else {
+                s.custom_apps.push(app);
+            }
+            s.global_app_checks.insert(name.clone(), true);
+            s.save_with_note(&format!("Added custom app check: {name}"));
+        }
+        self.set_toast(format!("Added custom app check: {name} ✓"));
+    }
+
+    /// Removes a user-defined custom app check (invoked after 2-step confirmation).
+    pub fn remove_custom_app_check(&self, id: &str, name: &str) {
+        {
+            let mut s = self.settings.write();
+            s.custom_apps.retain(|a| a.id != id && !a.name.eq_ignore_ascii_case(name));
+            s.global_app_checks.remove(name);
+            s.save_with_note(&format!("Removed custom app check: {name}"));
+        }
+        self.set_toast(format!("Removed custom app check: {name}"));
     }
 
     pub fn request_fanatec_raw(&self, offset: usize, value: u8, label: &str) {
@@ -2073,9 +2542,23 @@ impl AppBackend {
         slot_index: u8,
         param_id: Option<i32>,
         offset: usize,
-        value: i32,
+        mut value: i32,
         label: &str,
     ) {
+        if offset == 2 {
+            let cs = self.settings.read().childsafe.clone();
+            if cs.enabled {
+                let base_nm = self.snapshot.read().hardware.fanatec.max_torque_nm;
+                let cap = cs.max_ff_pct_for_base(base_nm) as i32;
+                if value > cap {
+                    value = cap;
+                    self.set_toast(format!(
+                        "Childsafe Lock active: FFB capped at {cap}% (≤ {:.1} Nm)",
+                        cs.max_nm
+                    ));
+                }
+            }
+        }
         self.fanatec_write_queue
             .write()
             .push(FanatecWriteCmd::SetSlotParam {
@@ -2187,5 +2670,27 @@ impl AppBackend {
             w.simhub = simhub;
             w.sonar = sonar;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_childsafe_1nm_cap_and_cockpit_grid_drag_resize() {
+        let cs = ChildsafeLockConfig::default();
+        assert_eq!(cs.max_ff_pct_for_base(25.0), 4); // 4% of 25 Nm = 1.0 Nm
+        assert_eq!(cs.max_ff_pct_for_base(20.0), 5); // 5% of 20 Nm = 1.0 Nm
+        assert_eq!(cs.max_ff_pct_for_base(8.0), 12); // 12% of 8 Nm = 0.96 Nm <= 1.0 Nm
+
+        let mut grid = CockpitGridConfig::for_preset(OverviewLayoutPreset::FiaTelemetryCanvas);
+        assert_eq!(grid.cards[0].id, "sims");
+        assert!(grid.move_card_to("audio", "sims"));
+        assert_eq!(grid.cards[0].id, "audio");
+        assert!(grid.step_col_span("audio", 1)); // 4 -> 6
+        assert_eq!(grid.cards[0].col_span, 6);
+        grid.toggle_lock("audio");
+        assert!(!grid.step_col_span("audio", 1)); // locked card cannot resize
     }
 }

@@ -1,10 +1,12 @@
 use crate::backend::app_installer::{
     self, AppCategory, AppInstallState, CatalogApp, InstallMethod,
 };
-use crate::backend::system_health;
+use crate::backend::system_health::{self, CustomAppCheck};
 use crate::theme::PitwallTheme as T;
-use crate::ui::app_shell::RigmasterShell;
-use crate::ui::{modular_card, pill_btn, status_pill};
+use crate::ui::app_shell::{PendingConfirm, RigmasterShell};
+use crate::ui::{modular_card, pill_btn, status_pill, vendor_icon_el};
+use gpui_kit::component::input::Input;
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 pub fn render_installer(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) -> Div {
@@ -255,11 +257,17 @@ pub fn render_installer(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>
         } else {
             ("○ STOPPED", T::muted())
         };
+        let aname_del = app.name.clone();
+        let is_custom = app.is_custom;
+        let is_confirming_del = matches!(
+            &shell.pending_confirm,
+            Some(PendingConfirm::DeleteCustomAppCheck { name, .. }) if name.eq_ignore_ascii_case(&app.name)
+        );
         global_app_rows = global_app_rows.child(
             div()
-                .w(px(330.0))
+                .w(px(360.0))
                 .p(px(8.0))
-                .rounded(px(7.0))
+                .rounded(px(T::radius().min(8.0)))
                 .bg(T::elevated())
                 .border_1()
                 .border_color(if is_checked && !app.is_healthy() {
@@ -278,21 +286,49 @@ pub fn render_installer(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>
                         .flex_1()
                         .min_w_0()
                         .flex()
-                        .flex_col()
-                        .gap(px(2.0))
+                        .items_center()
+                        .gap(px(7.0))
+                        .when_some(vendor_icon_el(&app.name, 22.0), |d, ic| d.child(ic))
                         .child(
                             div()
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(T::text())
-                                .child(app.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .font_family("Consolas")
-                                .text_size(px(9.5))
-                                .text_color(st_col)
-                                .child(format!("{st_lbl} · {}", app.process_name)),
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(T::text())
+                                                .child(app.name.clone()),
+                                        )
+                                        .when(is_custom, |d| {
+                                            d.child(
+                                                div()
+                                                    .px(px(4.5))
+                                                    .py(px(0.5))
+                                                    .rounded(px(3.0))
+                                                    .bg(T::accent_bg())
+                                                    .font_family(T::mono_font())
+                                                    .text_size(px(8.5))
+                                                    .text_color(T::accent())
+                                                    .child("CUSTOM"),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(T::mono_font())
+                                        .text_size(px(9.5))
+                                        .text_color(st_col)
+                                        .child(format!("{st_lbl} · {}", app.process_name)),
+                                ),
                         ),
                 )
                 .child(
@@ -335,29 +371,243 @@ pub fn render_installer(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>
                                     }
                                     cx.notify();
                                 }))
+                        })
+                        .when(is_custom, |d| {
+                            if is_confirming_del {
+                                let del_nm = aname_del.clone();
+                                d.child(
+                                    div()
+                                        .id(SharedString::from(format!("gchk-del-ok-{a_idx}")))
+                                        .px(px(6.0))
+                                        .py(px(3.0))
+                                        .rounded(px(4.0))
+                                        .bg(T::err())
+                                        .text_color(rgb(0xFFFFFF))
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .cursor_pointer()
+                                        .child("Confirm ✕")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.backend.remove_custom_app_check("", &del_nm);
+                                            this.pending_confirm = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("gchk-del-no-{a_idx}")))
+                                        .px(px(5.0))
+                                        .py(px(3.0))
+                                        .rounded(px(4.0))
+                                        .bg(T::surface())
+                                        .border_1()
+                                        .border_color(T::border())
+                                        .text_color(T::text_sec())
+                                        .text_size(px(9.5))
+                                        .cursor_pointer()
+                                        .child("Cancel")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.pending_confirm = None;
+                                            cx.notify();
+                                        })),
+                                )
+                            } else {
+                                let del_nm = aname_del.clone();
+                                d.child(
+                                    div()
+                                        .id(SharedString::from(format!("gchk-del-ask-{a_idx}")))
+                                        .px(px(6.0))
+                                        .py(px(3.0))
+                                        .rounded(px(4.0))
+                                        .bg(T::surface())
+                                        .border_1()
+                                        .border_color(T::border())
+                                        .hover(|s| s.border_color(T::err()).text_color(T::err()))
+                                        .text_color(T::muted())
+                                        .text_size(px(10.0))
+                                        .cursor_pointer()
+                                        .child("✕")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.pending_confirm =
+                                                Some(PendingConfirm::DeleteCustomAppCheck {
+                                                    id: String::new(),
+                                                    name: del_nm.clone(),
+                                                });
+                                            cx.notify();
+                                        })),
+                                )
+                            }
                         }),
                 ),
         );
     }
 
+    // 1-Click Quick-Add Presets (Crew Chief auto-detected!, Trading Paints, iOverlay, Kapps, SimPro, VRS)
+    let presets = system_health::recommended_custom_app_presets();
+    let mut preset_row = div().flex().flex_wrap().items_center().gap(px(5.0));
+    for (p_idx, preset) in presets.into_iter().enumerate() {
+        let already_added = monitored_apps
+            .iter()
+            .any(|a| a.name.eq_ignore_ascii_case(&preset.name));
+        let detected = !preset.launch_path.is_empty() && std::path::Path::new(&preset.launch_path).exists();
+        let p_clone = preset.clone();
+        preset_row = preset_row.child(
+            div()
+                .id(SharedString::from(format!("gchk-preset-{p_idx}")))
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(T::badge_radius().max(4.0)))
+                .bg(if already_added {
+                    T::ok_bg()
+                } else if detected {
+                    T::accent_bg()
+                } else {
+                    T::elevated()
+                })
+                .border_1()
+                .border_color(if already_added {
+                    T::ok()
+                } else if detected {
+                    T::accent()
+                } else {
+                    T::border()
+                })
+                .hover(|s| s.bg(T::hover()))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .when_some(vendor_icon_el(&preset.name, 15.0), |d, ic| d.child(ic))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if already_added {
+                            T::ok()
+                        } else if detected {
+                            T::accent()
+                        } else {
+                            T::text()
+                        })
+                        .child(if already_added {
+                            format!("✓ {} Added", preset.name)
+                        } else if detected {
+                            format!("+ {} (Installed)", preset.name)
+                        } else {
+                            format!("+ {}", preset.name)
+                        }),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !already_added {
+                        this.backend.add_custom_app_check(p_clone.clone());
+                        cx.notify();
+                    }
+                })),
+        );
+    }
+
     let global_checks_card = modular_card(
-        "Global App Checks — Select Which Companion Processes Must Be Running",
+        "Global App Checks — Built-In & Custom Companion Processes (incl. Crew Chief)",
         shell.edit_layout,
-        status_pill(
-            true,
-            &format!("{checked_count}/{} CHECKED GLOBALLY", monitored_apps.len()),
-            "",
-        ),
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(status_pill(
+                true,
+                &format!("{checked_count}/{} CHECKED GLOBALLY", monitored_apps.len()),
+                "",
+            ))
+            .child(
+                pill_btn(
+                    "gchk-add-custom-toggle",
+                    if shell.custom_app_add_open {
+                        "✕ Close Form"
+                    } else {
+                        "+ Add Custom App"
+                    },
+                    !shell.custom_app_add_open,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.custom_app_add_open = !this.custom_app_add_open;
+                    cx.notify();
+                })),
+            ),
         div()
             .flex()
             .flex_col()
-            .gap(px(7.0))
+            .gap(px(8.0))
             .child(
                 div()
                     .text_size(px(11.0))
                     .text_color(T::text_sec())
-                    .child("Disable global check on optional apps (e.g. Marvin AIRA) so they don't trigger Cockpit drifts or global Fix All — you can still require or force-stop them per game inside Game Profiles!"),
+                    .child("Click any quick preset below (Crew Chief auto-detects on disk!) or '+ Add Custom App' to monitor any .exe globally & per-game."),
             )
+            .child(preset_row)
+            .when(shell.custom_app_add_open, |d| {
+                d.child(
+                    div()
+                        .p(px(10.0))
+                        .rounded(px(T::radius().min(8.0)))
+                        .bg(T::well())
+                        .border_1()
+                        .border_color(T::accent_border())
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(T::accent())
+                                .child("Add Custom Companion Process Check"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap(px(8.0))
+                                .child(div().flex_1().child(Input::new(&shell.custom_app_name_input)))
+                                .child(div().flex_1().child(Input::new(&shell.custom_app_proc_input)))
+                                .child(div().flex_1().child(Input::new(&shell.custom_app_path_input))),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(6.0))
+                                .child(
+                                    pill_btn("gchk-custom-save", "✓ Add & Monitor App", true)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            let name = this.custom_app_name_input.read(cx).value().trim().to_string();
+                                            let proc_n = this.custom_app_proc_input.read(cx).value().trim().to_string();
+                                            let path_n = this.custom_app_path_input.read(cx).value().trim().to_string();
+                                            if name.is_empty() || proc_n.is_empty() {
+                                                this.backend.set_toast("Enter both App Name and Process Name (e.g. CrewChiefV4.exe)");
+                                                cx.notify();
+                                                return;
+                                            }
+                                            let id = format!("custom-{}", name.to_lowercase().replace(' ', "-"));
+                                            this.backend.add_custom_app_check(CustomAppCheck {
+                                                id,
+                                                short_name: name.clone(),
+                                                name,
+                                                process_name: proc_n,
+                                                launch_path: path_n,
+                                                launch_args: String::new(),
+                                                enabled: true,
+                                            });
+                                            this.custom_app_name_input.update(cx, |st, cx| st.set_value("", window, cx));
+                                            this.custom_app_proc_input.update(cx, |st, cx| st.set_value("", window, cx));
+                                            this.custom_app_path_input.update(cx, |st, cx| st.set_value("", window, cx));
+                                            this.custom_app_add_open = false;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+            })
             .child(global_app_rows),
     );
 
@@ -504,6 +754,7 @@ fn render_app_card(
                                     cx.notify();
                                 })),
                         )
+                        .when_some(vendor_icon_el(&app.name, 18.0), |d, ic| d.child(ic))
                         .child(
                             div()
                                 .text_size(px(12.5))

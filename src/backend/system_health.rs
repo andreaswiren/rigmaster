@@ -32,6 +32,135 @@ pub struct MonitoredApp {
     pub process_count: usize,
     pub memory_mb: u64,
     pub enabled: bool,
+    #[serde(default)]
+    pub is_custom: bool,
+}
+
+/// User-defined companion application running check (persisted in `PersistedSettings`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CustomAppCheck {
+    pub id: String,
+    pub name: String,
+    pub short_name: String,
+    pub process_name: String,
+    pub launch_path: String,
+    #[serde(default)]
+    pub launch_args: String,
+    #[serde(default = "default_true_bool")]
+    pub enabled: bool,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+impl CustomAppCheck {
+    pub fn to_monitored(&self) -> MonitoredApp {
+        let short = if self.short_name.trim().is_empty() {
+            self.name.clone()
+        } else {
+            self.short_name.clone()
+        };
+        let proc_clean = self.process_name.trim().trim_end_matches(".exe").to_string();
+        MonitoredApp {
+            name: self.name.clone(),
+            short_name: short,
+            process_name: proc_clean.clone(),
+            kill_match: proc_clean.to_lowercase(),
+            launch_path: self.launch_path.clone(),
+            launch_args: self.launch_args.clone(),
+            running: false,
+            health: AppRunHealth::Stopped,
+            status_detail: String::new(),
+            process_count: 0,
+            memory_mb: 0,
+            enabled: self.enabled,
+            is_custom: true,
+        }
+    }
+}
+
+/// Curated 1-click custom app presets (auto-detecting installed executable paths on this PC!).
+pub fn recommended_custom_app_presets() -> Vec<CustomAppCheck> {
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    let local = std::env::var("LOCALAPPDATA")
+        .unwrap_or_else(|_| format!(r"C:\Users\{user}\AppData\Local"));
+    let roaming = std::env::var("APPDATA")
+        .unwrap_or_else(|_| format!(r"C:\Users\{user}\AppData\Roaming"));
+
+    vec![
+        CustomAppCheck {
+            id: "crew-chief".into(),
+            name: "Crew Chief".into(),
+            short_name: "CrewChief".into(),
+            process_name: "CrewChiefV4".into(),
+            launch_path: first_existing(&[
+                r"C:\Program Files (x86)\Britton IT Ltd\CrewChiefV4\CrewChiefV4.exe".into(),
+                r"C:\Program Files\Britton IT Ltd\CrewChiefV4\CrewChiefV4.exe".into(),
+            ]),
+            launch_args: String::new(),
+            enabled: true,
+        },
+        CustomAppCheck {
+            id: "trading-paints".into(),
+            name: "Trading Paints".into(),
+            short_name: "TPaints".into(),
+            process_name: "Trading Paints".into(),
+            launch_path: first_existing(&[
+                r"C:\Program Files (x86)\Trading Paints\Trading Paints.exe".into(),
+                r"C:\Program Files\Trading Paints\Trading Paints.exe".into(),
+            ]),
+            launch_args: String::new(),
+            enabled: true,
+        },
+        CustomAppCheck {
+            id: "ioverlay".into(),
+            name: "iOverlay".into(),
+            short_name: "iOverlay".into(),
+            process_name: "iOverlay".into(),
+            launch_path: first_existing(&[
+                format!(r"{local}\iOverlay\iOverlay.exe"),
+                r"C:\Program Files\iOverlay\iOverlay.exe".into(),
+            ]),
+            launch_args: String::new(),
+            enabled: true,
+        },
+        CustomAppCheck {
+            id: "kapps".into(),
+            name: "Kapps".into(),
+            short_name: "Kapps".into(),
+            process_name: "Kapps".into(),
+            launch_path: first_existing(&[
+                format!(r"{local}\Programs\kapps\Kapps.exe"),
+                format!(r"{roaming}\Kapps\Kapps.exe"),
+            ]),
+            launch_args: String::new(),
+            enabled: true,
+        },
+        CustomAppCheck {
+            id: "simpro-manager".into(),
+            name: "SimPro Manager".into(),
+            short_name: "SimPro".into(),
+            process_name: "SimProManager".into(),
+            launch_path: first_existing(&[
+                r"C:\Program Files\SimProManager\SimProManager.exe".into(),
+                r"C:\Program Files (x86)\SimProManager\SimProManager.exe".into(),
+            ]),
+            launch_args: String::new(),
+            enabled: true,
+        },
+        CustomAppCheck {
+            id: "vrs-telemetry".into(),
+            name: "VRS Telemetry".into(),
+            short_name: "VRS".into(),
+            process_name: "VRSTelemetryLogger".into(),
+            launch_path: first_existing(&[
+                format!(r"{local}\VirtualRacingSchool\VRSTelemetryLogger.exe"),
+            ]),
+            launch_args: String::new(),
+            enabled: true,
+        },
+    ]
 }
 
 impl MonitoredApp {
@@ -120,6 +249,7 @@ pub fn default_monitored_apps() -> Vec<MonitoredApp> {
         process_count: 0,
         memory_mb: 0,
         enabled,
+        is_custom: false,
     };
 
     vec![
@@ -247,11 +377,20 @@ impl SystemHealthMonitor {
         &mut self,
         include_pings: bool,
         global_app_checks: &HashMap<String, bool>,
+        custom_apps: &[CustomAppCheck],
     ) -> SystemHealthSnapshot {
         self.sys.refresh_cpu_all();
         self.sys.refresh_memory();
         self.sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
         self.disks.refresh(true);
+
+        // Sync user-defined custom app checks cleanly alongside built-in apps
+        self.apps.retain(|a| !a.is_custom);
+        for ca in custom_apps {
+            if !self.apps.iter().any(|a| a.name.eq_ignore_ascii_case(&ca.name)) {
+                self.apps.push(ca.to_monitored());
+            }
+        }
 
         for app in &mut self.apps {
             if let Some(&ov) = global_app_checks.get(&app.name) {

@@ -6,9 +6,108 @@ use std::sync::{Arc, Mutex, OnceLock};
 static IMAGES: OnceLock<HashMap<&'static str, Arc<Image>>> = OnceLock::new();
 static SIM_IMAGES: OnceLock<HashMap<&'static str, Arc<Image>>> = OnceLock::new();
 static SIM_ICONS: OnceLock<HashMap<&'static str, Arc<Image>>> = OnceLock::new();
+static VENDOR_ICONS: OnceLock<HashMap<&'static str, Arc<Image>>> = OnceLock::new();
+static APP_WHEEL_ICON: OnceLock<Arc<Image>> = OnceLock::new();
 static SIM_ART_GALLERY: OnceLock<HashMap<&'static str, Vec<(String, Arc<Image>)>>> = OnceLock::new();
 static CUSTOM_SLIDESHOW_CACHE: OnceLock<Mutex<(String, Vec<(String, String, Arc<Image>)>)>> =
     OnceLock::new();
+
+/// Pixel-centered Rigmaster orange-and-black steering-wheel app icon (256x256 PNG).
+pub fn app_wheel_icon() -> Arc<Image> {
+    APP_WHEEL_ICON
+        .get_or_init(|| {
+            Arc::new(Image::from_bytes(
+                ImageFormat::Png,
+                include_bytes!("../../assets/app_icon.png").to_vec(),
+            ))
+        })
+        .clone()
+}
+
+fn init_vendor_icons() -> HashMap<&'static str, Arc<Image>> {
+    let entries: &[(&'static str, &'static [u8])] = &[
+        ("fanatec", include_bytes!("../../assets/vendors/fanatec.png")),
+        ("moza", include_bytes!("../../assets/vendors/moza.png")),
+        ("simucube", include_bytes!("../../assets/vendors/simucube.png")),
+        ("simagic", include_bytes!("../../assets/vendors/simagic.png")),
+        ("heusinkveld", include_bytes!("../../assets/vendors/heusinkveld.png")),
+        ("vrs", include_bytes!("../../assets/vendors/vrs.png")),
+        ("asetek", include_bytes!("../../assets/vendors/asetek.png")),
+        ("logitech", include_bytes!("../../assets/vendors/logitech.png")),
+        ("steelseries", include_bytes!("../../assets/vendors/steelseries.png")),
+        ("nvidia", include_bytes!("../../assets/vendors/nvidia.png")),
+        ("simhub", include_bytes!("../../assets/vendors/simhub.png")),
+        ("crewchief", include_bytes!("../../assets/vendors/crewchief.png")),
+        ("racelab", include_bytes!("../../assets/vendors/racelab.png")),
+        ("marvin", include_bytes!("../../assets/vendors/marvin.png")),
+        ("garage61", include_bytes!("../../assets/vendors/garage61.png")),
+        ("steam", include_bytes!("../../assets/vendors/steam.png")),
+        ("discord", include_bytes!("../../assets/vendors/discord.png")),
+        ("vr", include_bytes!("../../assets/vendors/vr.png")),
+        ("keyboard", include_bytes!("../../assets/vendors/keyboard.png")),
+        ("mouse", include_bytes!("../../assets/vendors/mouse.png")),
+        ("headset", include_bytes!("../../assets/vendors/headset.png")),
+        ("gamepad", include_bytes!("../../assets/vendors/gamepad.png")),
+    ];
+    let mut map = HashMap::with_capacity(entries.len());
+    for &(key, bytes) in entries {
+        map.insert(key, Arc::new(Image::from_bytes(ImageFormat::Png, bytes.to_vec())));
+    }
+    map
+}
+
+/// Returns a crisp embedded 64x64 vendor, companion-app, or peripheral icon by flexible name matching.
+pub fn vendor_icon_image(name: &str) -> Option<Arc<Image>> {
+    let lower = name.to_ascii_lowercase();
+    let key = if lower.contains("fanatec") {
+        "fanatec"
+    } else if lower.contains("moza") {
+        "moza"
+    } else if lower.contains("simucube") {
+        "simucube"
+    } else if lower.contains("simagic") {
+        "simagic"
+    } else if lower.contains("heusinkveld") {
+        "heusinkveld"
+    } else if lower.contains("vrs") {
+        "vrs"
+    } else if lower.contains("asetek") {
+        "asetek"
+    } else if lower.contains("logitech") || lower.contains("unifying") || lower.contains("bolt") {
+        "logitech"
+    } else if lower.contains("steelseries") || lower.contains("sonar") || lower.contains("arctis") {
+        "steelseries"
+    } else if lower.contains("nvidia") || lower.contains("rtx") || lower.contains("surround") || lower.contains("geforce") {
+        "nvidia"
+    } else if lower.contains("simhub") {
+        "simhub"
+    } else if lower.contains("crew") && lower.contains("chief") || lower == "crewchief" {
+        "crewchief"
+    } else if lower.contains("racelab") {
+        "racelab"
+    } else if lower.contains("marvin") || lower.contains("maira") {
+        "marvin"
+    } else if lower.contains("garage") || lower.contains("g61") {
+        "garage61"
+    } else if lower.contains("steam") {
+        "steam"
+    } else if lower.contains("discord") {
+        "discord"
+    } else if lower.contains("openxr") || lower.contains("openvr") || lower == "vr" {
+        "vr"
+    } else if lower.contains("keyboard") || lower.contains("k400") || lower.contains("k830") {
+        "keyboard"
+    } else if lower.contains("mouse") || lower.contains("trackpad") {
+        "mouse"
+    } else if lower.contains("headset") || lower.contains("nova") {
+        "headset"
+    } else if lower.contains("gamepad") || lower.contains("controller") || lower.contains("8bitdo") {
+        "gamepad"
+    } else {
+        return None;
+    };
+    VENDOR_ICONS.get_or_init(init_vendor_icons).get(key).cloned()
+}
 
 fn init_images() -> HashMap<&'static str, Arc<Image>> {
     let entries: &[(&'static str, &'static [u8])] = &[

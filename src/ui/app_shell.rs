@@ -40,6 +40,7 @@ pub enum PendingConfirm {
     DeleteDisplayProfile { name: String },
     DeleteAppSnapshot { id: String, label: String },
     RestoreAppSnapshot { id: String, label: String },
+    DeleteCustomAppCheck { id: String, name: String },
 }
 
 pub struct RigmasterShell {
@@ -61,6 +62,13 @@ pub struct RigmasterShell {
     pub selected_fanatec_slot: Option<u8>, // None = follow active base slot, Some(1..=6) = inspect S_1..S_5 / A_S
     pub installer_filter: u8, // 0 = All, 1 = Missing, 2 = SimCore, 3 = Hardware, 4 = Utilities
     pub installer_selected: HashSet<String>,
+    // Custom App Running Checks inline creator (e.g. Crew Chief)
+    pub custom_app_add_open: bool,
+    pub custom_app_name_input: Entity<InputState>,
+    pub custom_app_proc_input: Entity<InputState>,
+    pub custom_app_path_input: Entity<InputState>,
+    // Two-step confirmation state before unlocking Childsafe 1 Nm FFB cap
+    pub childsafe_unlock_armed: bool,
     // Temporary SimHub Bass Shaker test state (ephemeral — always resets safely to 20% direct)
     pub shaker_direct_mode: bool,
     pub shaker_direct_level_pct: u8,
@@ -249,6 +257,15 @@ impl RigmasterShell {
             st.set_value(init_snap_dir, window, cx);
             st
         });
+        let custom_app_name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("App Name (e.g. Crew Chief)")
+        });
+        let custom_app_proc_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Process Name (e.g. CrewChiefV4.exe)")
+        });
+        let custom_app_path_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(r"Executable Path (e.g. C:\Program Files (x86)\...\CrewChiefV4.exe)")
+        });
         if start_bigscreen {
             backend.set_big_screen_active(true);
         }
@@ -340,6 +357,11 @@ impl RigmasterShell {
             selected_fanatec_slot: None,
             installer_filter: 0,
             installer_selected: HashSet::new(),
+            custom_app_add_open: false,
+            custom_app_name_input,
+            custom_app_proc_input,
+            custom_app_path_input,
+            childsafe_unlock_armed: false,
             shaker_direct_mode: false,
             shaker_direct_level_pct: 20,
             big_screen_mode: start_bigscreen,
@@ -1025,7 +1047,7 @@ impl RigmasterShell {
 }
 
 impl Render for RigmasterShell {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Deferred startup sync for `--bigscreen` launches (never calls SetWindowPos while AppCell is borrowed!)
         if self.bs_needs_window_sync {
             self.bs_needs_window_sync = false;
@@ -1048,10 +1070,15 @@ impl Render for RigmasterShell {
         }
 
         let snap = self.backend.snapshot.read().clone();
-        let brand = self.backend.settings.read().brand.clone();
+        let (brand, childsafe, studio_docked) = {
+            let s = self.backend.settings.read();
+            (s.brand.clone(), s.childsafe.clone(), s.cockpit_grid.studio_docked)
+        };
         let drifts = snap.total_drifts();
+        let cs_cap_ff = childsafe.max_ff_pct_for_base(snap.hardware.fanatec.max_torque_nm);
+        let wheel_icon = crate::ui::hardware_assets::app_wheel_icon();
 
-        // Top 38px Apex Glass frameless titlebar (drag region separated from clickable controls)
+        // Top 38px Pitwall frameless titlebar with pixel-centered Rigmaster steering-wheel icon
         let titlebar = div()
             .h(px(38.0))
             .px(px(12.0))
@@ -1071,17 +1098,12 @@ impl Render for RigmasterShell {
                     .window_control_area(WindowControlArea::Drag)
                     .child(
                         div()
-                            .w(px(23.0))
-                            .h(px(23.0))
-                            .rounded(px(7.0))
-                            .bg(T::accent_cta())
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(T::cta_text())
-                            .child(brand.brand_monogram.clone()),
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .rounded(px(6.0))
+                            .overflow_hidden()
+                            .flex_shrink_0()
+                            .child(img(wheel_icon).w_full().h_full().object_fit(ObjectFit::Contain)),
                     )
                     .child(
                         div()
@@ -1100,11 +1122,11 @@ impl Render for RigmasterShell {
                         div()
                             .px(px(9.0))
                             .py(px(2.5))
-                            .rounded(px(999.0))
+                            .rounded(px(T::badge_radius().max(3.0)))
                             .bg(T::surface())
                             .border_1()
                             .border_color(T::border())
-                            .font_family("Consolas")
+                            .font_family(T::mono_font())
                             .text_size(px(10.5))
                             .text_color(T::text_sec())
                             .child(format!(
@@ -1115,6 +1137,83 @@ impl Render for RigmasterShell {
                                 snap.system.disk_free_gb
                             )),
                     )
+                    // Childsafe FFB Lock (<= 1.0 Nm) button with 2-step unlock confirmation
+                    .child(if childsafe.enabled {
+                        if self.childsafe_unlock_armed {
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .id("title-cs-confirm-unlock")
+                                        .px(px(9.0))
+                                        .py(px(3.5))
+                                        .rounded(px(T::btn_radius().min(999.0)))
+                                        .bg(T::err())
+                                        .text_color(rgb(0xFFFFFF))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_size(px(10.5))
+                                        .cursor_pointer()
+                                        .child(format!(
+                                            "⚠ Confirm Unlock ({:.0} Nm)",
+                                            snap.hardware.fanatec.max_torque_nm.max(25.0)
+                                        ))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.childsafe_unlock_armed = false;
+                                            this.backend.disable_childsafe_lock();
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id("title-cs-cancel-unlock")
+                                        .px(px(7.0))
+                                        .py(px(3.5))
+                                        .rounded(px(T::btn_radius().min(999.0)))
+                                        .bg(T::elevated())
+                                        .border_1()
+                                        .border_color(T::border_strong())
+                                        .text_color(T::text())
+                                        .text_size(px(10.5))
+                                        .cursor_pointer()
+                                        .child("Keep Locked")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.childsafe_unlock_armed = false;
+                                            cx.notify();
+                                        })),
+                                )
+                                .into_any_element()
+                        } else {
+                            div()
+                                .id("title-childsafe-on")
+                                .px(px(9.0))
+                                .py(px(3.5))
+                                .rounded(px(T::btn_radius().min(999.0)))
+                                .bg(T::warn_bg())
+                                .border_1()
+                                .border_color(T::warn())
+                                .hover(|s| s.bg(T::warn()).text_color(rgb(0x06090F)))
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(T::warn())
+                                .cursor_pointer()
+                                .child(format!("🛡 CHILDSAFE ≤{:.0}Nm ({cs_cap_ff}%)", childsafe.max_nm))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.childsafe_unlock_armed = true;
+                                    cx.notify();
+                                }))
+                                .into_any_element()
+                        }
+                    } else {
+                        pill_btn("title-childsafe-off", "🛡 Childsafe 1Nm", false)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.childsafe_unlock_armed = false;
+                                this.backend.enable_childsafe_lock();
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    })
                     .child(
                         pill_btn(
                             "title-stealth-btn",
@@ -1300,12 +1399,31 @@ impl Render for RigmasterShell {
                     })
                     .child(
                         pill_btn(
+                            "ribbon-theme-studio",
+                            if studio_docked { "🎨 Theme Studio ON" } else { "🎨 Theme Studio" },
+                            studio_docked,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            {
+                                let mut s = this.backend.settings.write();
+                                s.cockpit_grid.studio_docked = !s.cockpit_grid.studio_docked;
+                                s.save();
+                            }
+                            this.workspace = ActiveWorkspace::Cockpit;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        pill_btn(
                             "ribbon-edit-layout",
-                            if self.edit_layout { "✓ Done Editing" } else { "⊞ Edit Layout" },
-                            false,
+                            if self.edit_layout { "✓ Lock Grid" } else { "⊞ Edit Grid" },
+                            self.edit_layout,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.edit_layout = !this.edit_layout;
+                            if this.edit_layout {
+                                this.workspace = ActiveWorkspace::Cockpit;
+                            }
                             cx.notify();
                         })),
                     ),
@@ -1471,6 +1589,7 @@ impl Render for RigmasterShell {
 
         div()
             .size_full()
+            .font_family(T::ui_font())
             .bg(T::bg())
             .text_color(T::text())
             .flex()

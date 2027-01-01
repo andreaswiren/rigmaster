@@ -1012,10 +1012,14 @@ pub fn render_game_profiles(shell: &RigmasterShell, cx: &mut Context<RigmasterSh
                     .bg(if active { T::accent_cta() } else { T::surface() })
                     .border_1()
                     .border_color(if active { T::accent() } else { T::border() })
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
                     .text_size(px(9.5))
                     .font_weight(if active { FontWeight::BOLD } else { FontWeight::MEDIUM })
                     .text_color(if active { T::cta_text() } else { T::text_sec() })
                     .cursor_pointer()
+                    .when_some(crate::ui::vendor_icon_el(vname, 13.0), |d, ic| d.child(ic))
                     .child(vname)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let mut s = this.backend.settings.write();
