@@ -130,7 +130,40 @@ pub fn render_audio(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) ->
             shell.edit_layout,
             div()
                 .flex()
+                .items_center()
                 .gap(px(6.0))
+                .child({
+                    let playing = meter.format.active_channels_count > 0 || meter.format.is_bitstream;
+                    div()
+                        .px(px(8.0))
+                        .py(px(2.5))
+                        .rounded(px(999.0))
+                        .bg(if playing { T::ok_bg() } else { T::elevated() })
+                        .border_1()
+                        .border_color(if playing { T::ok() } else { T::border() })
+                        .font_family("Consolas")
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(if playing { T::ok() } else { T::muted() })
+                        .child(if playing {
+                            format!("● Playing: {}", meter.format.live_playing_badge())
+                        } else {
+                            "○ Idle".into()
+                        })
+                })
+                .child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(2.5))
+                        .rounded(px(999.0))
+                        .bg(T::well())
+                        .border_1()
+                        .border_color(T::border())
+                        .font_family("Consolas")
+                        .text_size(px(10.0))
+                        .text_color(T::text_sec())
+                        .child(meter.format.endpoint_spec_badge()),
+                )
                 .child(
                     pill_btn(
                         "aud-toggle-compact",

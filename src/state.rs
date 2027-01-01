@@ -129,16 +129,39 @@ impl Default for OverlaySettings {
 impl OverlaySettings {
     pub fn preferred_height(&self) -> f32 {
         if self.compact_mode {
-            return 126.0;
+            return 132.0;
         }
-        let mut h: f32 = 86.0; // header + module bar + footer
-        if self.show_audio { h += 164.0; }
-        if self.show_battery { h += 74.0; }
-        if self.show_fanatec { h += 148.0; }
-        if self.show_nvidia { h += 116.0; }
-        if self.show_apps { h += 120.0; }
-        if self.show_health { h += 46.0; }
-        h.clamp(160.0, 760.0)
+        // Exact chrome: top header (~34) + module pill strip (~36) + scroll padding (16) + footer (~34) + safety pad (10)
+        let mut h: f32 = 130.0;
+        let mut count = 0usize;
+        if self.show_audio {
+            h += 196.0;
+            count += 1;
+        }
+        if self.show_battery {
+            h += 92.0;
+            count += 1;
+        }
+        if self.show_fanatec {
+            h += 166.0;
+            count += 1;
+        }
+        if self.show_nvidia {
+            h += 128.0;
+            count += 1;
+        }
+        if self.show_apps {
+            h += 136.0;
+            count += 1;
+        }
+        if self.show_health {
+            h += 58.0;
+            count += 1;
+        }
+        if count > 1 {
+            h += ((count - 1) as f32) * 8.0;
+        }
+        h.clamp(190.0, 900.0)
     }
 }
 

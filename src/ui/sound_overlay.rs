@@ -12,6 +12,7 @@ use std::time::Duration;
 pub struct SoundOverlayView {
     backend: AppBackend,
     last_compact_mode: Option<bool>,
+    last_target_height: Option<f32>,
 }
 
 impl SoundOverlayView {
@@ -25,16 +26,20 @@ impl SoundOverlayView {
             }
         })
         .detach();
-        let init_compact = backend.settings.read().overlay.compact_mode;
+        let (init_compact, init_h) = {
+            let s = backend.settings.read();
+            (s.overlay.compact_mode, s.overlay.preferred_height())
+        };
         Self {
             backend,
             last_compact_mode: Some(init_compact),
+            last_target_height: Some(init_h),
         }
     }
 
     pub fn open_window(backend: AppBackend, cx: &mut App) -> Task<Result<AnyWindowHandle>> {
         let ov = backend.settings.read().overlay.clone();
-        let w = if ov.compact_mode { 320.0 } else { 400.0 };
+        let w = if ov.compact_mode { 350.0 } else { 440.0 };
         let h = ov.preferred_height();
         let bounds = Bounds::centered(None, size(px(w), px(h)), cx);
         let options = WindowOptions {
@@ -75,13 +80,23 @@ impl Render for SoundOverlayView {
             (s.overlay.clone(), s.brand.brand_name.clone())
         };
 
-        // Keep window dimensions synchronized if compact_mode is toggled externally (e.g. from Settings)
-        if self.last_compact_mode != Some(overlay.compact_mode) {
+        // Keep window dimensions synchronized whenever compact_mode OR any HUD module toggles
+        let target_h = overlay.preferred_height();
+        let compact_changed = self.last_compact_mode != Some(overlay.compact_mode);
+        let height_changed = self
+            .last_target_height
+            .map(|prev| (prev - target_h).abs() > 1.0)
+            .unwrap_or(true);
+        if compact_changed || height_changed {
             self.last_compact_mode = Some(overlay.compact_mode);
-            let w = if overlay.compact_mode { 320.0 } else { 400.0 };
-            let h = overlay.preferred_height();
-            window.resize(size(px(w), px(h)));
+            self.last_target_height = Some(target_h);
+            let w = if overlay.compact_mode { 350.0 } else { 440.0 };
+            window.resize(size(px(w), px(target_h)));
         }
+
+        let live_fmt_badge = meter.format.live_playing_badge();
+        let ep_spec_badge = meter.format.endpoint_spec_badge();
+        let signal_active = meter.format.active_channels_count > 0 || meter.format.is_bitstream;
 
         let op = overlay.opacity.clamp(0.15, 1.0);
         // Base glass surface alphas tied to the active theme palette; `.opacity(op)` scales the entire overlay uniformly!
@@ -144,10 +159,16 @@ impl Render for SoundOverlayView {
                                 .child(hs_str)
                                 .child(
                                     div()
+                                        .font_family("Consolas")
+                                        .text_color(if signal_active { T::ok() } else { T::muted() })
+                                        .child(format!("● {live_fmt_badge}")),
+                                )
+                                .child(
+                                    div()
                                         .text_color(T::accent())
                                         .child(format!(
-                                            "FF {}% · G{}",
-                                            hw.fanatec.ff, hw.moza_shifter_gear
+                                            "FF {}%",
+                                            hw.fanatec.ff
                                         )),
                                 ),
                         )
@@ -179,7 +200,8 @@ impl Render for SoundOverlayView {
                                                 s.overlay.preferred_height()
                                             };
                                             this.last_compact_mode = Some(false);
-                                            window.resize(size(px(400.0), px(next_h)));
+                                            this.last_target_height = Some(next_h);
+                                            window.resize(size(px(440.0), px(next_h)));
                                             cx.notify();
                                         })),
                                 )
@@ -217,7 +239,8 @@ impl Render for SoundOverlayView {
                                     s.overlay.preferred_height()
                                 };
                                 this.last_compact_mode = Some(false);
-                                window.resize(size(px(400.0), px(next_h)));
+                                this.last_target_height = Some(next_h);
+                                window.resize(size(px(440.0), px(next_h)));
                                 cx.notify();
                             }
                         }))
@@ -253,7 +276,8 @@ impl Render for SoundOverlayView {
                         s.save();
                         s.overlay.preferred_height()
                     };
-                    window.resize(size(px(400.0), px(h)));
+                    this.last_target_height = Some(h);
+                    window.resize(size(px(440.0), px(h)));
                     cx.notify();
                 }),
             ))
@@ -265,7 +289,8 @@ impl Render for SoundOverlayView {
                         s.save();
                         s.overlay.preferred_height()
                     };
-                    window.resize(size(px(400.0), px(h)));
+                    this.last_target_height = Some(h);
+                    window.resize(size(px(440.0), px(h)));
                     cx.notify();
                 }),
             ))
@@ -277,7 +302,8 @@ impl Render for SoundOverlayView {
                         s.save();
                         s.overlay.preferred_height()
                     };
-                    window.resize(size(px(400.0), px(h)));
+                    this.last_target_height = Some(h);
+                    window.resize(size(px(440.0), px(h)));
                     cx.notify();
                 }),
             ))
@@ -289,7 +315,8 @@ impl Render for SoundOverlayView {
                         s.save();
                         s.overlay.preferred_height()
                     };
-                    window.resize(size(px(400.0), px(h)));
+                    this.last_target_height = Some(h);
+                    window.resize(size(px(440.0), px(h)));
                     cx.notify();
                 }),
             ))
@@ -301,7 +328,8 @@ impl Render for SoundOverlayView {
                         s.save();
                         s.overlay.preferred_height()
                     };
-                    window.resize(size(px(400.0), px(h)));
+                    this.last_target_height = Some(h);
+                    window.resize(size(px(440.0), px(h)));
                     cx.notify();
                 }),
             ))
@@ -313,7 +341,8 @@ impl Render for SoundOverlayView {
                         s.save();
                         s.overlay.preferred_height()
                     };
-                    window.resize(size(px(400.0), px(h)));
+                    this.last_target_height = Some(h);
+                    window.resize(size(px(440.0), px(h)));
                     cx.notify();
                 }),
             ));
@@ -368,36 +397,72 @@ impl Render for SoundOverlayView {
                                         }
                                     })),
                             )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(
+                                            div()
+                                                .px(px(6.0))
+                                                .py(px(1.5))
+                                                .rounded(px(4.0))
+                                                .bg(if signal_active { T::ok_bg() } else { rgba(0xFFFFFF10) })
+                                                .border_1()
+                                                .border_color(if signal_active { T::ok() } else { rgba(0xFFFFFF1C) })
+                                                .font_family("Consolas")
+                                                .text_size(px(9.5))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(if signal_active { T::ok() } else { T::muted() })
+                                                .child(if signal_active {
+                                                    format!("● {live_fmt_badge}")
+                                                } else {
+                                                    "○ Idle".into()
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("hud-db-btn")
+                                                .px(px(5.0))
+                                                .py(px(1.5))
+                                                .rounded(px(4.0))
+                                                .bg(rgba(0xFFFFFF16))
+                                                .hover(|s| s.bg(rgba(0xFFFFFF28)))
+                                                .text_size(px(9.5))
+                                                .text_color(T::text())
+                                                .cursor_pointer()
+                                                .child(if overlay.db_mode { "dB" } else { "%" })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    let mut s = this.backend.settings.write();
+                                                    s.overlay.db_mode = !s.overlay.db_mode;
+                                                    s.save();
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                    )
+                    // Stream codec & channel topology readout row (e.g. `Playing: 2.0 PCM · Output: 7.1 PCM · 48kHz 32f`)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .font_family("Consolas")
+                            .text_size(px(9.5))
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(9.5))
-                                            .text_color(T::muted())
-                                            .child(format!("{}ch WASAPI", meter.peaks.len())),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("hud-db-btn")
-                                            .px(px(5.0))
-                                            .py(px(1.5))
-                                            .rounded(px(4.0))
-                                            .bg(rgba(0xFFFFFF16))
-                                            .hover(|s| s.bg(rgba(0xFFFFFF28)))
-                                            .text_size(px(9.5))
-                                            .text_color(T::text())
-                                            .cursor_pointer()
-                                            .child(if overlay.db_mode { "dB" } else { "%" })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                let mut s = this.backend.settings.write();
-                                                s.overlay.db_mode = !s.overlay.db_mode;
-                                                s.save();
-                                                cx.notify();
-                                            })),
-                                    ),
+                                    .text_color(if signal_active { T::cyan() } else { T::muted() })
+                                    .child(if signal_active {
+                                        format!("Stream: {live_fmt_badge} ({} active ch)", meter.format.active_channels_count)
+                                    } else {
+                                        "Stream: Silent / Idle".into()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_color(T::text_sec())
+                                    .child(format!("Endpoint: {ep_spec_badge}")),
                             ),
                     )
                     .child(render_led_meters(
