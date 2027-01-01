@@ -131,37 +131,37 @@ impl OverlaySettings {
         if self.compact_mode {
             return 132.0;
         }
-        // Exact chrome: top header (~34) + module pill strip (~36) + scroll padding (16) + footer (~34) + safety pad (10)
-        let mut h: f32 = 130.0;
+        // Measured chrome at 100% DPI: header (34) + module bar (32) + scroll pad (16) + footer (26) + 4px cushion
+        let mut h: f32 = 112.0;
         let mut count = 0usize;
         if self.show_audio {
-            h += 196.0;
+            h += 186.0;
             count += 1;
         }
         if self.show_battery {
-            h += 92.0;
+            h += 66.0;
             count += 1;
         }
         if self.show_fanatec {
-            h += 166.0;
+            h += 109.0;
             count += 1;
         }
         if self.show_nvidia {
-            h += 128.0;
+            h += 65.0;
             count += 1;
         }
         if self.show_apps {
-            h += 136.0;
+            h += 124.0;
             count += 1;
         }
         if self.show_health {
-            h += 58.0;
+            h += 32.0;
             count += 1;
         }
         if count > 1 {
             h += ((count - 1) as f32) * 8.0;
         }
-        h.clamp(190.0, 900.0)
+        h.clamp(160.0, 900.0)
     }
 }
 
