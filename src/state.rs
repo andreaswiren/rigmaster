@@ -371,7 +371,7 @@ impl CockpitGridConfig {
 
     pub fn for_preset(preset: OverviewLayoutPreset) -> Self {
         match preset {
-            // Mockup #6 — FIA Telemetry Canvas
+            // Mockup #6 — FIA Telemetry Canvas: 6-Sim Strip + Hardware/Sonar/Apps + Live Waveform/Health
             OverviewLayoutPreset::FiaTelemetryCanvas => Self {
                 studio_docked: false,
                 cards: vec![
@@ -379,13 +379,14 @@ impl CockpitGridConfig {
                     Self::card("hardware", 4, 2),
                     Self::card("audio", 4, 2),
                     Self::card("apps", 4, 2),
-                    Self::card("surround", 8, 2),
+                    Self::card("telemetry", 8, 2),
                     Self::card("health", 4, 2),
+                    Self::card("surround", 6, 1),
                     Self::card("batteries", 6, 1),
-                    Self::card("timeline", 6, 1),
+                    Self::card("timeline", 12, 1),
                 ],
             },
-            // Mockup #8 — McLaren Papaya Grid
+            // Mockup #8 — McLaren Papaya Pitwall: Wide Monitor + Dial Hardware top, Audio/Apps/Sim-List below
             OverviewLayoutPreset::McLarenPapayaGrid => Self {
                 studio_docked: false,
                 cards: vec![
@@ -394,26 +395,28 @@ impl CockpitGridConfig {
                     Self::card("audio", 4, 2),
                     Self::card("apps", 4, 2),
                     Self::card("sims", 4, 2),
-                    Self::card("health", 4, 1),
-                    Self::card("batteries", 4, 1),
-                    Self::card("timeline", 4, 1),
-                ],
-            },
-            // Mockup #11 — Ferrari AF Corse Strip
-            OverviewLayoutPreset::AfCorseStrip => Self {
-                studio_docked: false,
-                cards: vec![
-                    Self::card("hardware", 12, 1),
-                    Self::card("sims", 4, 2),
-                    Self::card("audio", 4, 2),
-                    Self::card("surround", 4, 2),
-                    Self::card("apps", 8, 1),
-                    Self::card("health", 4, 1),
+                    Self::card("telemetry", 6, 1),
                     Self::card("batteries", 6, 1),
+                    Self::card("health", 6, 1),
                     Self::card("timeline", 6, 1),
                 ],
             },
-            // Mockup #13 — Red Bull Telemetry Wall
+            // Mockup #11 — Ferrari AF Corse Pitwall: Full-width Live Telemetry Banner + Sims/Ecosystem/Monitor + Apps/Batteries
+            OverviewLayoutPreset::AfCorseStrip => Self {
+                studio_docked: false,
+                cards: vec![
+                    Self::card("telemetry", 12, 1),
+                    Self::card("sims", 4, 2),
+                    Self::card("hardware", 4, 2),
+                    Self::card("surround", 4, 2),
+                    Self::card("apps", 8, 1),
+                    Self::card("batteries", 4, 1),
+                    Self::card("audio", 6, 1),
+                    Self::card("health", 6, 1),
+                    Self::card("timeline", 12, 1),
+                ],
+            },
+            // Mockup #13 — Red Bull Telemetry Wall: Monitor + Torque Gauge + 7.1 Radar top, 6-Sim + 5x2 Vendor Matrix bottom
             OverviewLayoutPreset::RedBullWall => Self {
                 studio_docked: false,
                 cards: vec![
@@ -422,12 +425,13 @@ impl CockpitGridConfig {
                     Self::card("audio", 3, 2),
                     Self::card("sims", 6, 2),
                     Self::card("apps", 6, 2),
-                    Self::card("health", 4, 1),
+                    Self::card("telemetry", 4, 1),
                     Self::card("batteries", 4, 1),
-                    Self::card("timeline", 4, 1),
+                    Self::card("health", 4, 1),
+                    Self::card("timeline", 12, 1),
                 ],
             },
-            // Mockup #14 — Porsche Weissach Studio (Docked right-hand Theme & Grid Studio!)
+            // Mockup #14 — Porsche Weissach Studio: Poster Sim Launcher + Dial/Curve DD2 + Docked Theme Studio
             OverviewLayoutPreset::WeissachStudio => Self {
                 studio_docked: true,
                 cards: vec![
@@ -437,11 +441,12 @@ impl CockpitGridConfig {
                     Self::card("audio", 6, 2),
                     Self::card("apps", 6, 1),
                     Self::card("batteries", 6, 1),
+                    Self::card("telemetry", 6, 1),
                     Self::card("health", 6, 1),
-                    Self::card("timeline", 6, 1),
+                    Self::card("timeline", 12, 1),
                 ],
             },
-            // Mockup #15 — Stealth OLED Grid
+            // Mockup #15 — Stealth OLED Pitwall: Pure #000 3-Col Dock (Sims/Hardware/Apps + Pedals/Curve/Batteries)
             OverviewLayoutPreset::StealthOledGrid => Self {
                 studio_docked: false,
                 cards: vec![
@@ -449,10 +454,11 @@ impl CockpitGridConfig {
                     Self::card("hardware", 4, 2),
                     Self::card("apps", 4, 2),
                     Self::card("audio", 4, 2),
-                    Self::card("surround", 4, 2),
+                    Self::card("telemetry", 4, 2),
                     Self::card("batteries", 4, 2),
+                    Self::card("surround", 6, 1),
                     Self::card("health", 6, 1),
-                    Self::card("timeline", 6, 1),
+                    Self::card("timeline", 12, 1),
                 ],
             },
         }
@@ -464,7 +470,8 @@ impl CockpitGridConfig {
             ("hardware", 4, 2),
             ("audio", 4, 2),
             ("apps", 4, 2),
-            ("surround", 8, 2),
+            ("telemetry", 8, 2),
+            ("surround", 6, 1),
             ("health", 4, 2),
             ("batteries", 6, 1),
             ("timeline", 6, 1),
@@ -698,6 +705,20 @@ impl PersistedSettings {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TelemetrySample {
+    /// Normalized steering angle (-1.0..=1.0)
+    pub steer_norm: f32,
+    /// Throttle 0.0..=1.0
+    pub throttle: f32,
+    /// Brake 0.0..=1.0
+    pub brake: f32,
+    /// Clutch 0.0..=1.0
+    pub clutch: f32,
+    /// Estimated FFB / torque load proxy (0.0..=1.0)
+    pub ffb_load: f32,
+}
+
 #[derive(Clone, Default)]
 pub struct SharedSnapshot {
     pub system: SystemHealthSnapshot,
@@ -707,6 +728,7 @@ pub struct SharedSnapshot {
     pub sonar: SonarStatus,
     pub displays: DisplayComplianceReport,
     pub hardware: HardwareTelemetrySnapshot,
+    pub telemetry_history: std::collections::VecDeque<TelemetrySample>,
     pub timeline: ConfigTimelineSnapshot,
     pub marvin: MarvinComplianceSnapshot,
     pub simhub: SimHubComplianceSnapshot,
@@ -1252,7 +1274,21 @@ impl AppBackend {
                             >= std::time::Duration::from_millis(20)
                     {
                         last_hw_publish = now_loop;
-                        snap.write().hardware = hw;
+                        let sample = TelemetrySample {
+                            steer_norm: (hw.steer_deg / 180.0).clamp(-1.0, 1.0),
+                            throttle: (hw.throttle_pct / 100.0).clamp(0.0, 1.0),
+                            brake: (hw.brake_pct / 100.0).clamp(0.0, 1.0),
+                            clutch: (hw.clutch_pct / 100.0).clamp(0.0, 1.0),
+                            ffb_load: ((hw.fanatec.ff as f32 / 100.0)
+                                * (0.28 + 0.72 * (hw.steer_deg.abs() / 90.0).min(1.0)))
+                            .clamp(0.0, 1.0),
+                        };
+                        let mut w = snap.write();
+                        w.hardware = hw;
+                        if w.telemetry_history.len() >= 96 {
+                            w.telemetry_history.pop_front();
+                        }
+                        w.telemetry_history.push_back(sample);
                     }
 
                     // Run at 4ms (~240Hz!) when Rigmaster wheel mouse emulation is active for silky

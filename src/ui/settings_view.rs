@@ -719,13 +719,178 @@ pub fn render_settings(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
         );
     }
 
+    // ===================== 6 APPROVED MOCKUP OVERVIEW LAYOUT GALLERY (WITH MINI WIREFRAME SCHEMATICS) =====================
+    let layout_specs: [(crate::theme::OverviewLayoutPreset, &str, &[&[u8]]); 6] = [
+        (
+            crate::theme::OverviewLayoutPreset::FiaTelemetryCanvas,
+            "Full-width 6-Sim strip · Horizontal Sonar bars · 3-lane Live FFB Oscilloscope",
+            &[&[12], &[4, 4, 4], &[8, 4]],
+        ),
+        (
+            crate::theme::OverviewLayoutPreset::McLarenPapayaGrid,
+            "Wide Monitor Topology · Steering Dial + Vertical Pedals + Gear Box · Sim Sync List",
+            &[&[8, 4], &[4, 4, 4], &[6, 6]],
+        ),
+        (
+            crate::theme::OverviewLayoutPreset::AfCorseStrip,
+            "Full-width Live Telemetry Banner · 3×2 Vendor Ecosystem · Companion Suite",
+            &[&[12], &[4, 4, 4], &[8, 4]],
+        ),
+        (
+            crate::theme::OverviewLayoutPreset::RedBullWall,
+            "Monitor + Circular DD2 Torque Gauge + Live 7.1 Surround Radar · 5×2 Vendor Matrix",
+            &[&[6, 3, 3], &[6, 6]],
+        ),
+        (
+            crate::theme::OverviewLayoutPreset::WeissachStudio,
+            "Cover-Art Poster Sim Cards · DD2 Dial + Curve + Pedals · Docked Right Theme Studio",
+            &[&[5, 5, 2], &[5, 5, 2]],
+        ),
+        (
+            crate::theme::OverviewLayoutPreset::StealthOledGrid,
+            "Pure #000 OLED 3-Col Dock · 5-Vendor Strip + Steering Dial + Dual-Trace Live Curve",
+            &[&[4, 4, 4], &[4, 4, 4]],
+        ),
+    ];
+
+    let mut layout_gallery = div().flex().flex_wrap().gap(px(8.0));
+    for (lp, desc, wire_rows) in layout_specs {
+        let active = sets.brand.layout_preset == lp;
+        let pal = lp.matching_theme().palette();
+        let mut schematic = div()
+            .w_full()
+            .h(px(48.0))
+            .p(px(4.0))
+            .rounded(px(4.0))
+            .bg(rgb(pal.canvas))
+            .border_1()
+            .border_color(rgb(pal.border))
+            .flex()
+            .flex_col()
+            .gap(px(3.0));
+        for row_spans in wire_rows {
+            let total: f32 = row_spans.iter().map(|&v| v as f32).sum::<f32>().max(1.0);
+            let mut wr = div().flex_1().flex().flex_row().gap(px(3.0));
+            for &sp in *row_spans {
+                wr = wr.child(
+                    div()
+                        .w(relative(sp as f32 / total))
+                        .h_full()
+                        .rounded(px(2.0))
+                        .bg(rgb(pal.surface))
+                        .border_1()
+                        .border_color(rgb(pal.accent)),
+                );
+            }
+            schematic = schematic.child(wr);
+        }
+        layout_gallery = layout_gallery.child(
+            div()
+                .flex_1()
+                .min_w(px(260.0))
+                .p(px(9.0))
+                .rounded(px(T::radius().min(9.0)))
+                .bg(if active { T::accent_bg() } else { T::elevated() })
+                .border_1()
+                .border_color(if active { T::accent() } else { T::border_strong() })
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(if active { T::accent() } else { T::text() })
+                                .child(lp.label()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(3.0))
+                                .child(div().w(px(10.0)).h(px(10.0)).rounded(px(2.0)).bg(rgb(pal.accent)))
+                                .child(div().w(px(10.0)).h(px(10.0)).rounded(px(2.0)).bg(rgb(pal.accent_secondary))),
+                        ),
+                )
+                .child(schematic)
+                .child(
+                    div()
+                        .text_size(px(9.5))
+                        .text_color(T::text_sec())
+                        .child(desc),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(
+                            pill_btn(
+                                SharedString::from(format!("set-lp-both-{lp:?}")),
+                                "✓ Layout + Theme",
+                                active,
+                            )
+                            .flex_1()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let tp = lp.matching_theme();
+                                {
+                                    let mut s = this.backend.settings.write();
+                                    s.brand.layout_preset = lp;
+                                    s.brand.preset = tp;
+                                    s.brand.clear_overrides();
+                                    s.cockpit_grid = crate::state::CockpitGridConfig::for_preset(lp);
+                                    crate::theme::apply_brand_theme(&s.brand);
+                                    s.save_with_note(&format!("Applied {} layout & theme", lp.label()));
+                                }
+                                this.workspace = crate::state::ActiveWorkspace::Cockpit;
+                                this.backend.set_toast(format!("Applied {} layout & theme ✓", lp.label()));
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            pill_btn(
+                                SharedString::from(format!("set-lp-only-{lp:?}")),
+                                "Layout Only",
+                                false,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                {
+                                    let mut s = this.backend.settings.write();
+                                    s.brand.layout_preset = lp;
+                                    s.cockpit_grid = crate::state::CockpitGridConfig::for_preset(lp);
+                                    s.save_with_note(&format!("Applied {} overview layout", lp.label()));
+                                }
+                                this.workspace = crate::state::ActiveWorkspace::Cockpit;
+                                this.backend.set_toast(format!("Applied {} layout (kept current theme) ✓", lp.label()));
+                                cx.notify();
+                            })),
+                        ),
+                ),
+        );
+    }
+
     let brand_card = modular_card(
-        "White-Label Branding & Live Theme Engine (10 Modern Themes + Custom Pack)",
+        "Overview Layouts (6 Approved Mockups), 20 Themes & Deep Theme Studio",
         shell.edit_layout,
         div()
             .flex()
             .items_center()
             .gap(px(5.0))
+            .child(pill_btn("set-open-live-studio", "🎨 Open Live Theme Studio", true).on_click(
+                cx.listener(|this, _, _, cx| {
+                    {
+                        let mut s = this.backend.settings.write();
+                        s.cockpit_grid.studio_docked = true;
+                        s.save();
+                    }
+                    this.workspace = crate::state::ActiveWorkspace::Cockpit;
+                    cx.notify();
+                }),
+            ))
             .child(pill_btn("set-theme-export", "Export Theme JSON", false).on_click(cx.listener(
                 |this, _, _, cx| {
                     match this.backend.export_theme_pack() {
@@ -747,7 +912,25 @@ pub fn render_settings(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>)
         div()
             .flex()
             .flex_col()
-            .gap(px(9.0))
+            .gap(px(10.0))
+            .child(
+                div()
+                    .font_family(T::mono_font())
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(T::accent())
+                    .child("1. OVERVIEW LAYOUT ARCHITECTURES (6 APPROVED MOCKUPS — MIX & MATCH WITH ANY THEME)"),
+            )
+            .child(layout_gallery)
+            .child(
+                div()
+                    .pt(px(4.0))
+                    .font_family(T::mono_font())
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(T::accent())
+                    .child("2. ALL 20 COLOR & STYLE THEMES (10 NEW PITWALL THEMES + 10 CLASSIC THEMES)"),
+            )
             .child(theme_rows)
             .child(
                 div()

@@ -12,8 +12,10 @@ pub mod installer_view;
 pub mod launcher_overlay;
 pub mod monitor_id_overlay;
 pub mod osd_popup;
+pub mod overview_variants;
 pub mod settings_view;
 pub mod sound_overlay;
+pub mod telemetry_widgets;
 pub mod theme_studio;
 pub mod timeline_view;
 

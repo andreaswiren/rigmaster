@@ -5828,7 +5828,7 @@ dependencies = [
 
 [[package]]
 name = "rigmaster"
-version = "5.0.1"
+version = "5.1.0"
 dependencies = [
  "anyhow",
  "chrono",

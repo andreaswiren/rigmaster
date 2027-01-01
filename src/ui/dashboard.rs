@@ -1,11 +1,10 @@
-use crate::backend::vr_runtime::DisplayOutputMode;
 use crate::backend::{config_timeline, nvidia_surround, system_health};
 use crate::state::{ActiveWorkspace, CockpitCardLayout, CockpitGridConfig};
 use crate::theme::{self, OverviewLayoutPreset, PitwallTheme as T, ThemePreset};
 use crate::ui::app_shell::RigmasterShell;
 use crate::ui::hardware_assets::sim_icon_image;
 use crate::ui::{
-    modular_card_with_accent, pill_btn, render_led_meters, sim_badge, status_pill, theme_studio,
+    modular_card_with_accent, overview_variants, pill_btn, sim_badge, status_pill, theme_studio,
     vendor_icon_el,
 };
 use gpui_kit::prelude::FluentBuilder;
@@ -47,6 +46,7 @@ fn card_sector_accent(preset: ThemePreset, card_id: &str) -> Option<Rgba> {
         "hardware" => rgb(0x22E58B),  // Sector Emerald
         "audio" => rgb(0x38BDF8),     // Pitwall Cyan
         "apps" => rgb(0xF59E0B),      // Pit Amber
+        "telemetry" => rgb(0xA855F7), // Telemetry Purple
         "surround" => rgb(0x38BDF8),  // Display Cyan
         "health" => rgb(0x22E58B),    // Compliance Green
         "batteries" => rgb(0xF59E0B), // Battery Amber
@@ -330,6 +330,7 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
     let snap = shell.backend.snapshot.read().clone();
     let settings = shell.backend.settings.read().clone();
     let active_preset = settings.brand.preset;
+    let active_layout = settings.brand.layout_preset;
     let edit = shell.edit_layout;
     let drifts = snap.total_drifts();
 
@@ -771,9 +772,14 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
             ),
     );
 
-    // --- CARD 3: EMBEDDED 7.1 SOUND METERS ---
+    // --- CARD 3: 7.1 AUDIO & SONAR (Layout-Aware: Horizontal Bars in #6, Live 7.1 Radar in #13, 8-ch LEDs elsewhere!) ---
+    let audio_title = match active_layout {
+        OverviewLayoutPreset::RedBullWall => "7.1 Audio Radar",
+        OverviewLayoutPreset::McLarenPapayaGrid => "7.1 WASAPI Audio & Sonar",
+        _ => "7.1 Audio & Sonar",
+    };
     let audio_card = modular_card_with_accent(
-        "7.1 Audio & Sonar",
+        audio_title,
         edit,
         card_sector_accent(active_preset, "audio"),
         div()
@@ -817,130 +823,20 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
                         this.toggle_sound_overlay(cx);
                     })),
             ),
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_size(px(11.0))
-                    .child(
-                        div()
-                            .text_color(T::text_sec())
-                            .child(
-                                snap.audio_meter
-                                    .device_name
-                                    .split(" (")
-                                    .next()
-                                    .unwrap_or("Output")
-                                    .to_string(),
-                            ),
-                    )
-                    .child(status_pill(
-                        snap.sonar.fully_compliant(),
-                        "SONAR 4/4 OK",
-                        &if !snap.sonar.healthy() {
-                            "SONAR CHECK".into()
-                        } else {
-                            format!("{} CH DRIFT", snap.sonar.drifted_channel_count())
-                        },
-                    )),
-            )
-            // Compact 4-channel Sonar strip (Gaming · Chat · Media · Aux)
-            .when(!snap.sonar.channels.is_empty(), |d| {
-                let mut row = div().flex().flex_wrap().gap(px(4.0));
-                for ch in &snap.sonar.channels {
-                    let ok = ch.is_compliant();
-                    let vol_s = ch
-                        .volume_pct
-                        .map(|v| if ch.muted == Some(true) { "MUTE".into() } else { format!("{v}%") })
-                        .unwrap_or_else(|| "—".into());
-                    row = row.child(
-                        div()
-                            .px(px(5.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .bg(if ok { T::elevated() } else { T::warn_bg() })
-                            .border_1()
-                            .border_color(if ok { T::border() } else { T::warn() })
-                            .font_family("Consolas")
-                            .text_size(px(9.5))
-                            .text_color(if ok { T::text_sec() } else { T::warn() })
-                            .child(format!(
-                                "{} {} {}",
-                                if ok { "✓" } else { "▲" },
-                                ch.label,
-                                vol_s
-                            )),
-                    );
-                }
-                d.child(row)
-            })
-            .child(render_led_meters(
-                &snap.audio_meter.channel_labels,
-                &snap.audio_meter.peaks,
-                &snap.audio_meter.peak_holds,
-                14,
-                76.0,
-                true,
-                true,
-                true,
-            ))
-            .child(
-                div()
-                    .flex()
-                    .gap(px(6.0))
-                    .child(
-                        pill_btn("cockpit-hud-cta", "Toggle Transparent HUD", true)
-                            .flex_1()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_sound_overlay(cx);
-                            })),
-                    )
-                    .child(
-                        pill_btn("cockpit-audio-doc", "Doctor", false).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.workspace = ActiveWorkspace::Audio;
-                                cx.notify();
-                            },
-                        )),
-                    ),
-            ),
+        overview_variants::render_audio_card_body(active_layout, &snap, cx),
     );
 
-    // --- CARD 4: EMBEDDED FANATEC + MOZA LIVE ---
-    let hw = &snap.hardware;
-    let base_title = hw
-        .detected_profile
-        .base
-        .as_ref()
-        .map(|b| format!("{} ({:.0} Nm)", b.name, hw.fanatec.max_torque_nm.max(b.max_torque_nm)))
-        .unwrap_or_else(|| {
-            if hw.fanatec.connected {
-                format!("{} ({:.0} Nm)", hw.fanatec.name, hw.fanatec.max_torque_nm)
-            } else if hw.wheelbase_hid_connected {
-                "Wheelbase USB HID Active".into()
-            } else {
-                "Wheelbase Standby".into()
-            }
-        });
-    let wheel_sub = hw
-        .detected_profile
-        .wheel
-        .as_ref()
-        .map(|w| w.name.to_string())
-        .unwrap_or_else(|| format!("{} · {} HID dev(s)", hw.moza_shifter_name, hw.joysticks.len()));
-    let wheel_thumb = hw
-        .detected_profile
-        .wheel
-        .as_ref()
-        .and_then(|w| crate::ui::hardware_assets::hardware_image(w.image_key));
-
+    // --- CARD 4: HARDWARE & FFB TELEMETRY (Layout-Aware across all 6 approved mockups!) ---
+    let hw_title = match active_layout {
+        OverviewLayoutPreset::FiaTelemetryCanvas => "Hardware & Rig",
+        OverviewLayoutPreset::McLarenPapayaGrid => "Hardware & Inputs",
+        OverviewLayoutPreset::AfCorseStrip => "Hardware Ecosystem",
+        OverviewLayoutPreset::RedBullWall => "Fanatec DD2",
+        OverviewLayoutPreset::WeissachStudio => "DD2 Telemetry",
+        OverviewLayoutPreset::StealthOledGrid => "Hardware & FFB Telemetry",
+    };
     let hardware_card = modular_card_with_accent(
-        "Wheel, Base & Moza Live",
+        hw_title,
         edit,
         card_sector_accent(active_preset, "hardware"),
         div()
@@ -977,99 +873,25 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
                         cx.notify();
                     })),
             ),
+        overview_variants::render_hardware_card_body(active_layout, &snap, &settings),
+    );
+
+    // --- CARD 4B: LIVE FFB & INPUT OSCILLOSCOPE TELEMETRY ---
+    let telem_title = match active_layout {
+        OverviewLayoutPreset::AfCorseStrip => "Live Pitwall Telemetry",
+        OverviewLayoutPreset::StealthOledGrid => "FFB & Input Live Curve",
+        _ => "Live FFB & Telemetry",
+    };
+    let telemetry_card = modular_card_with_accent(
+        telem_title,
+        edit,
+        card_sector_accent(active_preset, "telemetry"),
         div()
-            .flex()
-            .flex_col()
-            .gap(px(7.0))
-            .text_size(px(11.5))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .min_w_0()
-                            .when_some(wheel_thumb, |d, image| {
-                                d.child(
-                                    img(image)
-                                        .w(px(34.0))
-                                        .h(px(34.0))
-                                        .rounded(px(5.0))
-                                        .border_1()
-                                        .border_color(T::border()),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(T::text())
-                                            .child(base_title),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(10.0))
-                                            .text_color(T::text_sec())
-                                            .child(wheel_sub),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_color(T::cyan())
-                            .font_weight(FontWeight::BOLD)
-                            .child(format!("{:+.1}°", hw.steer_deg)),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap(px(6.0))
-                    .child(metric_well("THR", &format!("{:.0}%", hw.throttle_pct), T::ok()))
-                    .child(metric_well("BRK", &format!("{:.0}%", hw.brake_pct), T::err()))
-                    .child(metric_well("CLU", &format!("{:.0}%", hw.clutch_pct), T::cyan()))
-                    .child(metric_well(
-                        "MOZA HB",
-                        &format!("{:.0}%", hw.moza_hb_out * 100.0),
-                        T::warn(),
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .pt(px(2.0))
-                    .child(
-                        div()
-                            .text_color(T::text_sec())
-                            .child(format!(
-                                "{} · {} HID dev(s)",
-                                hw.moza_shifter_name,
-                                hw.joysticks.len()
-                            )),
-                    )
-                    .child(
-                        div()
-                            .px(px(8.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .bg(T::accent_bg())
-                            .text_color(T::accent())
-                            .font_weight(FontWeight::BOLD)
-                            .child(format!("Gear {}", hw.moza_shifter_gear)),
-                    ),
-            ),
+            .font_family(T::mono_font())
+            .text_size(px(9.5))
+            .text_color(T::ok())
+            .child(format!("LIVE · 50 Hz · {} HID", snap.hardware.joysticks.len())),
+        overview_variants::render_telemetry_card_body(active_layout, &snap, &settings),
     );
 
     // --- CARD 5: CONFIG DRIFT & HISTORY ---
@@ -1304,81 +1126,7 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
         tl_list,
     );
 
-    // --- CARD 6: COMPANION APPS & SYSTEM / NETWORK TELEMETRY ---
-    let mut app_chips = div().flex().flex_wrap().gap(px(6.0));
-    for (idx, a) in snap.system.apps.iter().enumerate() {
-        let p = a.launch_path.clone();
-        let a_clone = a.clone();
-        let is_healthy = a.is_healthy();
-        let is_degraded = a.health == system_health::AppRunHealth::Degraded;
-        let can_click = (!a.running || is_degraded) && !p.is_empty();
-        let detail_s = if is_degraded && !a.status_detail.is_empty() {
-            format!(" · {} (click ↻)", a.status_detail)
-        } else if is_healthy && !a.status_detail.is_empty() {
-            format!(" · {} · {}M", a.status_detail, a.memory_mb)
-        } else if a.running && a.memory_mb > 0 {
-            format!(" · {}M", a.memory_mb)
-        } else {
-            String::new()
-        };
-        app_chips = app_chips.child(
-            div()
-                .id(SharedString::from(format!("cockpit-app-{idx}")))
-                .px(px(8.0))
-                .py(px(4.0))
-                .rounded(px(5.0))
-                .bg(if is_degraded { T::warn_bg() } else { T::elevated() })
-                .border_1()
-                .border_color(if is_healthy {
-                    T::border()
-                } else if is_degraded || a.enabled {
-                    T::warn()
-                } else {
-                    T::border()
-                })
-                .flex()
-                .items_center()
-                .gap(px(5.0))
-                .text_size(px(11.0))
-                .cursor(if can_click { CursorStyle::PointingHand } else { CursorStyle::Arrow })
-                .when_some(vendor_icon_el(&a.name, 15.0), |d, ic| d.child(ic))
-                .child(
-                    div()
-                        .text_color(if is_healthy {
-                            T::ok()
-                        } else if is_degraded {
-                            T::warn()
-                        } else if a.enabled {
-                            T::err()
-                        } else {
-                            T::muted()
-                        })
-                        .child(if is_healthy {
-                            "●"
-                        } else if is_degraded {
-                            "▲"
-                        } else {
-                            "○"
-                        }),
-                )
-                .child(format!("{}{}", a.name, detail_s))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if can_click {
-                        let res = if is_degraded {
-                            system_health::restart_app_minimized(&a_clone)
-                        } else {
-                            system_health::launch_app(&p)
-                        };
-                        match res {
-                            Ok(m) => this.backend.set_toast(m),
-                            Err(e) => this.backend.set_toast(e),
-                        }
-                        cx.notify();
-                    }
-                })),
-        );
-    }
-
+    // --- CARD 6: COMPANION APPS & VENDORS (Layout-Aware: 5x2 Matrix in #13, Vertical Rows in #6/#8, Icon Chips elsewhere!) ---
     let mut ping_strip = div().flex().items_center().gap(px(10.0)).text_size(px(11.0));
     for p in &snap.system.pings {
         let ms_txt = p
@@ -1400,30 +1148,18 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
         );
     }
 
+    let apps_title = match active_layout {
+        OverviewLayoutPreset::RedBullWall => "Vendor & App Compliance",
+        OverviewLayoutPreset::AfCorseStrip => "Companion Suite & Diagnostics",
+        OverviewLayoutPreset::StealthOledGrid => "Pitwall Companions & Apps",
+        _ => "Companion Apps & Vendors",
+    };
     let system_card = modular_card_with_accent(
-        "Companion Apps & Vendors",
+        apps_title,
         edit,
         card_sector_accent(active_preset, "apps"),
         ping_strip,
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(app_chips)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(12.0))
-                    .text_size(px(11.0))
-                    .text_color(T::text_sec())
-                    .child(format!("CPU {:.1}%", snap.system.cpu_pct))
-                    .child(format!(
-                        "RAM {:.1} / {:.0} GB",
-                        snap.system.ram_used_gb, snap.system.ram_total_gb
-                    ))
-                    .child(format!("C: {:.0} GB Free", snap.system.disk_free_gb)),
-            ),
+        overview_variants::render_apps_card_body(active_layout, &snap, cx),
     );
 
     // --- CARD 7: WIRELESS BATTERIES (KEYBOARDS, MICE, CONTROLLERS & HEADSET) ---
@@ -1637,291 +1373,17 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
         batt_rows,
     );
 
-    // --- CARD: SIM GAME LAUNCHER SHORTCUTS (ALL SUPPORTED & INSTALLED SIMS WITH GAME ICONS) ---
-    let sets_for_launcher = shell.backend.settings.read().clone();
+    // --- CARD: SIM GAME LAUNCHER (Layout-Aware: Key-Art Posters in #14, Sync Rows in #8, Responsive Tiles elsewhere!) ---
     let installed_count = snap.watchdog.sims.iter().filter(|s| s.installed).count();
     let total_sims = snap.watchdog.sims.len();
-    let mut sim_launcher_grid = div().w_full().flex().flex_wrap().flex_row().gap(px(8.0));
-
-    for sim in &snap.watchdog.sims {
-        let accent = rgb(sim.accent_hex);
-        let accent_bg = rgba((sim.accent_hex << 8) | 0x1A);
-        let accent_bd = rgba((sim.accent_hex << 8) | 0x66);
-        let icon = sim_icon_image(&sim.id);
-        let active_prof = sets_for_launcher
-            .game_profiles
-            .get(&sim.id)
-            .cloned()
-            .unwrap_or_else(|| {
-                crate::backend::iracing_quickrace::GameProfileConfig::default_for(&sim.id)
-            });
-        let is_vr = active_prof.display_mode == DisplayOutputMode::Vr;
-        let slot_lbl = active_prof.wheel_setup_label();
-        let installed = sim.installed;
-        let sim_for_launch = sim.clone();
-        let sim_id_vr = sim.id.clone();
-        let sim_id_prof = sim.id.clone();
-
-        sim_launcher_grid = sim_launcher_grid.child(
-            div()
-                .flex_1()
-                .min_w(px(180.0))
-                .p(px(9.0))
-                .rounded(px(T::radius().min(9.0)))
-                .bg(if installed { T::elevated() } else { T::well() })
-                .border_1()
-                .border_color(if installed { T::border_strong() } else { T::border() })
-                .opacity(if installed { 1.0 } else { 0.58 })
-                .flex()
-                .flex_col()
-                .gap(px(7.0))
-                // Top row: Game Icon + Name + Installed / Profile metadata
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .w(px(34.0))
-                                .h(px(34.0))
-                                .rounded(px(7.0))
-                                .bg(if installed { accent_bg } else { T::surface() })
-                                .border_1()
-                                .border_color(if installed { accent_bd } else { T::border() })
-                                .overflow_hidden()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .flex_shrink_0()
-                                .child(if let Some(ic) = icon {
-                                    img(ic)
-                                        .w(px(28.0))
-                                        .h(px(28.0))
-                                        .rounded(px(5.0))
-                                        .object_fit(ObjectFit::Contain)
-                                        .into_any_element()
-                                } else {
-                                    div()
-                                        .font_family("Consolas")
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(accent)
-                                        .child(sim.short_name.clone())
-                                        .into_any_element()
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(1.5))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .child(
-                                            div()
-                                                .w(px(6.5))
-                                                .h(px(6.5))
-                                                .rounded_full()
-                                                .flex_shrink_0()
-                                                .bg(if installed { T::ok() } else { T::muted() }),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_size(px(12.0))
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(T::text())
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .child(sim.name.clone()),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .font_family("Consolas")
-                                        .text_size(px(9.5))
-                                        .text_color(T::text_sec())
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .child(if installed {
-                                            format!(
-                                                "{} · {}",
-                                                if is_vr { "VR" } else { "Flat" },
-                                                slot_lbl
-                                            )
-                                        } else {
-                                            "Not Installed".into()
-                                        }),
-                                ),
-                        ),
-                )
-                // Bottom action bar: Primary Launch button + VR/Flat quick toggle + Profile gear
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("cockpit-launch-sim-{}", sim.id)))
-                                .flex_1()
-                                .py(px(4.5))
-                                .px(px(8.0))
-                                .rounded(px(6.0))
-                                .bg({
-                                    let active_sim = snap.watchdog.phase.active_sim_name();
-                                    let is_this_running = active_sim == Some(sim.name.as_str());
-                                    let other_running = active_sim.is_some() && !is_this_running;
-                                    if is_this_running {
-                                        T::ok_bg()
-                                    } else if other_running {
-                                        T::warn_bg()
-                                    } else if installed {
-                                        accent_bg
-                                    } else {
-                                        T::surface()
-                                    }
-                                })
-                                .border_1()
-                                .border_color({
-                                    let active_sim = snap.watchdog.phase.active_sim_name();
-                                    let is_this_running = active_sim == Some(sim.name.as_str());
-                                    let other_running = active_sim.is_some() && !is_this_running;
-                                    if is_this_running {
-                                        T::ok()
-                                    } else if other_running {
-                                        T::warn()
-                                    } else if installed {
-                                        accent_bd
-                                    } else {
-                                        T::border()
-                                    }
-                                })
-                                .when(installed && snap.watchdog.phase.active_sim_name().is_none(), |d| {
-                                    d.hover(move |s| s.bg(accent).text_color(rgb(0x06090F)))
-                                })
-                                .cursor(if installed && snap.watchdog.phase.active_sim_name().is_none() {
-                                    CursorStyle::PointingHand
-                                } else {
-                                    CursorStyle::Arrow
-                                })
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color({
-                                    let active_sim = snap.watchdog.phase.active_sim_name();
-                                    if active_sim == Some(sim.name.as_str()) {
-                                        T::ok()
-                                    } else if active_sim.is_some() {
-                                        T::warn()
-                                    } else if installed {
-                                        T::text()
-                                    } else {
-                                        T::muted()
-                                    }
-                                })
-                                .child({
-                                    let active_sim = snap.watchdog.phase.active_sim_name();
-                                    if active_sim == Some(sim.name.as_str()) {
-                                        "● RUNNING"
-                                    } else if active_sim.is_some() {
-                                        "🔒 Sim Active"
-                                    } else if !installed {
-                                        "Missing"
-                                    } else if is_vr {
-                                        "🥽 Launch VR"
-                                    } else {
-                                        "▶ Launch"
-                                    }
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if installed {
-                                        this.backend.launch_sim_entry(&sim_for_launch);
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                        .when(installed, |d| {
-                            d.child(
-                                div()
-                                    .id(SharedString::from(format!(
-                                        "cockpit-sim-vr-toggle-{}",
-                                        sim.id
-                                    )))
-                                    .px(px(6.0))
-                                    .py(px(4.5))
-                                    .rounded(px(6.0))
-                                    .bg(if is_vr { rgba(0x38BDF824) } else { T::surface() })
-                                    .border_1()
-                                    .border_color(if is_vr { T::cyan() } else { T::border() })
-                                    .hover(|s| s.bg(T::hover()).border_color(T::cyan()))
-                                    .cursor_pointer()
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(if is_vr { T::cyan() } else { T::text_sec() })
-                                    .child(if is_vr { "VR" } else { "🖥" })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let (mode, pname) = {
-                                            let mut s = this.backend.settings.write();
-                                            let res = s.game_profiles.toggle_vr_for_sim(&sim_id_vr);
-                                            s.save();
-                                            res
-                                        };
-                                        this.backend.set_toast(format!(
-                                            "Switched {} → {} ({})",
-                                            sim_id_vr.to_uppercase(),
-                                            pname,
-                                            mode.label()
-                                        ));
-                                        cx.notify();
-                                    })),
-                            )
-                        })
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("cockpit-sim-prof-{}", sim.id)))
-                                .px(px(6.0))
-                                .py(px(4.5))
-                                .rounded(px(6.0))
-                                .bg(T::surface())
-                                .border_1()
-                                .border_color(T::border())
-                                .hover(|s| s.bg(T::hover()).border_color(T::accent()))
-                                .cursor_pointer()
-                                .text_size(px(10.0))
-                                .text_color(T::text_sec())
-                                .child("⚙")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.gp_sim_filter = sim_id_prof.clone();
-                                    let pid = this
-                                        .backend
-                                        .settings
-                                        .read()
-                                        .game_profiles
-                                        .get(&sim_id_prof)
-                                        .map(|p| p.profile_id.clone());
-                                    if let Some(pid) = pid {
-                                        this.select_game_profile(&pid, window, cx);
-                                    }
-                                    this.workspace = ActiveWorkspace::GameProfiles;
-                                    cx.notify();
-                                })),
-                        ),
-                ),
-        );
-    }
-
+    let sims_title = match active_layout {
+        OverviewLayoutPreset::McLarenPapayaGrid => "Sim Profiles & Sync",
+        OverviewLayoutPreset::StealthOledGrid => "Sim Launcher & Profiles",
+        OverviewLayoutPreset::RedBullWall => "6-Sim Launcher",
+        _ => "Sim Game Launcher",
+    };
     let sim_launcher_card = modular_card_with_accent(
-        "Sim Game Launcher",
+        sims_title,
         edit,
         card_sector_accent(active_preset, "sims"),
         div()
@@ -1930,7 +1392,7 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
             .gap(px(6.0))
             .child(
                 div()
-                    .font_family("Consolas")
+                    .font_family(T::mono_font())
                     .text_size(px(10.5))
                     .text_color(T::ok())
                     .child(format!("● {installed_count}/{total_sims} installed")),
@@ -1950,7 +1412,7 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
                     }),
                 ),
             ),
-        sim_launcher_grid,
+        overview_variants::render_sim_launcher_body(active_layout, &snap, &settings, cx),
     );
 
     // Prominent Big "Fix All" Pitwall Action Banner at top of Cockpit
@@ -2114,10 +1576,11 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
     // Build dynamic 12-column Drag-and-Drop + Resizable Modular Grid rows from `settings.cockpit_grid`!
     let mut card_map: std::collections::HashMap<String, (&'static str, Div)> =
         std::collections::HashMap::new();
-    card_map.insert("sims".into(), ("Sim Game Launcher", sim_launcher_card));
-    card_map.insert("hardware".into(), ("Wheel, Base & Moza Live", hardware_card));
-    card_map.insert("audio".into(), ("7.1 Audio & Sonar", audio_card));
-    card_map.insert("apps".into(), ("Companion Apps & Vendors", system_card));
+    card_map.insert("sims".into(), (sims_title, sim_launcher_card));
+    card_map.insert("hardware".into(), (hw_title, hardware_card));
+    card_map.insert("audio".into(), (audio_title, audio_card));
+    card_map.insert("apps".into(), (apps_title, system_card));
+    card_map.insert("telemetry".into(), (telem_title, telemetry_card));
     card_map.insert("surround".into(), ("Monitor Setup", surround_card));
     card_map.insert("health".into(), ("Rig Health & Compliance", health_card));
     card_map.insert("batteries".into(), ("Wireless Batteries", batteries_card));
@@ -2302,25 +1765,4 @@ pub fn render_cockpit(shell: &RigmasterShell, cx: &mut Context<RigmasterShell>) 
     } else {
         grid_canvas
     }
-}
-
-fn metric_well(label: &str, val: &str, color: Rgba) -> Div {
-    div()
-        .flex_1()
-        .p(px(6.0))
-        .rounded(px(5.0))
-        .bg(T::elevated())
-        .border_1()
-        .border_color(T::border())
-        .flex()
-        .flex_col()
-        .items_center()
-        .child(div().text_size(px(9.5)).text_color(T::muted()).child(label.to_string()))
-        .child(
-            div()
-                .text_size(px(12.5))
-                .font_weight(FontWeight::BOLD)
-                .text_color(color)
-                .child(val.to_string()),
-        )
 }

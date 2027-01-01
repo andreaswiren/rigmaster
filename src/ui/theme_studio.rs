@@ -428,6 +428,7 @@ pub fn card_short_name(id: &str) -> &'static str {
         "hardware" => "Hardware",
         "audio" => "Audio",
         "apps" => "Apps",
+        "telemetry" => "Waveform",
         "surround" => "Monitor",
         "health" => "Health",
         "batteries" => "Batteries",
