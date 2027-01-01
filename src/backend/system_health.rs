@@ -265,6 +265,22 @@ pub fn default_monitored_apps() -> Vec<MonitoredApp> {
             "",
             true,
         ),
+        {
+            let cc_path = first_existing(&[
+                r"C:\Program Files (x86)\Britton IT Ltd\CrewChiefV4\CrewChiefV4.exe".into(),
+                r"C:\Program Files\Britton IT Ltd\CrewChiefV4\CrewChiefV4.exe".into(),
+            ]);
+            let cc_installed = !cc_path.is_empty() && Path::new(&cc_path).exists();
+            mk(
+                "Crew Chief",
+                "CrewChief",
+                "CrewChiefV4",
+                "crewchiefv4",
+                cc_path,
+                "",
+                cc_installed,
+            )
+        },
         mk(
             "Marvin AIRA",
             "Marvin",
